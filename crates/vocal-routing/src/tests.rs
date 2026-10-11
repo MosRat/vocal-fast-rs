@@ -1,0 +1,320 @@
+use crate::*;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+struct Mixer {
+    values: BTreeMap<String, f32>,
+    fail_once: bool,
+    writes: usize,
+    a1: Option<String>,
+    threads: Vec<std::thread::ThreadId>,
+    dropped_on: Option<std::thread::ThreadId>,
+}
+impl Default for Mixer {
+    fn default() -> Self {
+        Self {
+            values: Default::default(),
+            fail_once: false,
+            writes: 0,
+            a1: Some("Headphones".into()),
+            threads: Vec::new(),
+            dropped_on: None,
+        }
+    }
+}
+struct Fake {
+    mixer: Arc<Mutex<Mixer>>,
+    edition: i32,
+}
+impl RemoteControl for Fake {
+    fn edition(&mut self) -> RoutingResult<i32> {
+        Ok(self.edition)
+    }
+    fn version(&mut self) -> RoutingResult<String> {
+        Ok("2.1.3.0".into())
+    }
+    fn start_banana(&mut self) -> RoutingResult<()> {
+        Ok(())
+    }
+    fn show_banana(&mut self) -> RoutingResult<()> {
+        Ok(())
+    }
+    fn refresh(&mut self) -> RoutingResult<()> {
+        self.mixer
+            .lock()
+            .unwrap()
+            .threads
+            .push(std::thread::current().id());
+        Ok(())
+    }
+    fn get_float(&mut self, parameter: &str) -> RoutingResult<f32> {
+        Ok(*self
+            .mixer
+            .lock()
+            .unwrap()
+            .values
+            .get(parameter)
+            .unwrap_or(&0.0))
+    }
+    fn set_floats(&mut self, parameters: &[(String, f32)]) -> RoutingResult<()> {
+        let mut mixer = self.mixer.lock().unwrap();
+        mixer.writes += 1;
+        if mixer.fail_once {
+            mixer.fail_once = false;
+            // Simulate partial delivery, so rollback must actually undo a write.
+            for (p, v) in parameters.iter().take(2) {
+                mixer.values.insert(p.clone(), *v);
+            }
+            return Err(RoutingError::Api {
+                operation: "test".into(),
+                code: -1,
+            });
+        }
+        for (p, v) in parameters {
+            mixer.values.insert(p.clone(), *v);
+        }
+        Ok(())
+    }
+    fn a1_device(&mut self) -> RoutingResult<Option<String>> {
+        Ok(self.mixer.lock().unwrap().a1.clone())
+    }
+    fn levels(&mut self) -> (Option<f32>, Option<f32>) {
+        self.mixer
+            .lock()
+            .unwrap()
+            .threads
+            .push(std::thread::current().id());
+        (Some(0.2), Some(0.1))
+    }
+}
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.mixer.lock().unwrap().dropped_on = Some(std::thread::current().id());
+    }
+}
+fn fixture() -> (tempfile::TempDir, RoutingManager, Arc<Mutex<Mixer>>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mixer = Arc::new(Mutex::new(Mixer::default()));
+    mixer
+        .lock()
+        .unwrap()
+        .values
+        .insert("Strip[0].B2".into(), 1.0);
+    mixer
+        .lock()
+        .unwrap()
+        .values
+        .insert("Strip[4].Gain".into(), -5.0);
+    let manager = RoutingManager::with_remote(
+        dir.path().into(),
+        Box::new(Fake {
+            mixer: mixer.clone(),
+            edition: 2,
+        }),
+    );
+    (dir, manager, mixer)
+}
+fn selection() -> SelectionChange {
+    SelectionChange {
+        before: RouteSelection {
+            capture_id: None,
+            render_id: Some("speakers".into()),
+        },
+        after: RouteSelection {
+            capture_id: Some("mic".into()),
+            render_id: Some("aux".into()),
+        },
+    }
+}
+
+#[test]
+fn endpoint_names_and_directions_are_unambiguous() {
+    for n in [
+        "Voicemeeter AUX Input (VB-Audio Voicemeeter AUX VAIO)",
+        "Voicemeeter In 7",
+    ] {
+        assert_eq!(endpoint_role(n, false, true), EndpointRole::AuxPlayback);
+    }
+    for n in [
+        "Voicemeeter AUX Output",
+        "Voicemeeter Out B2",
+        "Voicemeeter.out B2",
+    ] {
+        assert_eq!(endpoint_role(n, true, false), EndpointRole::B2Recording);
+    }
+    assert_eq!(
+        endpoint_role("Voicemeeter AUX Input", true, false),
+        EndpointRole::Virtual
+    );
+    assert_eq!(
+        endpoint_role("Voicemeeter Input", false, true),
+        EndpointRole::Virtual
+    );
+    assert_eq!(
+        endpoint_role("USB Microphone", true, false),
+        EndpointRole::Physical
+    );
+}
+
+#[test]
+fn apply_isolates_b2_and_restore_survives_a_controller_restart() {
+    let (dir, manager, mixer) = fixture();
+    let request = RoutingRequest { monitor: true };
+    let plan = manager.preview(request.clone()).unwrap();
+    assert_eq!(mixer.lock().unwrap().writes, 0);
+    manager.apply(request, &plan.token, selection()).unwrap();
+    assert!(manager.status().unwrap().route_ready);
+    assert_eq!(mixer.lock().unwrap().values["Strip[0].B2"], 0.0);
+    assert_eq!(mixer.lock().unwrap().values["Strip[4].A1"], 1.0);
+    drop(manager);
+    let manager = RoutingManager::with_remote(
+        dir.path().into(),
+        Box::new(Fake {
+            mixer: mixer.clone(),
+            edition: 2,
+        }),
+    );
+    assert!(manager.status().unwrap().backup_path.is_some());
+    assert_eq!(manager.restore().unwrap(), selection());
+    assert_eq!(mixer.lock().unwrap().values["Strip[0].B2"], 1.0);
+    assert_eq!(mixer.lock().unwrap().values["Strip[4].Gain"], -5.0);
+    assert!(manager.status().unwrap().backup_path.is_none());
+}
+
+#[test]
+fn stale_preview_and_wrong_edition_never_write() {
+    let (_dir, manager, mixer) = fixture();
+    let request = RoutingRequest { monitor: false };
+    let plan = manager.preview(request.clone()).unwrap();
+    mixer
+        .lock()
+        .unwrap()
+        .values
+        .insert("Strip[4].Gain".into(), -10.0);
+    assert!(matches!(
+        manager.apply(request, &plan.token, selection()),
+        Err(RoutingError::Conflict)
+    ));
+    assert_eq!(mixer.lock().unwrap().writes, 0);
+    let dir = tempfile::tempdir().unwrap();
+    let wrong = RoutingManager::with_remote(
+        dir.path().into(),
+        Box::new(Fake {
+            mixer: mixer.clone(),
+            edition: 3,
+        }),
+    );
+    assert!(matches!(
+        wrong.preview(RoutingRequest { monitor: false }),
+        Err(RoutingError::WrongEdition(3))
+    ));
+}
+
+#[test]
+fn partial_apply_rolls_back_and_keeps_original_values() {
+    let (_dir, manager, mixer) = fixture();
+    let request = RoutingRequest { monitor: false };
+    let plan = manager.preview(request.clone()).unwrap();
+    mixer.lock().unwrap().fail_once = true;
+    assert!(manager.apply(request, &plan.token, selection()).is_err());
+    assert_eq!(mixer.lock().unwrap().values["Strip[0].B2"], 1.0);
+    assert!(manager.status().unwrap().backup_path.is_none());
+}
+
+#[test]
+fn restore_does_not_overwrite_subsequent_manual_gain_changes() {
+    let (_dir, manager, mixer) = fixture();
+    let request = RoutingRequest { monitor: false };
+    let plan = manager.preview(request.clone()).unwrap();
+    manager
+        .apply(request.clone(), &plan.token, selection())
+        .unwrap();
+    assert!(matches!(
+        manager.apply(request, &plan.token, selection()),
+        Err(RoutingError::BackupActive)
+    ));
+    mixer
+        .lock()
+        .unwrap()
+        .values
+        .insert("Strip[4].Gain".into(), -3.0);
+    assert!(matches!(manager.restore(), Err(RoutingError::Conflict)));
+    assert_eq!(mixer.lock().unwrap().values["Strip[4].Gain"], -3.0);
+    assert!(manager.status().unwrap().backup_path.is_some());
+}
+
+#[test]
+fn backup_cannot_inject_vendor_parameters() {
+    let (dir, manager, _) = fixture();
+    let request = RoutingRequest { monitor: false };
+    let plan = manager.preview(request.clone()).unwrap();
+    manager.apply(request, &plan.token, selection()).unwrap();
+    let path = dir.path().join("voicemeeter-active.json");
+    let mut backup: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    backup["changes"][0]["parameter"] = "Command.Shutdown".into();
+    std::fs::write(path, serde_json::to_vec(&backup).unwrap()).unwrap();
+    assert!(matches!(
+        manager.restore(),
+        Err(RoutingError::InvalidBackup(_))
+    ));
+}
+
+#[test]
+fn remote_refresh_levels_and_drop_stay_on_one_thread_across_callers() {
+    let (_dir, manager, mixer) = fixture();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            let manager = &manager;
+            scope.spawn(move || {
+                assert!(manager.status().unwrap().running);
+            });
+        }
+    });
+    drop(manager);
+    let mixer = mixer.lock().unwrap();
+    let owner = mixer.threads[0];
+    assert_ne!(owner, std::thread::current().id());
+    assert!(mixer.threads.iter().all(|thread| *thread == owner));
+    assert_eq!(mixer.dropped_on, Some(owner));
+}
+
+#[test]
+fn missing_or_changed_a1_prevents_apply_without_writes() {
+    let (_dir, manager, mixer) = fixture();
+    let request = RoutingRequest { monitor: true };
+    let plan = manager.preview(request.clone()).unwrap();
+    mixer.lock().unwrap().a1 = Some("Speakers".into());
+    assert!(matches!(
+        manager.apply(request.clone(), &plan.token, selection()),
+        Err(RoutingError::Conflict)
+    ));
+    mixer.lock().unwrap().a1 = None;
+    assert!(matches!(
+        manager.preview(request),
+        Err(RoutingError::Verification(_))
+    ));
+    assert_eq!(mixer.lock().unwrap().writes, 0);
+    assert!(manager.status().unwrap().backup_path.is_none());
+}
+
+#[test]
+fn invalid_mixer_values_never_produce_a_journal_or_ready_status() {
+    let (_dir, manager, mixer) = fixture();
+    for value in [f32::NAN, f32::INFINITY, 20.0] {
+        mixer
+            .lock()
+            .unwrap()
+            .values
+            .insert("Strip[4].Gain".into(), value);
+        assert!(!manager.status().unwrap().route_ready);
+        assert!(matches!(
+            manager.preview(RoutingRequest { monitor: false }),
+            Err(RoutingError::Verification(_))
+        ));
+        assert_eq!(mixer.lock().unwrap().writes, 0);
+        assert!(manager.status().unwrap().backup_path.is_none());
+    }
+}

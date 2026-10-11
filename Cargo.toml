@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/vocal-types",
     "crates/vocal-audio",
+    "crates/vocal-routing",
     "crates/vocal-model",
     "crates/vocal-engine",
     "crates/vocal-runtime",
@@ -30,6 +31,7 @@ half = "2.6"
 mimalloc = { version = "0.1.52", default-features = false }
 vocal-types = { path = "crates/vocal-types" }
 vocal-audio = { path = "crates/vocal-audio" }
+vocal-routing = { path = "crates/vocal-routing" }
 vocal-model = { path = "crates/vocal-model" }
 vocal-engine = { path = "crates/vocal-engine" }
 vocal-runtime = { path = "crates/vocal-runtime" }

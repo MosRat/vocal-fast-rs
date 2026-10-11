@@ -121,10 +121,12 @@ fn selection() -> SelectionChange {
         before: RouteSelection {
             capture_id: None,
             render_id: Some("speakers".into()),
+            b2_id: None,
         },
         after: RouteSelection {
             capture_id: Some("mic".into()),
             render_id: Some("aux".into()),
+            b2_id: Some("b2".into()),
         },
     }
 }
@@ -240,9 +242,69 @@ fn restore_does_not_overwrite_subsequent_manual_gain_changes() {
         .unwrap()
         .values
         .insert("Strip[4].Gain".into(), -3.0);
-    assert!(matches!(manager.restore(), Err(RoutingError::Conflict)));
+    let error = manager.restore().unwrap_err();
+    assert!(matches!(error, RoutingError::RestoreConflict(_)));
+    assert!(error.to_string().contains("Strip[4].Gain is -3"));
+    let status = manager.status().unwrap();
+    assert_eq!(status.restore_conflicts.len(), 1);
+    assert_eq!(status.restore_conflicts[0].parameter, "Strip[4].Gain");
     assert_eq!(mixer.lock().unwrap().values["Strip[4].Gain"], -3.0);
     assert!(manager.status().unwrap().backup_path.is_some());
+}
+
+#[test]
+fn restoring_leaves_later_edits_to_untouched_parameters_alone() {
+    let (_dir, manager, mixer) = fixture();
+    let request = RoutingRequest { monitor: false };
+    let plan = manager.preview(request.clone()).unwrap();
+    manager.apply(request, &plan.token, selection()).unwrap();
+    // Mute was already correct before the preset and was never owned by it.
+    mixer
+        .lock()
+        .unwrap()
+        .values
+        .insert("Strip[4].Mute".into(), 1.0);
+    assert!(manager.status().unwrap().restore_conflicts.is_empty());
+    manager.restore().unwrap();
+    assert_eq!(mixer.lock().unwrap().values["Strip[4].Mute"], 1.0);
+    assert_eq!(mixer.lock().unwrap().values["Strip[4].Gain"], -5.0);
+}
+
+#[test]
+fn matching_recipe_creates_recovery_without_vendor_writes() {
+    let (_dir, manager, mixer) = fixture();
+    let request = RoutingRequest { monitor: false };
+    for (parameter, value) in banana_aux_recipe(&request) {
+        mixer.lock().unwrap().values.insert(parameter, value);
+    }
+    let plan = manager.preview(request.clone()).unwrap();
+    manager.apply(request, &plan.token, selection()).unwrap();
+    assert!(manager.status().unwrap().backup_path.is_some());
+    manager.restore().unwrap();
+    assert_eq!(mixer.lock().unwrap().writes, 0);
+}
+
+#[test]
+fn legacy_journal_without_b2_endpoint_still_restores() {
+    let (dir, manager, _) = fixture();
+    let request = RoutingRequest { monitor: false };
+    let plan = manager.preview(request.clone()).unwrap();
+    manager.apply(request, &plan.token, selection()).unwrap();
+    let path = dir.path().join("voicemeeter-active.json");
+    let mut backup: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for key in ["before", "after"] {
+        backup["selection"][key]
+            .as_object_mut()
+            .unwrap()
+            .remove("b2Id");
+    }
+    std::fs::write(path, serde_json::to_vec(&backup).unwrap()).unwrap();
+    assert_eq!(
+        manager.status().unwrap().selection.unwrap().after.b2_id,
+        None
+    );
+    manager.restore().unwrap();
 }
 
 #[test]

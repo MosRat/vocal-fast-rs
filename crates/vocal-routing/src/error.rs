@@ -17,6 +17,8 @@ pub enum RoutingError {
     Library(String),
     #[error("Routing changed since the preview. Detect and review the changes again")]
     Conflict,
+    #[error("Unable to restore routing: {0}")]
+    RestoreConflict(String),
     #[error("A routing backup is already active. Restore it before applying another preset")]
     BackupActive,
     #[error("No routing backup is available")]

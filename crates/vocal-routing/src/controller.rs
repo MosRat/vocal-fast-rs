@@ -5,8 +5,8 @@ use std::{
 };
 
 use crate::{
-    RemoteControl, RoutingError, RoutingPlan, RoutingRequest, RoutingResult, RoutingStatus,
-    SelectionChange, banana_aux_recipe,
+    RemoteControl, RoutingConflict, RoutingDeviation, RoutingError, RoutingPlan, RoutingRequest,
+    RoutingResult, RoutingStatus, SelectionChange, banana_aux_recipe,
     journal::{Journal, valid_value},
     types::Backup,
 };
@@ -61,6 +61,8 @@ impl Controller {
                 .as_ref()
                 .map(|_| self.journal.path().display().to_string()),
             selection: backup.as_ref().map(|b| b.selection.clone()),
+            route_changes: Vec::new(),
+            restore_conflicts: Vec::new(),
         };
         let result = (|| {
             let remote = connect(&mut self.session)?;
@@ -72,17 +74,24 @@ impl Controller {
             remote.refresh()?;
             status.a1_device = remote.a1_device()?;
             status.monitor = remote.get_float("Strip[4].A1")? > 0.5;
-            status.route_ready = matches_recipe(
-                remote,
-                &RoutingRequest {
+            let request = backup
+                .as_ref()
+                .map(|b| b.request.clone())
+                .unwrap_or(RoutingRequest {
                     monitor: status.monitor,
-                },
-            )? && status.a1_device.is_some();
+                });
+            status.route_changes = recipe_changes(remote, &request)?;
+            status.route_ready = status.route_changes.is_empty() && status.a1_device.is_some();
+            if let Some(backup) = &backup {
+                status.restore_conflicts = restore_conflicts(remote, backup)?;
+            }
             (status.aux_level, status.b2_level) = remote.levels();
             status.message = if status.a1_device.is_none() {
                 "Select a physical output for A1 in Banana so its audio engine can run".into()
             } else if status.route_ready {
                 "Banana AUX is isolated and routed to B2".into()
+            } else if backup.is_some() {
+                "Banana settings differ from the saved connection; review the affected parameters below".into()
             } else {
                 "Banana is ready for routing configuration".into()
             };
@@ -95,6 +104,7 @@ impl Controller {
             .as_ref()
             .map(|p| p.display().to_string());
         if let Err(error) = result {
+            status.route_ready = false;
             status.message = error.to_string();
         }
         Ok(status)
@@ -136,15 +146,17 @@ impl Controller {
             selection,
         };
         self.journal.write(&backup)?; // Durable journal precedes the first vendor write.
-        let values = backup
-            .changes
-            .iter()
+        let values = changed_parameters(&backup)
             .map(|c| (c.parameter.clone(), c.after))
             .collect::<Vec<_>>();
-        if let Err(error) = remote
-            .set_floats(&values)
-            .and_then(|_| confirm(remote, &values))
-        {
+        let applied = if values.is_empty() {
+            Ok(())
+        } else {
+            remote
+                .set_floats(&values)
+                .and_then(|_| confirm(remote, &values))
+        };
+        if let Err(error) = applied {
             if let Err(rollback) = restore_remote(remote, &backup) {
                 return Err(RoutingError::Rollback {
                     cause: error.to_string(),
@@ -228,14 +240,22 @@ fn build_plan(
     })
 }
 
-fn matches_recipe(remote: &mut dyn RemoteControl, request: &RoutingRequest) -> RoutingResult<bool> {
+fn recipe_changes(
+    remote: &mut dyn RemoteControl,
+    request: &RoutingRequest,
+) -> RoutingResult<Vec<RoutingDeviation>> {
+    let mut changes = Vec::new();
     for (p, value) in banana_aux_recipe(request) {
         let actual = remote.get_float(&p)?;
         if !actual.is_finite() || (actual - value).abs() > 0.0001 {
-            return Ok(false);
+            changes.push(RoutingDeviation {
+                parameter: p,
+                current: actual.is_finite().then_some(actual),
+                expected: value,
+            });
         }
     }
-    Ok(true)
+    Ok(changes)
 }
 
 fn confirm(remote: &mut dyn RemoteControl, values: &[(String, f32)]) -> RoutingResult<()> {
@@ -263,21 +283,45 @@ fn confirm(remote: &mut dyn RemoteControl, values: &[(String, f32)]) -> RoutingR
 fn restore_remote(remote: &mut dyn RemoteControl, backup: &Backup) -> RoutingResult<()> {
     require_banana(remote.edition()?)?;
     remote.refresh()?;
-    for c in &backup.changes {
+    if let Some(conflict) = restore_conflicts(remote, backup)?.first() {
+        return Err(RoutingError::RestoreConflict(conflict.to_string()));
+    }
+    let values = changed_parameters(backup)
+        .map(|c| (c.parameter.clone(), c.before))
+        .collect::<Vec<_>>();
+    if values.is_empty() {
+        return Ok(());
+    }
+    remote.set_floats(&values)?;
+    confirm(remote, &values)
+}
+
+/// The full recipe is journaled for schema validation, but only parameters
+/// changed by this transaction are owned and restored. Later edits to already
+/// correct settings belong to the user and must not be overwritten.
+fn changed_parameters(backup: &Backup) -> impl Iterator<Item = &crate::ParameterChange> {
+    backup.changes.iter().filter(|c| c.before != c.after)
+}
+
+fn restore_conflicts(
+    remote: &mut dyn RemoteControl,
+    backup: &Backup,
+) -> RoutingResult<Vec<RoutingConflict>> {
+    let mut conflicts = Vec::new();
+    for c in changed_parameters(backup) {
         let actual = remote.get_float(&c.parameter)?;
         // A partial delivery or already restored value is recoverable. Later
         // manual edits must be resolved explicitly instead of overwritten.
         if !actual.is_finite()
             || ((actual - c.after).abs() > 0.0001 && (actual - c.before).abs() > 0.0001)
         {
-            return Err(RoutingError::Conflict);
+            conflicts.push(RoutingConflict {
+                parameter: c.parameter.clone(),
+                current: actual.is_finite().then_some(actual),
+                original: c.before,
+                applied: c.after,
+            });
         }
     }
-    let values = backup
-        .changes
-        .iter()
-        .map(|c| (c.parameter.clone(), c.before))
-        .collect::<Vec<_>>();
-    remote.set_floats(&values)?;
-    confirm(remote, &values)
+    Ok(conflicts)
 }

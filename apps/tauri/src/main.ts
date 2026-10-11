@@ -839,6 +839,7 @@ function render(): void {
   }
   if (patchView(appRoot, view)) wireHandlers();
   syncDraftControls();
+  routingWizard.setVisible(document.visibilityState === 'visible' && (activeSection === 'audio' || activeSection === 'settings'));
 }
 
 function readConfigForm(): GuiConfig {
@@ -1557,6 +1558,7 @@ window.setInterval(async () => {
   }
 }, 1000);
 document.addEventListener('visibilitychange', () => {
+  routingWizard.setVisible(document.visibilityState === 'visible' && (activeSection === 'audio' || activeSection === 'settings'));
   if (!isSplashWindow() && document.visibilityState === 'visible') void resyncSnapshot();
 });
 applyTheme();

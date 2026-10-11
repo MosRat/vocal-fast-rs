@@ -1,15 +1,19 @@
-import type { AudioDeviceCatalog, AudioDeviceInfo, Snapshot } from './types.ts';
+import type { AudioDeviceCatalog, AudioDeviceInfo, GuiConfig, Snapshot } from './types.ts';
 
 export interface RoutingRequest { monitor: boolean }
 export interface ParameterChange { parameter: string; before: number; after: number }
+export interface RoutingConflict { parameter: string; current: number | null; original: number; applied: number }
+export interface RoutingDeviation { parameter: string; current: number | null; expected: number }
 export interface RoutingPlan { request: RoutingRequest; changes: ParameterChange[]; a1Device: string; token: string }
-export interface RouteSelection { captureId: string | null; renderId: string | null }
+export interface RouteSelection { captureId: string | null; renderId: string | null; b2Id?: string | null }
 export interface RoutingStatus {
   supported: boolean; installed: boolean; running: boolean; edition: number | null;
   version: string | null; installationDirectory: string | null; message: string;
   a1Device: string | null; routeReady: boolean; monitor: boolean;
   auxLevel: number | null; b2Level: number | null; backupPath: string | null;
   selection: { before: RouteSelection; after: RouteSelection } | null;
+  routeChanges: RoutingDeviation[];
+  restoreConflicts: RoutingConflict[];
 }
 export interface RoutingView { status: RoutingStatus; devices: AudioDeviceCatalog }
 export interface RoutingApplied { snapshot: Snapshot; view: RoutingView }
@@ -34,4 +38,25 @@ export function routingDeviceIssue(devices: AudioDeviceInfo[], captureId: string
 export function levelDb(level: number | null): string {
   if (level === null || !Number.isFinite(level) || level < 0) return 'Unavailable';
   return level > 0 ? `${(20 * Math.log10(level)).toFixed(1)} dBFS` : 'Silence';
+}
+
+export function routingValue(value: number | null): string {
+  return value === null || !Number.isFinite(value) ? 'Invalid' : value.toString();
+}
+
+/** Mixer readiness alone does not establish a working app-to-device path. */
+export function routingConnectionIssue(status: RoutingStatus, devices: AudioDeviceInfo[], config: Pick<GuiConfig, 'inputDevice' | 'outputDevice'>): string | null {
+  const selection = status.selection?.after;
+  if (!selection) return null;
+  const b2 = devices.filter(d => endpointRole(d) === 'b2Recording');
+  if (!selection.b2Id && b2.length > 1) {
+    return 'This older connection record does not identify B2. Restore it and set up again to select the target microphone.';
+  }
+  const issue = routingDeviceIssue(devices, selection.captureId ?? '', selection.renderId ?? '',
+    selection.b2Id ?? (b2.length === 1 ? b2[0].id : ''));
+  if (issue) return issue;
+  if (config.inputDevice !== selection.captureId || config.outputDevice !== selection.renderId) {
+    return 'vocal-fast devices differ from the saved connection. Restore the saved capture/render selections in Audio routing before using this connection.';
+  }
+  return null;
 }

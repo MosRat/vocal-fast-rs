@@ -2,7 +2,8 @@ import { escapeHtml as e } from './format';
 import { icon } from './icons';
 import { on } from './view';
 import { normalizeError } from './error-report';
-import { endpointRole, levelDb, routingDeviceIssue, type RoutingApplied, type RoutingPlan, type RoutingView } from './routing-types';
+import { endpointRole, levelDb, routingDeviceIssue, routingConnectionIssue, routingValue, type RoutingApplied, type RoutingPlan, type RoutingStatus, type RoutingView } from './routing-types';
+import { RoutingMonitor } from './routing-monitor';
 import type { AudioDeviceCatalog, GuiConfig } from './types';
 import './routing-wizard.css';
 
@@ -32,11 +33,40 @@ export class RoutingWizard {
   private renderId = '';
   private b2Id = '';
   private monitor = false;
-  constructor(private deps: Dependencies) {}
+  private visible = false;
+  private pollError: string | null = null;
+  private lastObserved: number | null = null;
+  private readonly monitorStatus: RoutingMonitor<RoutingStatus>;
+
+  constructor(private deps: Dependencies) {
+    this.monitorStatus = new RoutingMonitor(
+      () => this.deps.invoke<RoutingStatus>('routing_mixer_status'),
+      status => {
+        if (!this.view) return;
+        this.view = { ...this.view, status };
+        this.observeSelection(status);
+        this.pollError = null;
+        this.lastObserved = Date.now();
+        if (status.backupPath) this.step = 3;
+        else if (this.step === 3) this.step = 0;
+        this.deps.changed();
+      },
+      error => { this.pollError = normalizeError(error).message; this.deps.changed(); },
+      { set: (callback, delay) => window.setTimeout(callback, delay), clear: handle => window.clearTimeout(handle as number) },
+    );
+  }
+
+  /** Called for both route changes and WebView visibility changes. */
+  setVisible(visible: boolean): void {
+    this.visible = visible;
+    this.monitorStatus.setEnabled(visible && this.opened && !this.pending && this.deps.native()
+      && !!this.view && (this.step === 0 || this.step === 3));
+  }
 
   private async task(work: () => Promise<void>): Promise<void> {
     if (this.pending) return;
-    this.pending = true; this.error = null; this.notice = null; this.deps.changed();
+    this.pending = true; this.error = null; this.notice = null;
+    this.setVisible(this.visible); this.deps.changed();
     try { await work(); }
     catch (error) {
       this.error = normalizeError(error).message;
@@ -47,28 +77,37 @@ export class RoutingWizard {
         try { await this.detect(); } catch { /* Preserve the original failure. */ }
       }
     }
-    finally { this.pending = false; this.deps.changed(); }
+    finally { this.pending = false; this.setVisible(this.visible); this.deps.changed(); }
   }
 
   private observe(view: RoutingView): void {
     this.view = view;
+    this.pollError = null;
+    this.lastObserved = Date.now();
     this.deps.devices(view.devices);
     const devices = view.devices.devices;
-    if (view.status.selection) {
-      this.captureId = view.status.selection.after.captureId ?? '';
-      this.renderId = view.status.selection.after.renderId ?? '';
-      this.monitor = view.status.monitor;
-    }
+    this.observeSelection(view.status);
     const candidates = (role: ReturnType<typeof endpointRole>) => devices.filter(d => endpointRole(d) === role);
     const microphones = candidates('physical').filter(d => d.input);
     if (!view.status.selection && !microphones.some(d => d.id === this.captureId)) {
       this.captureId = microphones.find(d => d.id === this.deps.config().inputDevice)?.id ?? microphones.find(d => d.defaultInput)?.id ?? (microphones.length === 1 ? microphones[0].id : '');
     }
     for (const [role, key] of [['auxPlayback', 'renderId'], ['b2Recording', 'b2Id']] as const) {
-      if (key === 'renderId' && view.status.selection) continue;
+      // A saved connection must keep the chosen endpoint even if it is unplugged
+      // or another device could match. Expose the missing ID for diagnosis.
+      if (view.status.selection && (key === 'renderId' || view.status.selection.after.b2Id)) continue;
       const choices = candidates(role);
       if (!choices.some(d => d.id === this[key])) this[key] = choices.length === 1 ? choices[0].id : '';
     }
+  }
+
+  private observeSelection(status: RoutingStatus): void {
+    if (!status.selection) return;
+    this.captureId = status.selection.after.captureId ?? '';
+    this.renderId = status.selection.after.renderId ?? '';
+    // Legacy recovery files did not contain B2. Preserve an existing choice.
+    if (status.selection.after.b2Id) this.b2Id = status.selection.after.b2Id;
+    this.monitor = status.monitor;
   }
 
   private async detect(): Promise<void> {
@@ -76,11 +115,23 @@ export class RoutingWizard {
     this.observe(await this.deps.invoke<RoutingView>('routing_status'));
     if (this.view?.status.backupPath) this.step = 3;
     else if (this.step === 3) this.step = 0;
+    else if (this.step === 2) this.step = 1;
+  }
+
+  private diagnostics(status: RoutingStatus | undefined): string {
+    if (!status?.running || status.edition !== 2) return '';
+    const deviations = status.routeChanges ?? [];
+    const conflicts = status.restoreConflicts ?? [];
+    const route = deviations.length ? `<details><summary>${deviations.length} settings differ from the saved connection</summary><div class="routing-table-wrap"><table><thead><tr><th>Parameter</th><th>Current</th><th>Connection</th></tr></thead><tbody>${deviations.map(d => `<tr><td>${e(d.parameter)}</td><td>${e(routingValue(d.current))}</td><td>${d.expected}</td></tr>`).join('')}</tbody></table></div></details>` : '';
+    const restoration = conflicts.length ? `<div class="routing-hint" role="status"><strong>Restore blocked by manual mixer changes</strong><p>Return these parameters to their original or applied values in Banana, then restore. Your changes will not be overwritten.</p><div class="routing-table-wrap"><table><thead><tr><th>Parameter</th><th>Current</th><th>Original</th><th>Applied</th></tr></thead><tbody>${conflicts.map(c => `<tr><td>${e(c.parameter)}</td><td>${e(routingValue(c.current))}</td><td>${c.original}</td><td>${c.applied}</td></tr>`).join('')}</tbody></table></div></div>` : '';
+    return route + restoration;
   }
 
   render(prefix: string, locked: boolean): string {
     const native = this.deps.native();
     const status = this.view?.status;
+    const observation = this.lastObserved === null ? '' : `Last checked ${new Date(this.lastObserved).toLocaleTimeString()}.`;
+    const connectionIssue = status ? routingConnectionIssue(status, this.view?.devices.devices ?? [], this.deps.config()) : null;
     const disable = locked || this.pending || !native;
     const action = (key: string, label: string, disabled = false, primary = false) => `<button type="button" class="button ${primary ? 'primary' : 'secondary'}" data-routing-action="${key}" ${disabled ? 'disabled' : ''}>${e(label)}</button>`;
     const deviceLabel = (id: string) => this.view?.devices.devices.find(d => d.id === id)?.name ?? id;
@@ -93,18 +144,18 @@ export class RoutingWizard {
     let body = '';
     if (this.opened) {
       if (this.step === 0) {
-        body = `<section class="routing-step"><h4>1. Install and detect Banana</h4><p>Banana provides the virtual microphone. Install from the official website with administrator rights, reboot Windows, then detect again.</p><div class="routing-actions">${action('download', 'Official download', !native)}${action('manual', 'User guide', !native)}${action('detect', this.pending ? 'Detecting…' : 'Detect devices', this.pending || !native)}${action('start', status?.running ? 'Open Banana' : 'Start Banana', disable || !status?.installed || !!status?.edition && status.edition !== 2)}</div>${status ? `<div class="routing-status" role="status"><strong>${status.running ? `Voicemeeter ${e(status.version ?? '')}` : status.installed ? 'Installed' : 'Not detected'}</strong><span>${e(status.message)}</span></div>` : ''}<p>Select your headphones or speakers under <strong>Hardware Out → A1</strong> in Banana. A1 clocks its audio engine, including the virtual output. Use headphones if you enable monitoring.</p>${status?.a1Device ? `<p class="routing-success">A1: ${e(status.a1Device)}</p>` : ''}<div class="routing-actions">${action('next', 'Choose connection', disable || !status?.running || status.edition !== 2 || !status.a1Device, true)}</div></section>`;
+        body = `<section class="routing-step"><h4>1. Install and detect Banana</h4><p>Banana provides the virtual microphone. Install from the official website with administrator rights, reboot Windows, then detect again.</p><div class="routing-actions">${action('download', 'Official download', !native)}${action('manual', 'User guide', !native)}${action('detect', this.pending ? 'Detecting…' : 'Detect devices', this.pending || !native)}${action('start', status?.running ? 'Open Banana' : 'Start Banana', disable || !status?.installed || !!status?.edition && status.edition !== 2)}</div>${status ? `<div class="routing-status" role="status"><strong>${status.running ? `Voicemeeter ${e(status.version ?? '')}` : status.installed ? 'Installed' : 'Not detected'}</strong><span>${e(status.message)}</span></div>` : ''}<p>Select your headphones or speakers under <strong>Hardware Out → A1</strong> in Banana. A1 clocks its audio engine, including the virtual output. Use headphones if you enable monitoring.</p>${status?.a1Device ? `<p class="routing-success">A1: ${e(status.a1Device)}</p>` : ''}<div class="routing-actions">${action('next', 'Choose connection', disable || !status?.running || status.edition !== 2 || !status.a1Device || !!this.pollError, true)}${action('sound', 'Windows Sound', !native)}</div></section>`;
       } else if (this.step === 1) {
-        body = `<section class="routing-step"><h4>2. Choose the connection</h4><div class="routing-fields">${select('captureId', 'Your physical microphone', 'physical')}${select('renderId', 'vocal-fast output → AUX playback', 'auxPlayback')}${select('b2Id', 'Chat / game microphone ← B2 recording', 'b2Recording')}</div><label class="routing-check"><input type="checkbox" data-routing-field="monitor" ${this.monitor ? 'checked' : ''} ${disable ? 'disabled' : ''}/>Listen to the converted voice through A1 headphones</label><p>Device labels “Input” and “Output” describe Voicemeeter's side. This wizard connects the correct Windows playback and recording endpoints.</p>${issue ? `<p class="routing-hint">${e(issue)}</p>` : ''}<div class="routing-actions">${action('back', 'Back', this.pending)}${action('preview', 'Review connection', disable || !!issue, true)}</div></section>`;
+        body = `<section class="routing-step"><h4>2. Choose the connection</h4><div class="routing-fields">${select('captureId', 'Your physical microphone', 'physical')}${select('renderId', 'vocal-fast output → AUX playback', 'auxPlayback')}${select('b2Id', 'Chat / game microphone ← B2 recording', 'b2Recording')}</div><label class="routing-check"><input type="checkbox" data-routing-field="monitor" ${this.monitor ? 'checked' : ''} ${disable ? 'disabled' : ''}/>Listen to the converted voice through A1 headphones</label><p>Device labels “Input” and “Output” describe Voicemeeter's side. This wizard connects the correct Windows playback and recording endpoints.</p><p>Audio formats adapt automatically on Start. Keep Windows “Listen to this device” off when using A1 monitoring, to avoid hearing two copies.</p>${issue ? `<p class="routing-hint">${e(issue)}</p>` : ''}<div class="routing-actions">${action('back', 'Back', this.pending)}${action('detect', 'Refresh devices', this.pending || !native)}${action('sound', 'Windows Sound', !native)}${action('preview', 'Review connection', disable || !!issue, true)}</div></section>`;
       } else if (this.step === 2) {
         const changed = this.plan?.changes.filter(c => c.before !== c.after) ?? [];
         body = `<section class="routing-step"><h4>3. Review and apply</h4>${route}<dl class="routing-details"><dt>Capture</dt><dd>${e(deviceLabel(this.captureId))}</dd><dt>Render</dt><dd>${e(deviceLabel(this.renderId))}</dd><dt>Target app microphone</dt><dd>${e(deviceLabel(this.b2Id))}</dd><dt>Listen on A1</dt><dd>${this.monitor ? e(this.plan?.a1Device ?? '') : 'Off'}</dd></dl><p>This preset sends only AUX to B2, disables other strips' B2 sends and Solo switches, sets AUX/B2 gains to 0 dB, and removes AUX sends to B1/A2/A3. Existing settings are saved for restoration.</p><details><summary>${changed.length} mixer parameters will change</summary><div class="routing-table-wrap"><table><thead><tr><th>Parameter</th><th>Before</th><th>After</th></tr></thead><tbody>${changed.map(c => `<tr><td>${e(c.parameter)}</td><td>${c.before}</td><td>${c.after}</td></tr>`).join('')}</tbody></table></div></details><div class="routing-actions">${action('back', 'Back', this.pending)}${action('apply', this.pending ? 'Applying…' : 'Apply connection', disable || !this.plan || !!issue || !!status?.backupPath, true)}</div></section>`;
       } else {
         const target = deviceLabel(this.b2Id) || 'Voicemeeter Out B2 / Voicemeeter AUX Output';
-        body = `<section class="routing-step"><h4>4. Use your virtual microphone</h4>${route}<p class="${status?.routeReady ? 'routing-success' : 'routing-hint'}">${e(status?.message ?? 'Refresh the connection status.')}</p><p>In Discord, your game or recording app, select <strong>${e(target)}</strong> as the microphone. Start a stream in vocal-fast, speak, then refresh the levels below.</p><div class="routing-levels"><span>AUX input <strong>${levelDb(status?.auxLevel ?? null)}</strong></span><span>B2 output <strong>${levelDb(status?.b2Level ?? null)}</strong></span></div><p class="field-hint">Levels are snapshots from the mixer. Silence before starting a stream is expected. These levels do not prove which input a separate app selected.</p>${status?.backupPath ? `<p class="routing-backup">Restoration record: <span>${e(status.backupPath)}</span></p>` : ''}<div class="routing-actions">${action('studio', 'Open Studio')}${action('detect', 'Refresh route and levels', this.pending || !native)}${action('start', status?.running ? 'Open Banana' : 'Start Banana', disable || !status?.installed || !!status?.edition && status.edition !== 2)}${action('sound', 'Windows Sound', !native)}${action('restore', this.pending ? 'Restoring…' : 'Restore previous connection', disable || !status?.backupPath)}</div></section>`;
+        body = `<section class="routing-step"><h4>4. Use your virtual microphone</h4>${route}<p class="${status?.routeReady && !connectionIssue && !this.pollError ? 'routing-success' : 'routing-hint'}">${e(status?.message ?? 'Refresh the connection status.')}</p>${connectionIssue ? `<p class="routing-hint">${e(connectionIssue)}</p>` : ''}<p>In Discord, your game or recording app, select <strong>${e(target)}</strong> as the microphone. Start a stream in vocal-fast and speak. Levels update while this guide is visible.</p><div class="routing-levels"><span>AUX input <strong>${levelDb(this.pollError ? null : status?.auxLevel ?? null)}</strong></span><span>B2 output <strong>${levelDb(this.pollError ? null : status?.b2Level ?? null)}</strong></span></div><p class="field-hint">Silence before starting a stream is expected. Check the target app's input meter to confirm its microphone selection.</p>${this.diagnostics(status)}${status?.backupPath ? `<p class="routing-backup">Restoration record: <span>${e(status.backupPath)}</span></p>` : ''}<div class="routing-actions">${action('studio', 'Open Studio')}${action('detect', 'Refresh devices and route', this.pending || !native)}${action('start', status?.running ? 'Open Banana' : 'Start Banana', disable || !status?.installed || !!status?.edition && status.edition !== 2)}${action('sound', 'Windows Sound', !native)}${action('restore', this.pending ? 'Restoring…' : 'Restore previous connection', disable || !status?.backupPath || !status.running || status.edition !== 2 || !!this.pollError)}</div></section>`;
       }
     }
-    return `<section id="${e(prefix)}" class="routing-wizard" aria-label="Virtual microphone setup"><div class="routing-heading">${icon('speaker', 18)}<div><h3>Virtual microphone setup</h3><p>Connect your converted voice to games, calls and recording apps.</p></div>${action(this.opened ? 'close' : 'open', this.opened ? 'Close guide' : 'Set up', this.pending)}</div>${!native && this.opened ? '<p class="routing-hint">The configuration assistant needs the Windows desktop application.</p>' : ''}${locked && this.opened ? '<p class="routing-hint">Stop the stream and finish pending configuration changes before applying or restoring a connection.</p>' : ''}${this.error ? `<p class="routing-error" role="alert">${e(this.error)}</p>` : ''}${this.notice ? `<p class="routing-success" role="status">${e(this.notice)}</p>` : ''}${this.opened ? `<ol class="routing-steps" aria-label="Setup steps">${['Install', 'Devices', 'Review', 'Use'].map((s,i) => `<li ${i===this.step ? 'aria-current="step"' : ''}><span>${i+1}</span>${s}</li>`).join('')}</ol>${body}` : ''}</section>`;
+    return `<section id="${e(prefix)}" class="routing-wizard" aria-label="Virtual microphone setup"><div class="routing-heading">${icon('speaker', 18)}<div><h3>Virtual microphone setup</h3><p>Connect your converted voice to games, calls and recording apps.</p></div>${action(this.opened ? 'close' : 'open', this.opened ? 'Close guide' : 'Set up', this.pending)}</div>${!native && this.opened ? '<p class="routing-hint">The configuration assistant needs the Windows desktop application.</p>' : ''}${locked && this.opened ? '<p class="routing-hint">Stop the stream and finish pending configuration changes before applying or restoring a connection.</p>' : ''}${this.error ? `<p class="routing-error" role="alert">${e(this.error)}</p>` : ''}${this.pollError && this.opened ? `<p class="routing-error" role="alert">Status refresh failed: ${e(this.pollError)}. Displayed settings were last checked successfully at the time below.</p>` : ''}${this.notice ? `<p class="routing-success" role="status">${e(this.notice)}</p>` : ''}${this.opened ? `<ol class="routing-steps" aria-label="Setup steps">${['Install', 'Devices', 'Review', 'Use'].map((s,i) => `<li ${i===this.step ? 'aria-current="step"' : ''}><span>${i+1}</span>${s}</li>`).join('')}</ol>${body}${observation ? `<p class="field-hint">${e(observation)}</p>` : ''}` : ''}</section>`;
   }
 
   wire(locked: boolean): void {
@@ -112,7 +163,7 @@ export class RoutingWizard {
       root.querySelectorAll<HTMLButtonElement>('[data-routing-action]').forEach(button => on(button, 'click', () => {
         const key = button.dataset.routingAction;
         if (this.pending || button.disabled) return;
-        if (key === 'close') { this.opened = false; this.deps.changed(); return; }
+        if (key === 'close') { this.opened = false; this.setVisible(this.visible); this.deps.changed(); return; }
         if (key === 'open') { this.opened = true; if (this.deps.native()) void this.task(() => this.detect()); else this.deps.changed(); return; }
         if (key === 'next') { this.step = 1; this.deps.changed(); return; }
         if (key === 'back') { this.step = Math.max(0, this.step-1); this.plan = null; this.deps.changed(); return; }

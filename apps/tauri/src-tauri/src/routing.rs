@@ -61,6 +61,18 @@ pub async fn routing_status(
         .map_err(|e| GuiError::Internal(e.to_string()))?
 }
 
+/// Lightweight monitoring avoids enumerating Windows endpoints on every tick.
+#[tauri::command]
+pub async fn routing_mixer_status(app: tauri::AppHandle) -> GuiResult<RoutingStatus> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<RoutingManager>()
+            .status()
+            .map_err(routing_error)
+    })
+    .await
+    .map_err(|e| GuiError::Internal(e.to_string()))?
+}
+
 #[tauri::command]
 pub async fn routing_start_banana(
     app: tauri::AppHandle,
@@ -111,10 +123,12 @@ pub async fn routing_apply(
                 let before = RouteSelection {
                     capture_id: config.input_device.clone(),
                     render_id: config.output_device.clone(),
+                    b2_id: None,
                 };
                 let after = RouteSelection {
                     capture_id: Some(request.capture_id.clone()),
                     render_id: Some(request.render_id.clone()),
+                    b2_id: Some(request.b2_id.clone()),
                 };
                 let mut next = config.clone();
                 next.input_device = after.capture_id.clone();
@@ -157,14 +171,28 @@ pub async fn routing_restore(
         let manager = app.state::<RoutingManager>();
         state.with_idle_routing(expected_revision, "routing_restore", |runtime, config| {
             let status = manager.status().map_err(routing_error)?;
+            // Diagnose known mixer conflicts before persisting app selections.
+            // The controller checks again immediately before vendor writes.
+            if let Some(conflict) = status.restore_conflicts.first() {
+                return Err(routing_error(vocal_routing::RoutingError::RestoreConflict(
+                    conflict.to_string(),
+                )));
+            }
             let selection = status
                 .selection
                 .ok_or_else(|| routing_error(vocal_routing::RoutingError::NoBackup))?;
             let current = RouteSelection {
                 capture_id: config.input_device.clone(),
                 render_id: config.output_device.clone(),
+                // B2 is a target-app endpoint, outside GuiConfig. Only compare
+                // the app's capture/render choices when guarding restoration.
+                b2_id: None,
             };
-            if current != selection.after && current != selection.before {
+            let same_app_selection = |candidate: &RouteSelection| {
+                current.capture_id == candidate.capture_id
+                    && current.render_id == candidate.render_id
+            };
+            if !same_app_selection(&selection.after) && !same_app_selection(&selection.before) {
                 return Err(routing_error(vocal_routing::RoutingError::Conflict));
             }
             let mut next = config.clone();

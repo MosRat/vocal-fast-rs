@@ -89,6 +89,7 @@ pub fn run() {
             commands::subscribe_preparation,
             commands::list_audio_devices,
             routing::routing_status,
+            routing::routing_mixer_status,
             routing::routing_start_banana,
             routing::routing_preview,
             routing::routing_apply,

@@ -42,9 +42,13 @@ are disabled; AUX → A1 follows the monitoring checkbox. A1 hardware selection
 and existing mixer EQ/DSP remain user settings. If the converted voice has an
 unexpected effect, inspect AUX/B2's existing EQ and processing in Banana.
 
-**Refresh route and levels** reads AUX input/B2 output peak snapshots. Silence
-while the vocal-fast stream is stopped is normal. A nonzero B2 level confirms
-signal in the mixer; the target app's input meter confirms its selection.
+The open guide refreshes AUX input/B2 output peak snapshots automatically.
+**Refresh devices and route** also reloads Windows endpoints after a device
+change. Silence while the vocal-fast stream is stopped is normal. A nonzero B2
+level confirms signal in the mixer; the target app's input meter confirms its
+selection. Keep Windows **Listen to this device** off when monitoring through
+A1 to avoid hearing two copies. The streaming backend selects/resamples audio
+formats automatically on Start; the guide does not change driver buffer sizes.
 
 ## Architecture and lifetime
 
@@ -82,8 +86,10 @@ publishes it atomically:
 
 On Windows this is under `%LOCALAPPDATA%/<app identifier>/routing/`.
 The assistant displays the full path. The record contains the original/desired
-allowlisted mixer parameters and vocal-fast endpoint IDs. It survives app
-restarts. Another preset cannot replace an active recovery record.
+allowlisted mixer parameters and vocal-fast endpoint IDs, including the chosen
+B2 recording endpoint. It survives app restarts. Older records without the B2
+field remain readable; an ambiguous B2 device prompts the user to restore and
+set up again. Another preset cannot replace an active recovery record.
 
 Writes are asynchronous in the vendor API; the controller refreshes and verifies
 the requested values with a bounded timeout. An apply failure attempts to restore
@@ -92,12 +98,24 @@ explains this. The Tauri adapter saves endpoint selection after mixer apply;
 if that save fails it restores the mixer. A crash between those steps leaves a
 recovery record that accepts either original or applied device selections.
 
-**Restore previous connection** restores mixer parameters and vocal-fast device
-selections, then removes the recovery record. A later manual change to an
-affected mixer parameter or to vocal-fast's selected devices causes a conflict
-instead of silently overwriting that edit. Return the conflicting setting to its
-applied/original value, then retry. A stopped Banana can be started before retrying.
-Malformed, oversized or unexpected recovery records are rejected.
+**Restore previous connection** restores vocal-fast device selections and only
+mixer parameters that this transaction actually changed, then removes the
+recovery record. Settings that already matched the preset are left under the
+user's control. A later manual change to an affected parameter or to vocal-fast's
+selected devices causes a conflict. The guide lists each conflicting value and
+the original/applied values; return it to either one, then retry. Known mixer
+conflicts are reported before saving app device selections, and checked again
+immediately before restoring mixer values. A stopped Banana can be started
+before retrying. Malformed, oversized or unexpected recovery records are rejected.
+
+While the guide is open on Audio routing or Settings, lightweight mixer status
+polling refreshes levels and deviations once per second, after the prior read
+finishes. It does not enumerate Windows endpoints on the polling path, stops
+while the page/window is hidden or a setup operation is pending, and discards
+late replies after leaving and reopening the guide. Device lists refresh on
+explicit detection. Mixer readiness and app device selection are checked
+separately; a configured mixer cannot hide a missing endpoint or changed
+vocal-fast capture/render selection.
 
 ## Distribution and references
 
@@ -127,12 +145,14 @@ endpoints. Successful physical microphone
 through a target application's B2 input requires that hardware setup; unit/UI
 tests do not establish live audio latency or audibility.
 
-Validation: root all-feature check and 261 workspace tests passed (20 ignored);
-29 Tauri tests, 33 frontend tests, production frontend build and the Windows
+Validation: root all-feature check and 264 workspace tests passed (20 ignored);
+29 Tauri tests, 38 frontend tests, production frontend build and the Windows
 TensorRT Debug build passed. A local Playwright fixture additionally exercised
 the four-step assistant, exact apply arguments, virtual-capture exclusion,
 session locks, restart/failed-apply recovery, restoration, escaping and
-light/dark/620 px layouts. Generated scripts/screenshots remain under
+light/dark/620 px layouts. Additional regression coverage verifies B2 identity
+after restart, automatic mixer-only refresh, restoration conflicts, stopped
+mixer controls and hidden-page polling. Generated scripts/screenshots remain under
 `target/windows-ui-probe/`.
 
 ```powershell

@@ -5,8 +5,9 @@ use std::{
 };
 
 use crate::{
-    RemoteControl, RoutingConflict, RoutingDeviation, RoutingError, RoutingPlan, RoutingRequest,
-    RoutingResult, RoutingStatus, SelectionChange, banana_aux_recipe,
+    A1Output, RemoteControl, RoutingConflict, RoutingDeviation, RoutingError, RoutingPlan,
+    RoutingRequest, RoutingResult, RoutingStatus, RoutingStringConflict, SelectionChange,
+    banana_aux_recipe,
     journal::{Journal, valid_value},
     types::Backup,
 };
@@ -53,6 +54,8 @@ impl Controller {
             installation_directory: None,
             message: String::new(),
             a1_device: None,
+            a1_device_id: None,
+            a1_devices: Vec::new(),
             route_ready: false,
             monitor: false,
             aux_level: None,
@@ -63,6 +66,7 @@ impl Controller {
             selection: backup.as_ref().map(|b| b.selection.clone()),
             route_changes: Vec::new(),
             restore_conflicts: Vec::new(),
+            restore_device_conflicts: Vec::new(),
         };
         let result = (|| {
             let remote = connect(&mut self.session)?;
@@ -72,22 +76,27 @@ impl Controller {
             status.version = Some(remote.version()?);
             require_banana(edition)?;
             remote.refresh()?;
-            status.a1_device = remote.a1_device()?;
+            status.a1_devices = remote.output_devices()?;
+            let a1 = remote.a1_device()?;
+            status.a1_device = a1.as_ref().map(|device| device.name.clone());
+            status.a1_device_id = a1.as_ref().map(|device| device.id.clone());
             status.monitor = remote.get_float("Strip[4].A1")? > 0.5;
             let request = backup
                 .as_ref()
                 .map(|b| b.request.clone())
                 .unwrap_or(RoutingRequest {
                     monitor: status.monitor,
+                    a1_device_id: None,
                 });
             status.route_changes = recipe_changes(remote, &request)?;
             status.route_ready = status.route_changes.is_empty() && status.a1_device.is_some();
             if let Some(backup) = &backup {
                 status.restore_conflicts = restore_conflicts(remote, backup)?;
+                status.restore_device_conflicts = restore_device_conflicts(remote, backup)?;
             }
             (status.aux_level, status.b2_level) = remote.levels();
             status.message = if status.a1_device.is_none() {
-                "Select a physical output for A1 in Banana so its audio engine can run".into()
+                "Select a physical output for A1 in this setup so its audio engine can run".into()
             } else if status.route_ready {
                 "Banana AUX is isolated and routed to B2".into()
             } else if backup.is_some() {
@@ -115,7 +124,20 @@ impl Controller {
         match remote.edition() {
             Ok(2) => remote.show_banana(),
             Ok(other) => Err(RoutingError::WrongEdition(other)),
-            Err(RoutingError::NotRunning) => remote.start_banana(),
+            Err(RoutingError::NotRunning) => {
+                remote.start_banana()?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    match remote.edition() {
+                        Ok(2) => return Ok(()),
+                        Ok(other) => return Err(RoutingError::WrongEdition(other)),
+                        Err(RoutingError::NotRunning) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
             Err(error) => Err(error),
         }
     }
@@ -138,24 +160,33 @@ impl Controller {
         if plan.token != token {
             return Err(RoutingError::Conflict);
         }
+        let a1_before = plan.a1_before.clone();
+        let a1_after = plan.a1_target.clone();
         let backup = Backup {
-            schema_version: 1,
+            schema_version: 2,
             edition: 2,
             request,
             changes: plan.changes,
             selection,
+            a1_before,
+            a1_after: Some(a1_after),
         };
         self.journal.write(&backup)?; // Durable journal precedes the first vendor write.
         let values = changed_parameters(&backup)
             .map(|c| (c.parameter.clone(), c.after))
             .collect::<Vec<_>>();
-        let applied = if values.is_empty() {
-            Ok(())
-        } else {
-            remote
-                .set_floats(&values)
-                .and_then(|_| confirm(remote, &values))
-        };
+        let a1_changed = !same_a1(backup.a1_before.as_ref(), backup.a1_after.as_ref());
+        let applied = (|| {
+            if a1_changed {
+                remote.set_a1_device(backup.a1_after.as_ref())?;
+                confirm_a1(remote, backup.a1_after.as_ref())?;
+            }
+            if !values.is_empty() {
+                remote.set_floats(&values)?;
+                confirm(remote, &values)?;
+            }
+            Ok::<_, RoutingError>(())
+        })();
         if let Err(error) = applied {
             if let Err(rollback) = restore_remote(remote, &backup) {
                 return Err(RoutingError::Rollback {
@@ -213,9 +244,29 @@ fn build_plan(
     let edition = remote.edition()?;
     require_banana(edition)?;
     remote.refresh()?;
-    let a1_device = remote.a1_device()?.ok_or_else(|| {
-        RoutingError::Verification("Select an A1 physical output in Banana first".into())
-    })?;
+    let a1_before = remote.a1_device()?;
+    let outputs = remote.output_devices()?;
+    let a1_target = request
+        .a1_device_id
+        .as_deref()
+        .map(|id| {
+            outputs
+                .iter()
+                .find(|device| device.id == id)
+                .cloned()
+                .ok_or_else(|| {
+                    RoutingError::Verification(
+                        "The selected A1 output is no longer available; refresh devices".into(),
+                    )
+                })
+        })
+        .transpose()?
+        .or(a1_before.clone())
+        .ok_or_else(|| {
+            RoutingError::Verification(
+                "Choose a physical output for A1 before reviewing the connection".into(),
+            )
+        })?;
     let mut changes = Vec::new();
     for (parameter, after) in banana_aux_recipe(&request) {
         let before = remote.get_float(&parameter)?;
@@ -230,13 +281,16 @@ fn build_plan(
             after,
         });
     }
-    let token = serde_json::to_string(&(edition, &request, &a1_device, &changes))
+    let token = serde_json::to_string(&(edition, &request, &a1_before, &a1_target, &changes))
         .map_err(|e| RoutingError::Storage(e.to_string()))?;
     Ok(RoutingPlan {
         request,
         changes,
-        a1_device,
+        a1_device: a1_target.name.clone(),
+        a1_device_id: a1_target.id.clone(),
         token,
+        a1_before,
+        a1_target,
     })
 }
 
@@ -280,20 +334,59 @@ fn confirm(remote: &mut dyn RemoteControl, values: &[(String, f32)]) -> RoutingR
     }
 }
 
+fn confirm_a1(remote: &mut dyn RemoteControl, expected: Option<&A1Output>) -> RoutingResult<()> {
+    let start = Instant::now();
+    loop {
+        remote.refresh()?;
+        let actual = remote.a1_device()?;
+        if same_a1(actual.as_ref(), expected) {
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_millis(1_500) {
+            return Err(RoutingError::Verification(
+                "Bus[0].device (A1 output)".into(),
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn same_a1(left: Option<&A1Output>, right: Option<&A1Output>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            left.id == right.id
+                || (left.driver == right.driver && left.name.eq_ignore_ascii_case(&right.name))
+        }
+        _ => false,
+    }
+}
+
 fn restore_remote(remote: &mut dyn RemoteControl, backup: &Backup) -> RoutingResult<()> {
     require_banana(remote.edition()?)?;
     remote.refresh()?;
     if let Some(conflict) = restore_conflicts(remote, backup)?.first() {
         return Err(RoutingError::RestoreConflict(conflict.to_string()));
     }
+    if let Some(conflict) = restore_device_conflicts(remote, backup)?.first() {
+        return Err(RoutingError::RestoreConflict(format!(
+            "{} currently resolves to {}; return it to the original or applied device before restoring",
+            conflict.parameter,
+            conflict.current.as_deref().unwrap_or("none")
+        )));
+    }
     let values = changed_parameters(backup)
         .map(|c| (c.parameter.clone(), c.before))
         .collect::<Vec<_>>();
-    if values.is_empty() {
-        return Ok(());
+    if !same_a1(backup.a1_before.as_ref(), backup.a1_after.as_ref()) {
+        remote.set_a1_device(backup.a1_before.as_ref())?;
+        confirm_a1(remote, backup.a1_before.as_ref())?;
     }
-    remote.set_floats(&values)?;
-    confirm(remote, &values)
+    if !values.is_empty() {
+        remote.set_floats(&values)?;
+        confirm(remote, &values)?;
+    }
+    Ok(())
 }
 
 /// The full recipe is journaled for schema validation, but only parameters
@@ -324,4 +417,25 @@ fn restore_conflicts(
         }
     }
     Ok(conflicts)
+}
+
+fn restore_device_conflicts(
+    remote: &mut dyn RemoteControl,
+    backup: &Backup,
+) -> RoutingResult<Vec<RoutingStringConflict>> {
+    if same_a1(backup.a1_before.as_ref(), backup.a1_after.as_ref()) {
+        return Ok(Vec::new());
+    }
+    let current = remote.a1_device()?;
+    if same_a1(current.as_ref(), backup.a1_before.as_ref())
+        || same_a1(current.as_ref(), backup.a1_after.as_ref())
+    {
+        return Ok(Vec::new());
+    }
+    Ok(vec![RoutingStringConflict {
+        parameter: "Bus[0].device".into(),
+        current: current.map(|device| device.name),
+        original: backup.a1_before.as_ref().map(|device| device.name.clone()),
+        applied: backup.a1_after.as_ref().map(|device| device.name.clone()),
+    }])
 }

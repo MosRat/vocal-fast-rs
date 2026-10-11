@@ -1,20 +1,22 @@
 import type { AudioDeviceCatalog, AudioDeviceInfo, GuiConfig, Snapshot } from './types.ts';
 
-export interface RoutingRequest { monitor: boolean }
+export interface RoutingRequest { monitor: boolean; a1DeviceId: string | null }
+export interface A1Output { id: string; name: string; hardwareId: string; driver: 'mme' | 'wdm' | 'ks' | 'asio' }
 export interface ParameterChange { parameter: string; before: number; after: number }
 export interface RoutingConflict { parameter: string; current: number | null; original: number; applied: number }
 export interface RoutingDeviation { parameter: string; current: number | null; expected: number }
-export interface RoutingPlan { request: RoutingRequest; changes: ParameterChange[]; a1Device: string; token: string }
+export interface RoutingPlan { request: RoutingRequest; changes: ParameterChange[]; a1Device: string; a1DeviceId: string; token: string }
 export interface RouteSelection { captureId: string | null; renderId: string | null; b2Id?: string | null }
 export interface RoutingStatus {
   supported: boolean; installed: boolean; running: boolean; edition: number | null;
   version: string | null; installationDirectory: string | null; message: string;
-  a1Device: string | null; routeReady: boolean; monitor: boolean;
+  a1Device: string | null; a1DeviceId: string | null; a1Devices: A1Output[]; routeReady: boolean; monitor: boolean;
   auxLevel: number | null; b2Level: number | null; backupPath: string | null;
   selection: { before: RouteSelection; after: RouteSelection } | null;
   routeChanges: RoutingDeviation[];
-  restoreConflicts: RoutingConflict[];
+  restoreConflicts: RoutingConflict[]; restoreDeviceConflicts: RoutingStringConflict[];
 }
+export interface RoutingStringConflict { parameter: string; current: string | null; original: string | null; applied: string | null }
 export interface RoutingView { status: RoutingStatus; devices: AudioDeviceCatalog }
 export interface RoutingApplied { snapshot: Snapshot; view: RoutingView }
 export type EndpointRole = 'physical' | 'auxPlayback' | 'b2Recording' | 'virtual';

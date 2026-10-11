@@ -18,17 +18,19 @@ chat/game microphone ← Banana B2 ← Banana AUX ← vocal-fast render
    administrator, restart Windows, then click **Detect devices**. Existing
    installations are detected through the installer registry or the standard
    installation directory. The assistant can start Banana or show it if running.
-2. In Banana, select headphones or speakers under **Hardware Out → A1**.
-   A1 drives the mixer's audio clock even when monitoring is disabled. Keep
-   vocal-fast's physical microphone out of Banana hardware input strips to avoid
-   competing device opens. Headphones are recommended for monitoring.
+2. Start Banana from the assistant. The assistant enumerates physical output
+   devices and configures **Hardware Out → A1** without requiring a switch to
+   the Banana panel. A1 drives the mixer's audio clock even when monitoring is
+   disabled. Changing it can briefly interrupt monitoring; headphones are
+   recommended for monitoring.
 3. Select the physical microphone, **Voicemeeter AUX Input** playback endpoint,
    and **Voicemeeter Out B2** recording endpoint in the assistant. New VAIO
    drivers may label AUX playback **Voicemeeter In 7** and B2 capture
    **Voicemeeter.out B2**; older drivers use **Voicemeeter AUX Output** for B2.
    Device direction is checked as well as the name. Renamed endpoints may need
    their default friendly names restored before the preset can identify them.
-4. Review changes, choose whether to monitor on A1, and click **Apply connection**.
+4. Review the A1 selection and routing changes, choose whether to monitor on A1,
+   and click **Apply connection**. The original A1 device is saved for restore.
    The assistant saves vocal-fast's microphone/output choices and configures
    Banana AUX → B2. Load a voice model and start a stream in Studio.
 5. In Discord, a game, OBS or another target app, select the displayed B2 device
@@ -38,9 +40,10 @@ chat/game microphone ← Banana B2 ← Banana AUX ← vocal-fast render
 
 The preset disables B2 sends from strips 0–3, clears Solo on all strips, enables
 AUX → B2, sets AUX and B2 gain to 0 dB, and unmutes them. AUX sends to B1/A2/A3
-are disabled; AUX → A1 follows the monitoring checkbox. A1 hardware selection
-and existing mixer EQ/DSP remain user settings. If the converted voice has an
-unexpected effect, inspect AUX/B2's existing EQ and processing in Banana.
+are disabled; AUX → A1 follows the monitoring checkbox. The selected A1 device
+and existing mixer EQ/DSP are preserved in the recovery record. If the converted
+voice has an unexpected effect, inspect AUX/B2's existing EQ and processing in
+Banana.
 
 The open guide refreshes AUX input/B2 output peak snapshots automatically.
 **Refresh devices and route** also reloads Windows endpoints after a device
@@ -59,6 +62,12 @@ the installed `VoicemeeterRemote64.dll` (or the 32-bit DLL for a 32-bit process)
 with its DLL dependency search restricted to the installation directory/System32.
 Banana's edition ID is 2; its x64 launch ID is 5, falling back to launch ID 2
 when an older Remote DLL rejects the x64 ID.
+
+The Windows binding enumerates A1 candidates with the Remote API output-device
+descriptors and writes the selected driver namespace (`Bus[0].device.wdm`,
+`.mme`, `.ks` or `.asio`). The GUI uses a driver-plus-hardware ID instead of a
+friendly name alone, then reads the live A1 state back before considering the
+selection applied.
 
 One dedicated `vocal-routing` thread owns login, refresh, levels, mutations and
 logout. This satisfies the Remote API requirement that parameter refresh and
@@ -86,7 +95,7 @@ publishes it atomically:
 
 On Windows this is under `%LOCALAPPDATA%/<app identifier>/routing/`.
 The assistant displays the full path. The record contains the original/desired
-allowlisted mixer parameters and vocal-fast endpoint IDs, including the chosen
+allowlisted mixer parameters, original/target A1 descriptors, and vocal-fast endpoint IDs, including the chosen
 B2 recording endpoint. It survives app restarts. Older records without the B2
 field remain readable; an ambiguous B2 device prompts the user to restore and
 set up again. Another preset cannot replace an active recovery record.
@@ -136,12 +145,11 @@ invalid parameter values, thread affinity and endpoint direction. Tauri tests
 cover revision guards and cancellation of stale startup model restoration.
 
 Local read-only inspection on 2026-10-11 identified installed Banana 2.1.3.0,
-edition 2, and readable AUX/B2 meters. This machine has no configured A1 output;
-the assistant correctly blocks preview/apply. The rebuilt TensorRT Debug GUI
-was launched, its real Audio routing assistant detected that installation and
-disabled the next step while A1 was missing. The active Windows session exposes
-only a Remote Audio playback endpoint, with no physical capture or AUX/B2
-endpoints. Successful physical microphone
+edition 2, readable AUX/B2 meters, and two enumerated KS output devices. This
+machine had no configured A1 output; the assistant now exposes those devices and
+allows A1 to be configured before preview/apply. The active Windows session
+exposes only a Remote Audio playback endpoint, with no physical capture or
+AUX/B2 endpoints. Successful physical microphone
 through a target application's B2 input requires that hardware setup; unit/UI
 tests do not establish live audio latency or audibility.
 

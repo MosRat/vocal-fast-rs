@@ -1,5 +1,6 @@
 use crate::{
-    BANANA_DOWNLOAD_URL, BANANA_MANUAL_URL, RemoteControl, RoutingError, RoutingHelp, RoutingResult,
+    A1Driver, A1Output, BANANA_DOWNLOAD_URL, BANANA_MANUAL_URL, RemoteControl, RoutingError,
+    RoutingHelp, RoutingResult,
 };
 use libloading::os::windows::{
     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, Library,
@@ -22,6 +23,10 @@ type Run = unsafe extern "system" fn(i32) -> i32;
 type GetFloat = unsafe extern "system" fn(*mut c_char, *mut f32) -> i32;
 type GetString = unsafe extern "system" fn(*mut c_char, *mut u16) -> i32;
 type SetParameters = unsafe extern "system" fn(*mut c_char) -> i32;
+type SetParametersW = unsafe extern "system" fn(*mut u16) -> i32;
+type SetParameterStringW = unsafe extern "system" fn(*mut c_char, *mut u16) -> i32;
+type OutputGetDeviceNumber = unsafe extern "system" fn() -> i32;
+type OutputGetDeviceDescW = unsafe extern "system" fn(i32, *mut i32, *mut u16, *mut u16) -> i32;
 type GetLevel = unsafe extern "system" fn(i32, i32, *mut f32) -> i32;
 static LOGGED_IN: AtomicBool = AtomicBool::new(false);
 
@@ -73,6 +78,10 @@ pub(crate) struct VoicemeeterRemote {
     get: GetFloat,
     get_string: GetString,
     set: SetParameters,
+    set_w: SetParametersW,
+    set_string_w: SetParameterStringW,
+    output_device_number: OutputGetDeviceNumber,
+    output_device_desc: OutputGetDeviceDescW,
     level: GetLevel,
     logged_in: bool,
 }
@@ -104,6 +113,13 @@ impl VoicemeeterRemote {
                 get: symbol!("VBVMR_GetParameterFloat", GetFloat),
                 get_string: symbol!("VBVMR_GetParameterStringW", GetString),
                 set: symbol!("VBVMR_SetParameters", SetParameters),
+                set_w: symbol!("VBVMR_SetParametersW", SetParametersW),
+                set_string_w: symbol!("VBVMR_SetParameterStringW", SetParameterStringW),
+                output_device_number: symbol!(
+                    "VBVMR_Output_GetDeviceNumber",
+                    OutputGetDeviceNumber
+                ),
+                output_device_desc: symbol!("VBVMR_Output_GetDeviceDescW", OutputGetDeviceDescW),
                 level: symbol!("VBVMR_GetLevel", GetLevel),
                 _library: library,
                 logged_in: false,
@@ -128,6 +144,16 @@ impl VoicemeeterRemote {
             remote.logged_in = true;
             Ok(remote)
         }
+    }
+
+    fn read_string(&self, parameter: &str) -> RoutingResult<Option<String>> {
+        let name = CString::new(parameter).map_err(|e| RoutingError::Library(e.to_string()))?;
+        let mut value = [0u16; 512];
+        check(parameter, unsafe {
+            (self.get_string)(name.as_ptr().cast_mut(), value.as_mut_ptr())
+        })?;
+        let value = utf16(&value);
+        Ok((!value.is_empty()).then_some(value))
     }
 }
 
@@ -227,15 +253,115 @@ impl RemoteControl for VoicemeeterRemote {
             (self.set)(script.as_ptr().cast_mut())
         })
     }
-    fn a1_device(&mut self) -> RoutingResult<Option<String>> {
-        let name = c"Bus[0].device.name";
-        let mut value = [0u16; 512];
-        check("Bus[0].device.name", unsafe {
-            (self.get_string)(name.as_ptr().cast_mut(), value.as_mut_ptr())
-        })?;
-        let end = value.iter().position(|c| *c == 0).unwrap_or(value.len());
-        let name = String::from_utf16_lossy(&value[..end]);
-        Ok((!name.trim().is_empty()).then_some(name))
+    fn a1_device(&mut self) -> RoutingResult<Option<A1Output>> {
+        let outputs = self.output_devices()?;
+        let Some(name) = self.read_string("Bus[0].device.name")? else {
+            return Ok(None);
+        };
+        // Match the aggregate name against the driver-specific parameter so
+        // later writes use the exact API namespace chosen by Voicemeeter.
+        for output in outputs {
+            let parameter = format!("Bus[0].device.{}", output.driver.parameter_suffix());
+            let selected = self.read_string(&parameter).ok().flatten();
+            if selected
+                .as_deref()
+                .is_some_and(|selected| selected.trim().eq_ignore_ascii_case(&output.name))
+                || output.name.eq_ignore_ascii_case(&name)
+            {
+                return Ok(Some(output));
+            }
+        }
+        // Keep a selection visible even when a driver reports a descriptor
+        // spelling that is not present in the current enumeration.
+        Ok(Some(A1Output {
+            id: format!("unknown:{name}"),
+            name,
+            hardware_id: String::new(),
+            driver: A1Driver::Wdm,
+        }))
+    }
+
+    fn output_devices(&mut self) -> RoutingResult<Vec<A1Output>> {
+        let count = unsafe { (self.output_device_number)() };
+        if count < 0 {
+            return Err(RoutingError::Api {
+                operation: "Output_GetDeviceNumber".into(),
+                code: count,
+            });
+        }
+        let mut devices = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let mut kind = 0;
+            let mut name = [0u16; 512];
+            let mut hardware_id = [0u16; 512];
+            check("Output_GetDeviceDescW", unsafe {
+                (self.output_device_desc)(
+                    index,
+                    &mut kind,
+                    name.as_mut_ptr(),
+                    hardware_id.as_mut_ptr(),
+                )
+            })?;
+            let name = utf16(&name);
+            if name.is_empty() {
+                continue;
+            }
+            let hardware_id = utf16(&hardware_id);
+            let driver = match kind {
+                1 => A1Driver::Mme,
+                3 => A1Driver::Wdm,
+                4 => A1Driver::Ks,
+                5 => A1Driver::Asio,
+                other => {
+                    tracing::debug!(kind = other, name = %name, "ignoring unsupported Voicemeeter output type");
+                    continue;
+                }
+            };
+            let key = if hardware_id.is_empty() {
+                name.clone()
+            } else {
+                hardware_id.clone()
+            };
+            devices.push(A1Output {
+                id: format!("{}:{key}", driver.parameter_suffix()),
+                name,
+                hardware_id,
+                driver,
+            });
+        }
+        Ok(devices)
+    }
+
+    fn set_a1_device(&mut self, device: Option<&A1Output>) -> RoutingResult<()> {
+        match device {
+            Some(device) => {
+                if !device.is_valid() {
+                    return Err(RoutingError::Verification(
+                        "The selected A1 output descriptor is invalid".into(),
+                    ));
+                }
+                let parameter = CString::new(format!(
+                    "Bus[0].device.{}",
+                    device.driver.parameter_suffix()
+                ))
+                .map_err(|e| RoutingError::Library(e.to_string()))?;
+                let mut value = device
+                    .name
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<_>>();
+                check("SetParameterStringW", unsafe {
+                    (self.set_string_w)(parameter.as_ptr().cast_mut(), value.as_mut_ptr())
+                })
+            }
+            None => {
+                let mut script = "Bus[0].device=\"\"".encode_utf16().collect::<Vec<_>>();
+                script.push(0);
+                check("SetParametersW", unsafe {
+                    (self.set_w)(script.as_mut_ptr())
+                })
+            }
+        }
     }
     fn levels(&mut self) -> (Option<f32>, Option<f32>) {
         let peak = |kind, start| {
@@ -253,6 +379,11 @@ impl RemoteControl for VoicemeeterRemote {
         // each bus occupies 8 channels, B2 starts at 32.
         (peak(0, 14), peak(3, 32))
     }
+}
+
+fn utf16(value: &[u16]) -> String {
+    let end = value.iter().position(|c| *c == 0).unwrap_or(value.len());
+    String::from_utf16_lossy(&value[..end]).trim().to_owned()
 }
 
 pub(crate) fn open_help(help: RoutingHelp) -> RoutingResult<()> {

@@ -1,4 +1,4 @@
-//! Presentation adapter: Windows endpoints stay in the existing audio catalog;
+﻿//! Presentation adapter: Windows endpoints stay in the existing audio catalog;
 //! external mixer configuration belongs to vocal-routing and is shared by all
 //! inference backends. Backend revisions guard endpoint selection transactions.
 use crate::{
@@ -291,7 +291,10 @@ mod tests {
             ],
         };
         let mut request = ApplyRequest {
-            route: RoutingRequest { monitor: false },
+            route: RoutingRequest {
+                monitor: false,
+                a1_device_id: None,
+            },
             token: "fixture".into(),
             capture_id: "mic".into(),
             render_id: "aux".into(),

@@ -32,6 +32,8 @@ export class RoutingWizard {
   private captureId = '';
   private renderId = '';
   private b2Id = '';
+  private a1DeviceId = '';
+  private a1SelectionDirty = false;
   private monitor = false;
   private visible = false;
   private pollError: string | null = null;
@@ -102,6 +104,11 @@ export class RoutingWizard {
   }
 
   private observeSelection(status: RoutingStatus): void {
+    if (!this.a1SelectionDirty) this.a1DeviceId = status.a1DeviceId ?? '';
+    if (this.a1SelectionDirty && !status.a1Devices.some(device => device.id === this.a1DeviceId)) {
+      this.a1DeviceId = status.a1DeviceId ?? '';
+      this.a1SelectionDirty = false;
+    }
     if (!status.selection) return;
     this.captureId = status.selection.after.captureId ?? '';
     this.renderId = status.selection.after.renderId ?? '';
@@ -122,8 +129,9 @@ export class RoutingWizard {
     if (!status?.running || status.edition !== 2) return '';
     const deviations = status.routeChanges ?? [];
     const conflicts = status.restoreConflicts ?? [];
+    const deviceConflicts = status.restoreDeviceConflicts ?? [];
     const route = deviations.length ? `<details><summary>${deviations.length} settings differ from the saved connection</summary><div class="routing-table-wrap"><table><thead><tr><th>Parameter</th><th>Current</th><th>Connection</th></tr></thead><tbody>${deviations.map(d => `<tr><td>${e(d.parameter)}</td><td>${e(routingValue(d.current))}</td><td>${d.expected}</td></tr>`).join('')}</tbody></table></div></details>` : '';
-    const restoration = conflicts.length ? `<div class="routing-hint" role="status"><strong>Restore blocked by manual mixer changes</strong><p>Return these parameters to their original or applied values in Banana, then restore. Your changes will not be overwritten.</p><div class="routing-table-wrap"><table><thead><tr><th>Parameter</th><th>Current</th><th>Original</th><th>Applied</th></tr></thead><tbody>${conflicts.map(c => `<tr><td>${e(c.parameter)}</td><td>${e(routingValue(c.current))}</td><td>${c.original}</td><td>${c.applied}</td></tr>`).join('')}</tbody></table></div></div>` : '';
+    const restoration = conflicts.length || deviceConflicts.length ? `<div class="routing-hint" role="status"><strong>Restore blocked by manual mixer changes</strong><p>Return these parameters or A1 to their original or applied values, then restore. Your changes will not be overwritten.</p><div class="routing-table-wrap"><table><thead><tr><th>Parameter</th><th>Current</th><th>Original</th><th>Applied</th></tr></thead><tbody>${conflicts.map(c => `<tr><td>${e(c.parameter)}</td><td>${e(routingValue(c.current))}</td><td>${c.original}</td><td>${c.applied}</td></tr>`).join('')}${deviceConflicts.map(c => `<tr><td>${e(c.parameter)}</td><td>${e(c.current ?? 'None')}</td><td>${e(c.original ?? 'None')}</td><td>${e(c.applied ?? 'None')}</td></tr>`).join('')}</tbody></table></div></div>` : '';
     return route + restoration;
   }
 
@@ -139,14 +147,16 @@ export class RoutingWizard {
       const choices = (this.view?.devices.devices ?? []).filter(d => endpointRole(d) === role && (key === 'captureId' ? d.input : true));
       return `<label class="field-label"><span>${e(label)}</span><select data-routing-field="${key}" ${disable || !!status?.backupPath ? 'disabled' : ''}><option value="">Choose a device</option>${choices.map(d => `<option value="${e(d.id)}" ${d.id === this[key] ? 'selected' : ''}>${e(d.name)}</option>`).join('')}</select></label>`;
     };
+    const a1Choices = status?.a1Devices ?? [];
+    const a1Select = `<label class="field-label"><span>Hardware Out → A1</span><select data-routing-field="a1DeviceId" ${disable || !!status?.backupPath ? 'disabled' : ''}><option value="">Choose a physical output</option>${a1Choices.map(device => `<option value="${e(device.id)}" ${device.id === this.a1DeviceId ? 'selected' : ''}>${e(device.name)} (${device.driver.toUpperCase()})</option>`).join('')}</select></label>`;
     const issue = routingDeviceIssue(this.view?.devices.devices ?? [], this.captureId, this.renderId, this.b2Id);
     const route = `<div class="routing-flow" aria-label="Audio connection"><span>Physical microphone</span><b aria-hidden="true">→</b><span>vocal-fast</span><b aria-hidden="true">→</b><span>Voicemeeter AUX</span><b aria-hidden="true">→</b><span>B2 virtual microphone</span></div>`;
     let body = '';
     if (this.opened) {
       if (this.step === 0) {
-        body = `<section class="routing-step"><h4>1. Install and detect Banana</h4><p>Banana provides the virtual microphone. Install from the official website with administrator rights, reboot Windows, then detect again.</p><div class="routing-actions">${action('download', 'Official download', !native)}${action('manual', 'User guide', !native)}${action('detect', this.pending ? 'Detecting…' : 'Detect devices', this.pending || !native)}${action('start', status?.running ? 'Open Banana' : 'Start Banana', disable || !status?.installed || !!status?.edition && status.edition !== 2)}</div>${status ? `<div class="routing-status" role="status"><strong>${status.running ? `Voicemeeter ${e(status.version ?? '')}` : status.installed ? 'Installed' : 'Not detected'}</strong><span>${e(status.message)}</span></div>` : ''}<p>Select your headphones or speakers under <strong>Hardware Out → A1</strong> in Banana. A1 clocks its audio engine, including the virtual output. Use headphones if you enable monitoring.</p>${status?.a1Device ? `<p class="routing-success">A1: ${e(status.a1Device)}</p>` : ''}<div class="routing-actions">${action('next', 'Choose connection', disable || !status?.running || status.edition !== 2 || !status.a1Device || !!this.pollError, true)}${action('sound', 'Windows Sound', !native)}</div></section>`;
+        body = `<section class="routing-step"><h4>1. Install, start and choose A1</h4><p>Banana provides the virtual microphone. Install from the official website with administrator rights, reboot Windows, then detect again.</p><div class="routing-actions">${action('download', 'Official download', !native)}${action('manual', 'User guide', !native)}${action('detect', this.pending ? 'Detecting…' : 'Detect devices', this.pending || !native)}${action('start', status?.running ? 'Open Banana' : 'Start Banana', disable || !status?.installed || !!status?.edition && status.edition !== 2)}</div>${status ? `<div class="routing-status" role="status"><strong>${status.running ? `Voicemeeter ${e(status.version ?? '')}` : status.installed ? 'Installed' : 'Not detected'}</strong><span>${e(status.message)}</span></div>` : ''}${status?.running && status.edition === 2 ? `<div class="routing-fields">${a1Select}</div><p class="field-hint">A1 drives Voicemeeter's audio clock. Changing it can briefly interrupt monitoring.</p>${status?.a1Device ? `<p class="routing-success">Current A1: ${e(status.a1Device)}</p>` : '<p class="routing-hint">Choose a physical output to initialize A1.</p>'}` : ''}<div class="routing-actions">${action('next', 'Choose connection', disable || !status?.running || status.edition !== 2 || !this.a1DeviceId || !!this.pollError, true)}${action('sound', 'Windows Sound', !native)}</div></section>`;
       } else if (this.step === 1) {
-        body = `<section class="routing-step"><h4>2. Choose the connection</h4><div class="routing-fields">${select('captureId', 'Your physical microphone', 'physical')}${select('renderId', 'vocal-fast output → AUX playback', 'auxPlayback')}${select('b2Id', 'Chat / game microphone ← B2 recording', 'b2Recording')}</div><label class="routing-check"><input type="checkbox" data-routing-field="monitor" ${this.monitor ? 'checked' : ''} ${disable ? 'disabled' : ''}/>Listen to the converted voice through A1 headphones</label><p>Device labels “Input” and “Output” describe Voicemeeter's side. This wizard connects the correct Windows playback and recording endpoints.</p><p>Audio formats adapt automatically on Start. Keep Windows “Listen to this device” off when using A1 monitoring, to avoid hearing two copies.</p>${issue ? `<p class="routing-hint">${e(issue)}</p>` : ''}<div class="routing-actions">${action('back', 'Back', this.pending)}${action('detect', 'Refresh devices', this.pending || !native)}${action('sound', 'Windows Sound', !native)}${action('preview', 'Review connection', disable || !!issue, true)}</div></section>`;
+        body = `<section class="routing-step"><h4>2. Choose the connection</h4><div class="routing-fields">${select('captureId', 'Your physical microphone', 'physical')}${select('renderId', 'vocal-fast output → AUX playback', 'auxPlayback')}${select('b2Id', 'Chat / game microphone ← B2 recording', 'b2Recording')}</div><label class="routing-check"><input type="checkbox" data-routing-field="monitor" ${this.monitor ? 'checked' : ''} ${disable ? 'disabled' : ''}/>Listen to the converted voice through A1 headphones</label><p>Device labels “Input” and “Output” describe Voicemeeter's side. This wizard connects the correct Windows playback and recording endpoints.</p><p>Audio formats adapt automatically on Start. Keep Windows “Listen to this device” off when using A1 monitoring, to avoid hearing two copies.</p>${issue ? `<p class="routing-hint">${e(issue)}</p>` : ''}<div class="routing-actions">${action('back', 'Back', this.pending)}${action('detect', 'Refresh devices', this.pending || !native)}${action('sound', 'Windows Sound', !native)}${action('preview', 'Review connection', disable || !!issue || !this.a1DeviceId, true)}</div></section>`;
       } else if (this.step === 2) {
         const changed = this.plan?.changes.filter(c => c.before !== c.after) ?? [];
         body = `<section class="routing-step"><h4>3. Review and apply</h4>${route}<dl class="routing-details"><dt>Capture</dt><dd>${e(deviceLabel(this.captureId))}</dd><dt>Render</dt><dd>${e(deviceLabel(this.renderId))}</dd><dt>Target app microphone</dt><dd>${e(deviceLabel(this.b2Id))}</dd><dt>Listen on A1</dt><dd>${this.monitor ? e(this.plan?.a1Device ?? '') : 'Off'}</dd></dl><p>This preset sends only AUX to B2, disables other strips' B2 sends and Solo switches, sets AUX/B2 gains to 0 dB, and removes AUX sends to B1/A2/A3. Existing settings are saved for restoration.</p><details><summary>${changed.length} mixer parameters will change</summary><div class="routing-table-wrap"><table><thead><tr><th>Parameter</th><th>Before</th><th>After</th></tr></thead><tbody>${changed.map(c => `<tr><td>${e(c.parameter)}</td><td>${c.before}</td><td>${c.after}</td></tr>`).join('')}</tbody></table></div></details><div class="routing-actions">${action('back', 'Back', this.pending)}${action('apply', this.pending ? 'Applying…' : 'Apply connection', disable || !this.plan || !!issue || !!status?.backupPath, true)}</div></section>`;
@@ -176,21 +186,21 @@ export class RoutingWizard {
         if (key === 'start') {
           void this.task(async () => {
             this.observe(await this.deps.perform(() => this.deps.invoke<RoutingView>('routing_start_banana', { expectedRevision: this.deps.revision() })));
-            this.notice = 'Banana launch requested. Choose A1 and detect again once it is ready.';
+            this.notice = 'Banana is ready. Choose the A1 output in this assistant.';
           });
         } else if (key === 'preview') {
-          void this.task(async () => { this.plan = await this.deps.invoke<RoutingPlan>('routing_preview', { request: { monitor: this.monitor } }); this.step = 2; });
+          void this.task(async () => { this.plan = await this.deps.invoke<RoutingPlan>('routing_preview', { request: { monitor: this.monitor, a1DeviceId: this.a1DeviceId || null } }); this.step = 2; });
         } else if (key === 'apply' && this.plan) {
           const plan = this.plan;
           void this.task(async () => {
             const result = await this.deps.perform(() => this.deps.invoke<RoutingApplied>('routing_apply', { request: { route: plan.request, token: plan.token, captureId: this.captureId, renderId: this.renderId, b2Id: this.b2Id, expectedRevision: this.deps.revision() } }));
-            this.deps.completed(result); this.observe(result.view); this.plan = null; this.step = 3;
+            this.deps.completed(result); this.a1SelectionDirty = false; this.observe(result.view); this.plan = null; this.step = 3;
             this.notice = 'Connection saved. Choose B2 as the microphone in your target app.';
           });
         } else if (key === 'restore') {
           void this.task(async () => {
             const result = await this.deps.perform(() => this.deps.invoke<RoutingApplied>('routing_restore', { expectedRevision: this.deps.revision() }));
-            this.deps.completed(result); this.observe(result.view); this.plan = null; this.step = 0;
+            this.deps.completed(result); this.a1SelectionDirty = false; this.observe(result.view); this.plan = null; this.step = 0;
             this.notice = 'Previous mixer routing and vocal-fast devices restored.';
           });
         }
@@ -199,6 +209,7 @@ export class RoutingWizard {
         if (locked || this.pending) return;
         const field = control.dataset.routingField;
         if (field === 'monitor') this.monitor = (control as HTMLInputElement).checked;
+        else if (field === 'a1DeviceId') { this.a1DeviceId = control.value; this.a1SelectionDirty = true; }
         else if (field === 'captureId' || field === 'renderId' || field === 'b2Id') this[field] = control.value;
         this.plan = null; this.deps.changed();
       }));

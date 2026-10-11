@@ -9,6 +9,7 @@ struct Mixer {
     fail_once: bool,
     writes: usize,
     a1: Option<String>,
+    outputs: Vec<A1Output>,
     threads: Vec<std::thread::ThreadId>,
     dropped_on: Option<std::thread::ThreadId>,
 }
@@ -19,6 +20,20 @@ impl Default for Mixer {
             fail_once: false,
             writes: 0,
             a1: Some("Headphones".into()),
+            outputs: vec![
+                A1Output {
+                    id: "wdm:Headphones".into(),
+                    name: "Headphones".into(),
+                    hardware_id: "headphones".into(),
+                    driver: A1Driver::Wdm,
+                },
+                A1Output {
+                    id: "wdm:Speakers".into(),
+                    name: "Speakers".into(),
+                    hardware_id: "speakers".into(),
+                    driver: A1Driver::Wdm,
+                },
+            ],
             threads: Vec::new(),
             dropped_on: None,
         }
@@ -77,8 +92,20 @@ impl RemoteControl for Fake {
         }
         Ok(())
     }
-    fn a1_device(&mut self) -> RoutingResult<Option<String>> {
-        Ok(self.mixer.lock().unwrap().a1.clone())
+    fn a1_device(&mut self) -> RoutingResult<Option<A1Output>> {
+        Ok(self.mixer.lock().unwrap().a1.as_ref().map(|name| A1Output {
+            id: format!("wdm:{name}"),
+            name: name.clone(),
+            hardware_id: String::new(),
+            driver: A1Driver::Wdm,
+        }))
+    }
+    fn output_devices(&mut self) -> RoutingResult<Vec<A1Output>> {
+        Ok(self.mixer.lock().unwrap().outputs.clone())
+    }
+    fn set_a1_device(&mut self, device: Option<&A1Output>) -> RoutingResult<()> {
+        self.mixer.lock().unwrap().a1 = device.map(|device| device.name.clone());
+        Ok(())
     }
     fn levels(&mut self) -> (Option<f32>, Option<f32>) {
         self.mixer
@@ -163,7 +190,10 @@ fn endpoint_names_and_directions_are_unambiguous() {
 #[test]
 fn apply_isolates_b2_and_restore_survives_a_controller_restart() {
     let (dir, manager, mixer) = fixture();
-    let request = RoutingRequest { monitor: true };
+    let request = RoutingRequest {
+        monitor: true,
+        a1_device_id: None,
+    };
     let plan = manager.preview(request.clone()).unwrap();
     assert_eq!(mixer.lock().unwrap().writes, 0);
     manager.apply(request, &plan.token, selection()).unwrap();
@@ -188,7 +218,10 @@ fn apply_isolates_b2_and_restore_survives_a_controller_restart() {
 #[test]
 fn stale_preview_and_wrong_edition_never_write() {
     let (_dir, manager, mixer) = fixture();
-    let request = RoutingRequest { monitor: false };
+    let request = RoutingRequest {
+        monitor: false,
+        a1_device_id: None,
+    };
     let plan = manager.preview(request.clone()).unwrap();
     mixer
         .lock()
@@ -209,7 +242,10 @@ fn stale_preview_and_wrong_edition_never_write() {
         }),
     );
     assert!(matches!(
-        wrong.preview(RoutingRequest { monitor: false }),
+        wrong.preview(RoutingRequest {
+            monitor: false,
+            a1_device_id: None
+        }),
         Err(RoutingError::WrongEdition(3))
     ));
 }
@@ -217,7 +253,10 @@ fn stale_preview_and_wrong_edition_never_write() {
 #[test]
 fn partial_apply_rolls_back_and_keeps_original_values() {
     let (_dir, manager, mixer) = fixture();
-    let request = RoutingRequest { monitor: false };
+    let request = RoutingRequest {
+        monitor: false,
+        a1_device_id: None,
+    };
     let plan = manager.preview(request.clone()).unwrap();
     mixer.lock().unwrap().fail_once = true;
     assert!(manager.apply(request, &plan.token, selection()).is_err());
@@ -228,7 +267,10 @@ fn partial_apply_rolls_back_and_keeps_original_values() {
 #[test]
 fn restore_does_not_overwrite_subsequent_manual_gain_changes() {
     let (_dir, manager, mixer) = fixture();
-    let request = RoutingRequest { monitor: false };
+    let request = RoutingRequest {
+        monitor: false,
+        a1_device_id: None,
+    };
     let plan = manager.preview(request.clone()).unwrap();
     manager
         .apply(request.clone(), &plan.token, selection())
@@ -255,7 +297,10 @@ fn restore_does_not_overwrite_subsequent_manual_gain_changes() {
 #[test]
 fn restoring_leaves_later_edits_to_untouched_parameters_alone() {
     let (_dir, manager, mixer) = fixture();
-    let request = RoutingRequest { monitor: false };
+    let request = RoutingRequest {
+        monitor: false,
+        a1_device_id: None,
+    };
     let plan = manager.preview(request.clone()).unwrap();
     manager.apply(request, &plan.token, selection()).unwrap();
     // Mute was already correct before the preset and was never owned by it.
@@ -273,7 +318,10 @@ fn restoring_leaves_later_edits_to_untouched_parameters_alone() {
 #[test]
 fn matching_recipe_creates_recovery_without_vendor_writes() {
     let (_dir, manager, mixer) = fixture();
-    let request = RoutingRequest { monitor: false };
+    let request = RoutingRequest {
+        monitor: false,
+        a1_device_id: None,
+    };
     for (parameter, value) in banana_aux_recipe(&request) {
         mixer.lock().unwrap().values.insert(parameter, value);
     }
@@ -287,7 +335,10 @@ fn matching_recipe_creates_recovery_without_vendor_writes() {
 #[test]
 fn legacy_journal_without_b2_endpoint_still_restores() {
     let (dir, manager, _) = fixture();
-    let request = RoutingRequest { monitor: false };
+    let request = RoutingRequest {
+        monitor: false,
+        a1_device_id: None,
+    };
     let plan = manager.preview(request.clone()).unwrap();
     manager.apply(request, &plan.token, selection()).unwrap();
     let path = dir.path().join("voicemeeter-active.json");
@@ -310,7 +361,10 @@ fn legacy_journal_without_b2_endpoint_still_restores() {
 #[test]
 fn backup_cannot_inject_vendor_parameters() {
     let (dir, manager, _) = fixture();
-    let request = RoutingRequest { monitor: false };
+    let request = RoutingRequest {
+        monitor: false,
+        a1_device_id: None,
+    };
     let plan = manager.preview(request.clone()).unwrap();
     manager.apply(request, &plan.token, selection()).unwrap();
     let path = dir.path().join("voicemeeter-active.json");
@@ -346,7 +400,10 @@ fn remote_refresh_levels_and_drop_stay_on_one_thread_across_callers() {
 #[test]
 fn missing_or_changed_a1_prevents_apply_without_writes() {
     let (_dir, manager, mixer) = fixture();
-    let request = RoutingRequest { monitor: true };
+    let request = RoutingRequest {
+        monitor: true,
+        a1_device_id: None,
+    };
     let plan = manager.preview(request.clone()).unwrap();
     mixer.lock().unwrap().a1 = Some("Speakers".into());
     assert!(matches!(
@@ -363,6 +420,26 @@ fn missing_or_changed_a1_prevents_apply_without_writes() {
 }
 
 #[test]
+fn gui_a1_selection_is_applied_verified_and_restored() {
+    let (_dir, manager, mixer) = fixture();
+    let request = RoutingRequest {
+        monitor: false,
+        a1_device_id: Some("wdm:Speakers".into()),
+    };
+    let plan = manager.preview(request.clone()).unwrap();
+    assert_eq!(plan.a1_device, "Speakers");
+    assert_eq!(plan.a1_device_id, "wdm:Speakers");
+    manager.apply(request, &plan.token, selection()).unwrap();
+    assert_eq!(mixer.lock().unwrap().a1.as_deref(), Some("Speakers"));
+    assert_eq!(
+        manager.status().unwrap().a1_device_id.as_deref(),
+        Some("wdm:Speakers")
+    );
+    manager.restore().unwrap();
+    assert_eq!(mixer.lock().unwrap().a1.as_deref(), Some("Headphones"));
+}
+
+#[test]
 fn invalid_mixer_values_never_produce_a_journal_or_ready_status() {
     let (_dir, manager, mixer) = fixture();
     for value in [f32::NAN, f32::INFINITY, 20.0] {
@@ -373,7 +450,10 @@ fn invalid_mixer_values_never_produce_a_journal_or_ready_status() {
             .insert("Strip[4].Gain".into(), value);
         assert!(!manager.status().unwrap().route_ready);
         assert!(matches!(
-            manager.preview(RoutingRequest { monitor: false }),
+            manager.preview(RoutingRequest {
+                monitor: false,
+                a1_device_id: None
+            }),
             Err(RoutingError::Verification(_))
         ));
         assert_eq!(mixer.lock().unwrap().writes, 0);

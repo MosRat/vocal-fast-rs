@@ -1,4 +1,4 @@
-//! Opt-in integration against the installed mixer. Requires Banana with an A1
+﻿//! Opt-in integration against the installed mixer. Requires Banana with an A1
 //! output. Every touched parameter is restored before the test finishes.
 use vocal_routing::{RouteSelection, RoutingManager, RoutingRequest, SelectionChange};
 
@@ -15,6 +15,7 @@ fn live_banana_apply_and_restore() -> Result<(), Box<dyn std::error::Error>> {
     );
     let request = RoutingRequest {
         monitor: !status.monitor,
+        a1_device_id: None,
     };
     let original = manager.preview(request.clone())?;
     let selection = SelectionChange {

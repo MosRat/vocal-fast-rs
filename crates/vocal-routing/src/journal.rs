@@ -27,7 +27,7 @@ impl Journal {
         let backup: Backup = serde_json::from_slice(&bytes)
             .map_err(|e| RoutingError::InvalidBackup(e.to_string()))?;
         let recipe = banana_aux_recipe(&backup.request);
-        if backup.schema_version != 1
+        if !(backup.schema_version == 1 || backup.schema_version == 2)
             || backup.edition != 2
             || backup.changes.len() != recipe.len()
             || backup.changes.iter().zip(&recipe).any(|(c, (p, after))| {
@@ -36,6 +36,20 @@ impl Journal {
         {
             return Err(RoutingError::InvalidBackup(
                 "schema or parameter allowlist mismatch".into(),
+            ));
+        }
+        if backup.schema_version >= 2
+            && (backup
+                .a1_after
+                .as_ref()
+                .is_some_and(|device| !device.is_valid())
+                || backup
+                    .a1_before
+                    .as_ref()
+                    .is_some_and(|device| !device.is_valid()))
+        {
+            return Err(RoutingError::InvalidBackup(
+                "invalid A1 output descriptor".into(),
             ));
         }
         Ok(Some(backup))

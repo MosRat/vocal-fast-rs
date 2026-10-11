@@ -31,6 +31,7 @@ vocal-model = { path = "../../../crates/vocal-model" }
 vocal-runtime = { path = "../../../crates/vocal-runtime" }
 vocal-tensorrt = { path = "../../../crates/vocal-tensorrt", optional = true }
 vocal-audio = { path = "../../../crates/vocal-audio", features = ["cpal-backend", "wasapi-backend"] }
+vocal-routing = { path = "../../../crates/vocal-routing" }
 cpal = "0.18"
 
 [target.'cfg(windows)'.dependencies]

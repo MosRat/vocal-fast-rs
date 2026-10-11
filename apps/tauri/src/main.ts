@@ -50,6 +50,7 @@ import { navigate as commitRoute, routeCopy, routeFromLocation, type ViewRoute }
 import './model-management.css';
 import { ModelManagement } from './model-management';
 import type { ModelImportStatus } from './model-library-types';
+import { RoutingWizard } from './routing-wizard';
 
 const root = document.querySelector<HTMLDivElement>('#app');
 if (!root) throw new Error('missing #app');
@@ -108,6 +109,27 @@ const lastActionAt = new Map<string, number>();
 const MIN_ACTION_GAP_MS = 240;
 const systemTheme = window.matchMedia?.('(prefers-color-scheme: dark)');
 const call = <T>(command: string, args?: Record<string, unknown>) => invoke<T>(command, args);
+const routingWizard = new RoutingWizard({
+  invoke: call, native: runningInTauri, changed: scheduleRender,
+  config: () => snapshot?.config ?? defaultConfig(), revision: () => snapshot?.configRevision ?? 0,
+  devices: catalog => { devices = catalog; }, studio: () => navigateTo('studio'),
+  completed: result => { acceptSnapshot(result.snapshot); devices = result.view.devices; },
+  perform: async work => {
+    if (configLocked() || automaticSaveRequest || automaticConfigIsDirty() || draftConflict) {
+      throw new Error('Stop the stream and finish saving settings before configuring audio routing.');
+    }
+    busy = true;
+    window.clearTimeout(automaticSaveTimer); automaticSaveTimer = undefined;
+    render();
+    try { return await work(); }
+    finally {
+      // On a failed external transaction the backend may have rolled back with
+      // a newer config revision. Rebase before resuming endpoint autosave.
+      try { acceptSnapshot(await call<Snapshot>('get_snapshot')); } catch { /* Event channel also resynchronizes. */ }
+      busy = false; queueAutomaticSave(); render();
+    }
+  },
+});
 const modelManagement = new ModelManagement({
   invoke:call,changed:()=>scheduleRender(),native:runningInTauri,
   completeBundle:()=>modelCatalog?.entries.find(entry=>entry.components.automaticTensorRt)?.path??(selectedComponents()?.automaticTensorRt?modelSelectionPath()||null:null),
@@ -799,6 +821,9 @@ function render(): void {
     const workspace = content.querySelector<HTMLElement>('.workspace-grid');
     workspace?.classList.add(`route-${activeSection}`);
     workspace?.insertAdjacentHTML('beforeend',modelManagement.render(modelCatalog,modelLocked));
+    content.querySelector('.audio-panel')?.insertAdjacentHTML('beforeend', routingWizard.render('routing-audio', configLocked() || !!automaticSaveRequest || automaticConfigIsDirty() || draftConflict));
+    const settingsAudio = content.querySelector('#settings-inputDevice')?.closest('.settings-card');
+    settingsAudio?.insertAdjacentHTML('beforeend', routingWizard.render('routing-settings', configLocked() || !!automaticSaveRequest || automaticConfigIsDirty() || draftConflict));
     const seenTargets = new Set<string>();
     content.querySelectorAll<HTMLElement>('[data-section-target]').forEach((panel) => {
       const target = panel.dataset.sectionTarget;
@@ -932,6 +957,7 @@ async function prepareDependenciesAndLoad(path: string, allowDownload: boolean):
 }
 
 function wireHandlers(): void {
+  routingWizard.wire(configLocked() || !!automaticSaveRequest || automaticConfigIsDirty() || draftConflict);
   modelManagement.wire(busy || pipelineBusy() || !!snapshot?.audio.active || snapshot?.lifecycle==='running' || snapshot?.lifecycle==='loading' || snapshot?.lifecycle==='stopping');
   const byId = <T extends HTMLElement>(id: string) => document.querySelector<T>(`#${id}`);
   on(byId('diagnosticStart'), 'click', () => byId<HTMLButtonElement>('start')?.click());

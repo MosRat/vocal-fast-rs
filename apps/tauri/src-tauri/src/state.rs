@@ -62,9 +62,10 @@ impl AppState {
             library_events.publish(BackendEvent::model_import(status))
         });
         let dependency_events = events.clone();
-        let model_dependencies = vocal_runtime::model_library::DependencyManager::new(move |status| {
-            dependency_events.publish(BackendEvent::model_dependency(status))
-        });
+        let model_dependencies =
+            vocal_runtime::model_library::DependencyManager::new(move |status| {
+                dependency_events.publish(BackendEvent::model_dependency(status))
+            });
         Self {
             inner: Arc::new(Mutex::new(RuntimeState {
                 runtime,
@@ -181,6 +182,55 @@ impl AppState {
 
     pub fn list_audio_devices(&self) -> GuiResult<AudioDeviceCatalog> {
         AudioSession::enumerate().map_err(GuiError::AudioDiscovery)
+    }
+
+    /// Serialize external routing mutations with session Start and config
+    /// autosave. The callback never runs in a device or inference callback.
+    pub(crate) fn with_idle_routing<T>(
+        &self,
+        expected_revision: u64,
+        action: &str,
+        work: impl FnOnce(&RuntimeContext, GuiConfig) -> GuiResult<T>,
+    ) -> GuiResult<T> {
+        let _operation = self.operation()?;
+        let runtime = {
+            let state = self.lock()?;
+            if state.audio.is_some() {
+                return Err(GuiError::InvalidState {
+                    state: "audio_session_active".into(),
+                    action: action.into(),
+                });
+            }
+            state.runtime.clone()
+        };
+        let snapshot = runtime.snapshot()?;
+        if matches!(
+            snapshot.lifecycle,
+            LifecycleState::Running | LifecycleState::Loading | LifecycleState::Stopping
+        ) {
+            return Err(GuiError::InvalidState {
+                state: format!("{:?}", snapshot.lifecycle),
+                action: action.into(),
+            });
+        }
+        if snapshot.config_revision != expected_revision {
+            return Err(GuiError::ConfigConflict {
+                expected: expected_revision,
+                actual: snapshot.config_revision,
+            });
+        }
+        let result = work(&runtime, snapshot.config);
+        if result.is_ok() {
+            let mut state = self.lock()?;
+            if state.runtime.snapshot()?.config_revision != expected_revision {
+                state.pending_restore = None;
+                state.last_error = None;
+            }
+        }
+        if let Ok(snapshot) = self.snapshot() {
+            self.events.publish(BackendEvent::snapshot(snapshot));
+        }
+        result
     }
 
     pub fn scan_model_directory(&self, path: String) -> GuiResult<ModelCatalog> {
@@ -806,6 +856,41 @@ impl RuntimeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_revision_conflict_never_runs_the_external_action() {
+        let state = AppState::new(GuiConfig::default());
+        let error = state
+            .with_idle_routing(1, "routing_apply", |_, _| -> GuiResult<()> {
+                panic!("stale routing must not touch the external mixer");
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            GuiError::ConfigConflict {
+                expected: 1,
+                actual: 0
+            }
+        ));
+    }
+
+    #[test]
+    fn routing_endpoint_update_cancels_saved_model_restore() {
+        let state = AppState::new(GuiConfig::default());
+        state.finish_startup(startup_resources()).unwrap();
+        state
+            .with_idle_routing(0, "routing_apply", |runtime, mut config| {
+                config.input_device = Some("microphone".into());
+                config.output_device = Some("banana-aux".into());
+                runtime.update_config(config, 0)?;
+                Ok(())
+            })
+            .unwrap();
+        let snapshot = state.snapshot().unwrap();
+        assert!(!snapshot.model_restore_pending);
+        assert_eq!(snapshot.config_revision, 1);
+        assert_eq!(snapshot.config.output_device.as_deref(), Some("banana-aux"));
+    }
 
     #[test]
     fn failed_idle_pipeline_candidate_reports_without_poisoning_active_engine() {

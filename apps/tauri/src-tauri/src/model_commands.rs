@@ -64,9 +64,7 @@ pub fn default_model_library() -> String {
 }
 
 #[tauri::command]
-pub fn get_model_dependency_status(
-    state: State<'_, AppState>,
-) -> ModelDependencyStatus {
+pub fn get_model_dependency_status(state: State<'_, AppState>) -> ModelDependencyStatus {
     state.model_dependencies.status()
 }
 

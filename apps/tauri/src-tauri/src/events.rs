@@ -42,9 +42,7 @@ pub enum BackendEvent {
 }
 
 impl BackendEvent {
-    pub fn model_dependency(
-        payload: vocal_runtime::model_library::ModelDependencyStatus,
-    ) -> Self {
+    pub fn model_dependency(payload: vocal_runtime::model_library::ModelDependencyStatus) -> Self {
         Self::ModelDependency {
             sequence: 0,
             payload,

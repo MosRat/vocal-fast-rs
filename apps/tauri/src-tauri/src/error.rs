@@ -29,6 +29,8 @@ pub enum GuiError {
     AudioStartup(#[from] crate::audio_error::AudioStartError),
     #[error("audio device discovery error: {0}")]
     AudioDiscovery(String),
+    #[error("audio routing: {0}")]
+    Routing(String),
     #[error("I/O error at {path}: {message}")]
     Io { path: String, message: String },
     #[error("invalid binary payload: {0}")]
@@ -65,6 +67,7 @@ impl GuiError {
             Self::Audio(_) => "audio_error",
             Self::AudioStartup(error) => error.kind.code(),
             Self::AudioDiscovery(_) => "audio_discovery_error",
+            Self::Routing(_) => "audio_routing_error",
             Self::Io { .. } => "io_error",
             Self::Binary(_) => "binary_error",
             Self::IntegerRange(_) => "integer_range",

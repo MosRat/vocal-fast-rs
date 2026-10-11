@@ -20,6 +20,7 @@ choose a feature width independently.
 | --- | --- |
 | `crates/vocal-types` | Public audio, conversion, and runtime types |
 | `crates/vocal-audio` | CPAL/WASAPI capture, rings, resampling, timing |
+| `crates/vocal-routing` | Voicemeeter control, connection presets, recovery |
 | `crates/vocal-model` | PTH/ONNX import, VFRM cache, manifests, retrieval |
 | `crates/vocal-graph` | Source-independent graph IR and model builders |
 | `crates/vocal-cpu` | CPU graph planner, fused kernels, and execution |
@@ -156,6 +157,12 @@ npm run build
 
 Native packaging additionally requires the Rust Windows toolchain and the
 selected backend SDKs. See [`docs/windows-runtime-packaging.md`](docs/windows-runtime-packaging.md).
+
+To use the converted voice as a microphone in games or calls, open **Audio
+routing → Virtual microphone setup**. The built-in Banana assistant guides
+installation, selects AUX/B2 endpoints, previews mixer changes and supports
+restoring the previous connection. See
+[`docs/voicemeeter-routing.md`](docs/voicemeeter-routing.md).
 
 ## Verification
 

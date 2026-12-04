@@ -155,6 +155,23 @@ pub struct GraphBuilder {
     pub feedback: RefCell<Vec<(Tensor, usize)>>,
     parameters: RefCell<HashMap<(String, u32), Tensor>>,
 }
+#[derive(Default)]
+pub struct NodeAttributes {
+    pub attrs: Vec<i32>,
+    pub values: [f32; 4],
+    pub data: Vec<u8>,
+    pub name: String,
+}
+
+pub struct ConvGeometry {
+    pub strides: [usize; 2],
+    pub dilations: [usize; 2],
+    pub padding: [usize; 2],
+    pub groups: usize,
+    pub deconv: bool,
+    pub output_padding: [usize; 2],
+}
+
 impl GraphBuilder {
     /// An internal graph output is copied back to this input after dispatch.
     /// It is neither uploaded nor read back during inference.
@@ -167,6 +184,10 @@ impl GraphBuilder {
             .push((format!("__state_{output}"), next.clone()));
         self.feedback.borrow_mut().push((input.clone(), output));
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preserve the positional public API"
+    )]
     pub fn node(
         &self,
         op: Op,
@@ -177,6 +198,32 @@ impl GraphBuilder {
         values: [f32; 4],
         data: Vec<u8>,
         name: String,
+    ) -> Tensor {
+        self.add_node(
+            op,
+            inputs,
+            shape,
+            dtype,
+            NodeAttributes {
+                attrs,
+                values,
+                data,
+                name,
+            },
+        )
+    }
+    pub fn add_node(
+        &self,
+        op: Op,
+        inputs: &[&Tensor],
+        shape: Vec<usize>,
+        dtype: DType,
+        NodeAttributes {
+            attrs,
+            values,
+            data,
+            name,
+        }: NodeAttributes,
     ) -> Tensor {
         assert!(!shape.is_empty() && shape.len() <= 8 && shape.iter().all(|n| *n > 0));
         assert!(
@@ -203,15 +250,15 @@ impl GraphBuilder {
         t
     }
     pub fn input(&self, name: &str, shape: &[usize], dtype: DType) -> Tensor {
-        self.node(
+        self.add_node(
             Op::Input,
             &[],
             shape.to_vec(),
             dtype,
-            vec![],
-            [0.; 4],
-            vec![],
-            name.into(),
+            NodeAttributes {
+                name: name.into(),
+                ..Default::default()
+            },
         )
     }
     pub fn constant(&self, data: &[f32], shape: &[usize], p: Precision) -> Tensor {
@@ -223,28 +270,28 @@ impl GraphBuilder {
                 .flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes())
                 .collect(),
         };
-        self.node(
+        self.add_node(
             Op::Constant,
             &[],
             shape.to_vec(),
             p.into(),
-            vec![],
-            [0.; 4],
-            bytes,
-            String::new(),
+            NodeAttributes {
+                data: bytes,
+                ..Default::default()
+            },
         )
     }
     pub fn integers(&self, data: &[i32], shape: &[usize]) -> Tensor {
         assert_eq!(data.len(), shape.iter().product::<usize>());
-        self.node(
+        self.add_node(
             Op::Constant,
             &[],
             shape.to_vec(),
             DType::I32,
-            vec![],
-            [0.; 4],
-            data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            String::new(),
+            NodeAttributes {
+                data: data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                ..Default::default()
+            },
         )
     }
     pub fn scalar(&self, value: f32, p: Precision) -> Tensor {
@@ -265,15 +312,16 @@ impl GraphBuilder {
         let t = if (weight.dtype == TensorDType::F16 && p == Precision::Fp16)
             || (weight.dtype == TensorDType::F32 && p == Precision::Fp32)
         {
-            self.node(
+            self.add_node(
                 Op::Constant,
                 &[],
                 shape,
                 p.into(),
-                vec![],
-                [0.; 4],
-                weight.data.clone(),
-                name.into(),
+                NodeAttributes {
+                    data: weight.data.clone(),
+                    name: name.into(),
+                    ..Default::default()
+                },
             )
         } else {
             let tensor = self.constant(&weight_f32(package, name)?, &shape, p);
@@ -287,67 +335,61 @@ impl GraphBuilder {
     }
     pub fn reshape(&self, x: &Tensor, shape: &[usize]) -> Tensor {
         assert_eq!(x.elements(), shape.iter().product::<usize>());
-        self.node(
+        self.add_node(
             Op::Reshape,
             &[x],
             shape.to_vec(),
             x.dtype,
-            vec![],
-            [0.; 4],
-            vec![],
-            String::new(),
+            NodeAttributes::default(),
         )
     }
     pub fn transpose(&self, x: &Tensor, order: &[usize]) -> Tensor {
         assert_eq!(x.shape.len(), order.len());
-        self.node(
+        self.add_node(
             Op::Transpose,
             &[x],
             order.iter().map(|i| x.shape[*i]).collect(),
             x.dtype,
-            order.iter().map(|i| *i as i32).collect(),
-            [0.; 4],
-            vec![],
-            String::new(),
+            NodeAttributes {
+                attrs: order.iter().map(|i| *i as i32).collect(),
+                ..Default::default()
+            },
         )
     }
     pub fn cast(&self, x: &Tensor, dtype: DType) -> Tensor {
         if x.dtype == dtype {
             return x.clone();
         }
-        self.node(
+        self.add_node(
             Op::Cast,
             &[x],
             x.shape.clone(),
             dtype,
-            vec![],
-            [0.; 4],
-            vec![],
-            String::new(),
+            NodeAttributes::default(),
         )
     }
     pub fn unary(&self, op: Op, x: &Tensor) -> Tensor {
-        self.node(
+        self.add_node(
             op,
             &[x],
             x.shape.clone(),
             x.dtype,
-            vec![],
-            [0.1, 0., 0., 0.],
-            vec![],
-            String::new(),
+            NodeAttributes {
+                values: [0.1, 0., 0., 0.],
+                ..Default::default()
+            },
         )
     }
     pub fn leaky(&self, x: &Tensor, alpha: f32) -> Tensor {
-        self.node(
+        self.add_node(
             Op::Leaky,
             &[x],
             x.shape.clone(),
             x.dtype,
-            vec![],
-            [alpha, 0., 0., 0.],
-            vec![],
-            String::new(),
+            NodeAttributes {
+                values: [alpha, 0., 0., 0.],
+                ..Default::default()
+            },
         )
     }
     pub fn binary(&self, op: Op, a: &Tensor, b: &Tensor) -> Tensor {
@@ -358,16 +400,7 @@ impl GraphBuilder {
         } else {
             a.dtype
         };
-        self.node(
-            op,
-            &[a, b],
-            shape,
-            dtype,
-            vec![],
-            [0.; 4],
-            vec![],
-            String::new(),
-        )
+        self.add_node(op, &[a, b], shape, dtype, NodeAttributes::default())
     }
     pub fn add(&self, a: &Tensor, b: &Tensor) -> Tensor {
         self.binary(Op::Add, a, b)
@@ -394,27 +427,27 @@ impl GraphBuilder {
         for a in axes {
             shape[*a] = 1;
         }
-        self.node(
+        self.add_node(
             op,
             &[x],
             shape,
             x.dtype,
-            axes.iter().map(|i| *i as i32).collect(),
-            [0.; 4],
-            vec![],
-            String::new(),
+            NodeAttributes {
+                attrs: axes.iter().map(|i| *i as i32).collect(),
+                ..Default::default()
+            },
         )
     }
     pub fn softmax(&self, x: &Tensor, axis: usize) -> Tensor {
-        self.node(
+        self.add_node(
             Op::Softmax,
             &[x],
             x.shape.clone(),
             x.dtype,
-            vec![axis as i32],
-            [0.; 4],
-            vec![],
-            String::new(),
+            NodeAttributes {
+                attrs: vec![axis as i32],
+                ..Default::default()
+            },
         )
     }
     pub fn matmul(&self, a: &Tensor, b: &Tensor, transpose_b: bool) -> Tensor {
@@ -428,15 +461,15 @@ impl GraphBuilder {
             a.shape[ar - 2],
             b.shape[br - if transpose_b { 2 } else { 1 }],
         ]);
-        self.node(
+        self.add_node(
             Op::Matmul,
             &[a, b],
             shape,
             a.dtype,
-            vec![i32::from(transpose_b)],
-            [0.; 4],
-            vec![],
-            String::new(),
+            NodeAttributes {
+                attrs: vec![i32::from(transpose_b)],
+                ..Default::default()
+            },
         )
     }
     pub fn slice(
@@ -452,15 +485,15 @@ impl GraphBuilder {
         assert!(end >= 0 && end < x.shape[axis] as i64);
         let mut shape = x.shape.clone();
         shape[axis] = count;
-        self.node(
+        self.add_node(
             Op::Slice,
             &[x],
             shape,
             x.dtype,
-            vec![axis as i32, start as i32, stride],
-            [0.; 4],
-            vec![],
-            String::new(),
+            NodeAttributes {
+                attrs: vec![axis as i32, start as i32, stride],
+                ..Default::default()
+            },
         )
     }
     pub fn concat(&self, xs: &[Tensor], axis: usize) -> Tensor {
@@ -475,59 +508,60 @@ impl GraphBuilder {
             assert_eq!(x.dtype, xs[0].dtype);
             shape[axis] += x.shape[axis];
         }
-        self.node(
+        self.add_node(
             Op::Concat,
             &xs.iter().collect::<Vec<_>>(),
             shape,
             xs[0].dtype,
-            vec![axis as i32],
-            [0.; 4],
-            vec![],
-            String::new(),
+            NodeAttributes {
+                attrs: vec![axis as i32],
+                ..Default::default()
+            },
         )
     }
     pub fn gather(&self, x: &Tensor, indices: &Tensor, axis: usize) -> Tensor {
         let mut shape = x.shape[..axis].to_vec();
         shape.extend(&indices.shape);
         shape.extend(&x.shape[axis + 1..]);
-        self.node(
+        self.add_node(
             Op::Gather,
             &[x, indices],
             shape,
             x.dtype,
-            vec![axis as i32, indices.shape.len() as i32],
-            [0.; 4],
-            vec![],
-            String::new(),
+            NodeAttributes {
+                attrs: vec![axis as i32, indices.shape.len() as i32],
+                ..Default::default()
+            },
         )
     }
     pub fn gather_elements(&self, x: &Tensor, indices: &Tensor, axis: usize) -> Tensor {
         assert_eq!(x.shape.len(), indices.shape.len());
-        self.node(
+        self.add_node(
             Op::GatherElements,
             &[x, indices],
             indices.shape.clone(),
             x.dtype,
-            vec![axis as i32],
-            [0.; 4],
-            vec![],
-            String::new(),
+            NodeAttributes {
+                attrs: vec![axis as i32],
+                ..Default::default()
+            },
         )
     }
     pub fn select(&self, c: &Tensor, a: &Tensor, b: &Tensor) -> Tensor {
         assert_eq!(a.dtype, b.dtype);
         let shape = broadcast_shape(&c.shape, &broadcast_shape(&a.shape, &b.shape));
-        self.node(
+        self.add_node(
             Op::Select,
             &[c, a, b],
             shape,
             a.dtype,
-            vec![],
-            [0.; 4],
-            vec![],
-            String::new(),
+            NodeAttributes::default(),
         )
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preserve the positional public API"
+    )]
     pub fn conv(
         &self,
         x: &Tensor,
@@ -539,6 +573,34 @@ impl GraphBuilder {
         groups: usize,
         deconv: bool,
         output_padding: [usize; 2],
+    ) -> Tensor {
+        self.convolution(
+            x,
+            w,
+            b,
+            ConvGeometry {
+                strides,
+                dilations,
+                padding,
+                groups,
+                deconv,
+                output_padding,
+            },
+        )
+    }
+    pub fn convolution(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        b: Option<&Tensor>,
+        ConvGeometry {
+            strides,
+            dilations,
+            padding,
+            groups,
+            deconv,
+            output_padding,
+        }: ConvGeometry,
     ) -> Tensor {
         assert_eq!(x.shape.len(), 4);
         assert_eq!(w.shape.len(), 4);
@@ -571,29 +633,29 @@ impl GraphBuilder {
             .chain([groups])
             .map(|n| n as i32)
             .collect();
-        self.node(
+        self.add_node(
             if deconv { Op::Deconv } else { Op::Conv },
             &inputs,
             shape,
             x.dtype,
-            attrs,
-            [0.; 4],
-            vec![],
-            String::new(),
+            NodeAttributes {
+                attrs,
+                ..Default::default()
+            },
         )
     }
     pub fn topk(&self, x: &Tensor, k: usize, largest: bool, indices: bool) -> Tensor {
         let mut shape = x.shape.clone();
         *shape.last_mut().unwrap() = k;
-        self.node(
+        self.add_node(
             Op::TopK,
             &[x],
             shape,
             if indices { DType::U32 } else { x.dtype },
-            vec![k as i32, i32::from(largest), i32::from(indices)],
-            [0.; 4],
-            vec![],
-            String::new(),
+            NodeAttributes {
+                attrs: vec![k as i32, i32::from(largest), i32::from(indices)],
+                ..Default::default()
+            },
         )
     }
     pub fn mark(&self, name: &str, x: &Tensor) {

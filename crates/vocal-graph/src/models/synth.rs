@@ -18,16 +18,11 @@ fn attention(
     let r = 2 * w + 1;
     let mut heads = Vec::new();
     for name in ["q", "k", "v"] {
-        let y = l.conv1(
+        let y = l.conv1d(
             x,
             &format!("{p}.conv_{name}"),
             Precision::Fp32,
-            1,
-            1,
-            None,
-            false,
-            true,
-            1.,
+            Conv1dOptions::default(),
         )?;
         heads.push(g.transpose(&g.reshape(&y, &[h, d, t]), &[0, 2, 1]));
     }
@@ -91,16 +86,11 @@ fn attention(
             ),
         );
     }
-    l.conv1(
+    l.conv1d(
         &g.reshape(&g.transpose(&y, &[0, 2, 1]), &[1, h * d, t]),
         &format!("{p}.conv_o"),
         Precision::Fp32,
-        1,
-        1,
-        None,
-        false,
-        true,
-        1.,
+        Conv1dOptions::default(),
     )
 }
 fn encoder(
@@ -138,65 +128,54 @@ fn encoder(
     x = g.mul(&x, &mask);
     for i in 0..c.encoder_layers {
         let y = attention(l, &x, &mask, c, i)?;
-        x = l.norm(
+        x = l.normalize(
             &g.add(&x, &y),
             &format!("enc_p.encoder.norm_layers_1.{i}"),
             1,
             c.norm_epsilon,
             Precision::Fp32,
-            "gamma",
-            "beta",
+            NormWeights {
+                gamma: "gamma",
+                beta: "beta",
+            },
         )?;
         let prefix = format!("enc_p.encoder.ffn_layers.{i}");
         let y = g.unary(
             Op::Relu,
-            &l.conv1(
+            &l.conv1d(
                 &g.mul(&x, &mask),
                 &format!("{prefix}.conv_1"),
                 Precision::Fp32,
-                1,
-                1,
-                None,
-                false,
-                true,
-                1.,
+                Conv1dOptions::default(),
             )?,
         );
         let y = g.mul(
-            &l.conv1(
+            &l.conv1d(
                 &g.mul(&y, &mask),
                 &format!("{prefix}.conv_2"),
                 Precision::Fp32,
-                1,
-                1,
-                None,
-                false,
-                true,
-                1.,
+                Conv1dOptions::default(),
             )?,
             &mask,
         );
-        x = l.norm(
+        x = l.normalize(
             &g.add(&x, &y),
             &format!("enc_p.encoder.norm_layers_2.{i}"),
             1,
             c.norm_epsilon,
             Precision::Fp32,
-            "gamma",
-            "beta",
+            NormWeights {
+                gamma: "gamma",
+                beta: "beta",
+            },
         )?;
     }
     let stats = g.mul(
-        &l.conv1(
+        &l.conv1d(
             &g.mul(&x, &mask),
             "enc_p.proj",
             Precision::Fp32,
-            1,
-            1,
-            None,
-            false,
-            true,
-            1.,
+            Conv1dOptions::default(),
         )?,
         &mask,
     );
@@ -228,43 +207,31 @@ fn flow(
         let a = g.slice(&z, 1, 0, latent / 2, 1);
         let b = g.slice(&z, 1, latent / 2, latent / 2, 1);
         let mut x = g.mul(
-            &l.conv1(
+            &l.conv1d(
                 &a,
                 &format!("{prefix}.pre"),
                 Precision::Fp32,
-                1,
-                1,
-                None,
-                false,
-                true,
-                1.,
+                Conv1dOptions::default(),
             )?,
             mask,
         );
-        let cond = l.conv1(
+        let cond = l.conv1d(
             speaker,
             &format!("{prefix}.enc.cond_layer"),
             Precision::Fp32,
-            1,
-            1,
-            None,
-            false,
-            true,
-            1.,
+            Conv1dOptions::default(),
         )?;
         let mut total = None;
         for j in 0..c.flow_layers {
             let gates = g.add(
-                &l.conv1(
+                &l.conv1d(
                     &x,
                     &format!("{prefix}.enc.in_layers.{j}"),
                     Precision::Fp32,
-                    1,
-                    c.flow_dilations[j] as usize,
-                    None,
-                    false,
-                    true,
-                    1.,
+                    Conv1dOptions {
+                        dilation: c.flow_dilations[j] as usize,
+                        ..Default::default()
+                    },
                 )?,
                 &g.slice(&cond, 1, j * 2 * hidden, 2 * hidden, 1),
             );
@@ -272,16 +239,11 @@ fn flow(
                 &g.unary(Op::Tanh, &g.slice(&gates, 1, 0, hidden, 1)),
                 &g.unary(Op::Sigmoid, &g.slice(&gates, 1, hidden, hidden, 1)),
             );
-            let mut y = l.conv1(
+            let mut y = l.conv1d(
                 &y,
                 &format!("{prefix}.enc.res_skip_layers.{j}"),
                 Precision::Fp32,
-                1,
-                1,
-                None,
-                false,
-                true,
-                1.,
+                Conv1dOptions::default(),
             )?;
             if j + 1 < c.flow_layers {
                 x = g.mul(&g.add(&x, &g.slice(&y, 1, 0, hidden, 1)), mask);
@@ -294,16 +256,11 @@ fn flow(
             });
         }
         let mean = g.mul(
-            &l.conv1(
+            &l.conv1d(
                 &g.mul(&total.unwrap(), mask),
                 &format!("{prefix}.post"),
                 Precision::Fp32,
-                1,
-                1,
-                None,
-                false,
-                true,
-                1.,
+                Conv1dOptions::default(),
             )?,
             mask,
         );
@@ -326,15 +283,15 @@ fn source(
         &cycle,
         &g.unary(Op::Floor, &g.add(&cycle, &g.scalar(0.5, Precision::Fp32))),
     );
-    let phase = g.node(
+    let phase = g.add_node(
         Op::Cumsum,
         &[&centered],
         centered.shape.clone(),
         DType::F32,
-        vec![1, 1],
-        [0.; 4],
-        vec![],
-        String::new(),
+        crate::graph::NodeAttributes {
+            attrs: vec![1, 1],
+            ..Default::default()
+        },
     );
     let phase = g.sub(&phase, &g.unary(Op::Floor, &phase));
     let offsets = (1..=up)
@@ -381,38 +338,27 @@ fn source(
         ),
     ))
 }
-fn decoder(
+struct Excitation<'a> {
+    pitchf: &'a Tensor,
+    noise: &'a Tensor,
+}
+
+fn decode(
     l: &Layers<'_>,
     z: &Tensor,
     speaker: &Tensor,
-    pitchf: &Tensor,
-    noise: &Tensor,
+    Excitation { pitchf, noise }: Excitation<'_>,
     c: &RvcSynthConfig,
     p: &PrecisionConfig,
     debug: bool,
 ) -> Result<Tensor, GraphError> {
     let g = l.g;
-    let pre = l.conv1(
-        z,
-        "dec.conv_pre",
-        Precision::Fp32,
-        1,
-        1,
-        None,
-        false,
-        true,
-        1.,
-    )?;
-    let cond = l.conv1(
+    let pre = l.conv1d(z, "dec.conv_pre", Precision::Fp32, Conv1dOptions::default())?;
+    let cond = l.conv1d(
         speaker,
         "dec.cond",
         Precision::Fp32,
-        1,
-        1,
-        None,
-        false,
-        true,
-        1.,
+        Conv1dOptions::default(),
     )?;
     let mut x = g.add(&pre, &cond);
     if p.synth_decoder == Precision::Fp16 {
@@ -424,10 +370,10 @@ fn decoder(
         None
     };
     let mut harmonic_low = None;
-    if let Some(src) = &harmonic {
-        if p.synth_noise_fp16_stage_mask != 0 {
-            harmonic_low = Some(g.cast(src, DType::F16));
-        }
+    if let Some(src) = &harmonic
+        && p.synth_noise_fp16_stage_mask != 0
+    {
+        harmonic_low = Some(g.cast(src, DType::F16));
     }
     for i in 0..c.upsample_rates.len() {
         let precision = if (p.synth_fp32_stage_mask >> i) & 1 != 0 {
@@ -443,16 +389,17 @@ fn decoder(
         } else {
             1.
         };
-        x = l.conv1(
+        x = l.conv1d(
             &g.leaky(&x, 0.1),
             &format!("dec.ups.{i}"),
             precision,
-            up,
-            1,
-            Some((kernel - up) / 2),
-            true,
-            true,
-            scale,
+            Conv1dOptions {
+                stride: up,
+                padding: Some((kernel - up) / 2),
+                deconv: true,
+                weight_scale: scale,
+                ..Default::default()
+            },
         )?;
         if let Some(src) = &harmonic {
             let tail = c.upsample_rates[i + 1..].iter().product::<u64>() as usize;
@@ -467,20 +414,22 @@ fn decoder(
             } else {
                 src
             };
-            let y = l.conv1(
+            let y = l.conv1d(
                 src,
                 &format!("dec.noise_convs.{i}"),
                 noise_precision,
-                tail,
-                1,
-                Some(if i + 1 == c.upsample_rates.len() {
-                    0
-                } else {
-                    tail / 2
-                }),
-                false,
-                true,
-                1.,
+                super::Conv1dOptions {
+                    stride: tail,
+                    dilation: 1,
+                    padding: Some(if i + 1 == c.upsample_rates.len() {
+                        0
+                    } else {
+                        tail / 2
+                    }),
+                    deconv: false,
+                    bias: true,
+                    weight_scale: 1.,
+                },
             )?;
             x = g.cast(
                 &g.add(&g.cast(&x, noise_precision.into()), &y),
@@ -497,28 +446,21 @@ fn decoder(
                 } else {
                     "convs"
                 };
-                let mut a = l.conv1(
+                let mut a = l.conv1d(
                     &g.leaky(&y, 0.1),
                     &format!("{prefix}.{suffix}.{k}"),
                     precision,
-                    1,
-                    *dilation as usize,
-                    None,
-                    false,
-                    true,
-                    1.,
+                    Conv1dOptions {
+                        dilation: *dilation as usize,
+                        ..Default::default()
+                    },
                 )?;
                 if c.resblock_type == 1 {
-                    a = l.conv1(
+                    a = l.conv1d(
                         &g.leaky(&a, 0.1),
                         &format!("{prefix}.convs2.{k}"),
                         precision,
-                        1,
-                        1,
-                        None,
-                        false,
-                        true,
-                        1.,
+                        Conv1dOptions::default(),
                     )?;
                 }
                 y = g.add(&y, &a);
@@ -530,19 +472,31 @@ fn decoder(
             g.mark(&format!("decoder_res_{i}"), &g.cast(&x, DType::F32));
         }
     }
-    let y = l.conv1(
+    let y = l.conv1d(
         &g.leaky(&g.cast(&x, p.synth_post.into()), 0.01),
         "dec.conv_post",
         p.synth_post,
-        1,
-        1,
-        None,
-        false,
-        false,
-        1.,
+        Conv1dOptions {
+            bias: false,
+            ..Default::default()
+        },
     )?;
     Ok(g.unary(Op::Tanh, &g.cast(&y, DType::F32)))
 }
+pub struct SynthInputs<'a> {
+    pub feats: &'a Tensor,
+    pub pitch: &'a Tensor,
+    pub pitchf: &'a Tensor,
+    pub length: &'a Tensor,
+    pub sid: &'a Tensor,
+    pub rnd: &'a Tensor,
+    pub noise: &'a Tensor,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserve the positional public API"
+)]
 pub fn synth(
     g: &GraphBuilder,
     package: &ModelPackage,
@@ -553,6 +507,39 @@ pub fn synth(
     sid: &Tensor,
     rnd: &Tensor,
     noise: &Tensor,
+    skip: usize,
+    p: &PrecisionConfig,
+    debug: bool,
+) -> Result<Tensor, GraphError> {
+    synthesize(
+        g,
+        package,
+        SynthInputs {
+            feats,
+            pitch,
+            pitchf,
+            length,
+            sid,
+            rnd,
+            noise,
+        },
+        skip,
+        p,
+        debug,
+    )
+}
+pub fn synthesize(
+    g: &GraphBuilder,
+    package: &ModelPackage,
+    SynthInputs {
+        feats,
+        pitch,
+        pitchf,
+        length,
+        sid,
+        rnd,
+        noise,
+    }: SynthInputs<'_>,
     skip: usize,
     p: &PrecisionConfig,
     debug: bool,
@@ -584,5 +571,16 @@ pub fn synth(
     let pitchf = g.slice(pitchf, 1, skip, frames - skip, 1);
     let up = c.upsample_rates.iter().product::<u64>() as usize;
     let noise = g.slice(noise, 2, skip * up, (frames - skip) * up, 1);
-    decoder(&l, &z, &speaker, &pitchf, &noise, &c, p, debug)
+    decode(
+        &l,
+        &z,
+        &speaker,
+        Excitation {
+            pitchf: &pitchf,
+            noise: &noise,
+        },
+        &c,
+        p,
+        debug,
+    )
 }

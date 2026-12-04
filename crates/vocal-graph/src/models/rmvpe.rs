@@ -120,22 +120,34 @@ fn residual(
     let g = l.g;
     let y = g.unary(
         Op::Relu,
-        &l.conv2(x, &format!("rmvpe.node.{a}"), p, 1, 1, false, 0, true)?,
+        &l.conv2d(
+            x,
+            &format!("rmvpe.node.{a}"),
+            p,
+            Conv2dOptions {
+                padding: 1,
+                ..Default::default()
+            },
+        )?,
     );
     let y = g.unary(
         Op::Relu,
-        &l.conv2(&y, &format!("rmvpe.node.{b}"), p, 1, 1, false, 0, true)?,
+        &l.conv2d(
+            &y,
+            &format!("rmvpe.node.{b}"),
+            p,
+            Conv2dOptions {
+                padding: 1,
+                ..Default::default()
+            },
+        )?,
     );
     let skip = if shortcut >= 0 {
-        l.conv2(
+        l.conv2d(
             x,
             &format!("rmvpe.node.{shortcut}"),
             p,
-            1,
-            0,
-            false,
-            0,
-            true,
+            Conv2dOptions::default(),
         )?
     } else {
         g.cast(x, p.into())
@@ -204,15 +216,12 @@ pub fn rmvpe_from_mel(
             g.mark(&format!("rmvpe_encoder_{i}"), &g.cast(&x, DType::F32));
         }
         let shape = vec![1, x.shape[1], x.shape[2] / 2, x.shape[3] / 2];
-        x = g.node(
+        x = g.add_node(
             Op::Pool,
             &[&x],
             shape,
             x.dtype,
-            vec![],
-            [0.; 4],
-            vec![],
-            String::new(),
+            crate::graph::NodeAttributes::default(),
         );
     }
     x = residual(&l, &x, 138, 140, 142, p.rmvpe_encoder)?;
@@ -232,15 +241,17 @@ pub fn rmvpe_from_mel(
         [319, 323, 325, 327, 329, 331, 334, 336, 339, 341],
     ];
     for (i, nodes) in decoder.into_iter().enumerate() {
-        x = l.conv2(
+        x = l.conv2d(
             &x,
             &format!("rmvpe.node.{}", nodes[0]),
             p.rmvpe_decoder,
-            2,
-            1,
-            true,
-            1,
-            false,
+            Conv2dOptions {
+                stride: 2,
+                padding: 1,
+                deconv: true,
+                output_pad: 1,
+                bias: false,
+            },
         )?;
         x = g.unary(
             Op::Relu,
@@ -266,7 +277,15 @@ pub fn rmvpe_from_mel(
     if debug {
         g.mark("rmvpe_unet", &x);
     }
-    x = l.conv2(&x, "rmvpe.node.344", Precision::Fp32, 1, 1, false, 0, true)?;
+    x = l.conv2d(
+        &x,
+        "rmvpe.node.344",
+        Precision::Fp32,
+        Conv2dOptions {
+            padding: 1,
+            ..Default::default()
+        },
+    )?;
     let sequence = g.reshape(&g.transpose(&x, &[2, 0, 1, 3]), &[1, padded, 1, 384]);
     let w = g.reshape(
         &l.parameter("rmvpe.node.356.W", Precision::Fp32)?,
@@ -280,15 +299,12 @@ pub fn rmvpe_from_mel(
         &l.parameter("rmvpe.node.356.B", Precision::Fp32)?,
         &[1, 1, 2, 1536],
     );
-    let gru = g.node(
+    let gru = g.add_node(
         Op::Gru,
         &[&sequence, &w, &r, &b],
         vec![padded, 2, 1, 256],
         DType::F32,
-        vec![],
-        [0.; 4],
-        vec![],
-        String::new(),
+        crate::graph::NodeAttributes::default(),
     );
     let both = g.reshape(&gru, &[1, padded, 512]);
     if debug {

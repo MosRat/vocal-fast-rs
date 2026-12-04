@@ -26,16 +26,16 @@ pub fn hubert_for_rvc(
         &[1, 1, waveform.elements()],
     );
     for (i, stride) in [5, 2, 2, 2, 2, 2, 2].into_iter().enumerate() {
-        x = l.conv1(
+        x = l.conv1d(
             &x,
             &format!("hubert.model.feature_extractor.conv_layers.{i}.conv"),
             features,
-            stride,
-            1,
-            Some(0),
-            false,
-            false,
-            1.,
+            Conv1dOptions {
+                stride,
+                padding: Some(0),
+                bias: false,
+                ..Default::default()
+            },
         )?;
         if i == 0 {
             x = g.cast(&x, DType::F32);
@@ -68,14 +68,16 @@ pub fn hubert_for_rvc(
         x = g.unary(Op::Gelu, &x);
     }
     x = g.cast(&g.transpose(&x, &[0, 2, 1]), p.hubert.into());
-    x = l.norm(
+    x = l.normalize(
         &x,
         "hubert.model.feature_projection.layer_norm",
         2,
         1e-5,
         p.hubert,
-        "weight",
-        "bias",
+        NormWeights {
+            gamma: "weight",
+            beta: "bias",
+        },
     )?;
     x = l.linear(&x, "hubert.model.feature_projection.projection", p.hubert)?;
     let frames = x.shape[1];
@@ -86,27 +88,31 @@ pub fn hubert_for_rvc(
         &l.parameter("hubert.model.encoder.pos_conv_embed.conv.bias", p.hubert)?,
         &[1, 768, 1, 1],
     );
-    let pos = g.conv(
+    let pos = g.convolution(
         &g.reshape(&tx, &[1, 768, 1, frames]),
         &w,
         Some(&b),
-        [1, 1],
-        [1, 1],
-        [0, 64],
-        16,
-        false,
-        [0, 0],
+        crate::graph::ConvGeometry {
+            strides: [1, 1],
+            dilations: [1, 1],
+            padding: [0, 64],
+            groups: 16,
+            deconv: false,
+            output_padding: [0, 0],
+        },
     );
     let pos = g.slice(&pos, 3, 0, frames, 1);
     let pos = g.transpose(&g.reshape(&pos, &[1, 768, frames]), &[0, 2, 1]);
-    x = l.norm(
+    x = l.normalize(
         &g.add(&x, &g.unary(Op::Gelu, &pos)),
         "hubert.model.encoder.layer_norm",
         2,
         1e-5,
         p.hubert,
-        "weight",
-        "bias",
+        NormWeights {
+            gamma: "weight",
+            beta: "bias",
+        },
     )?;
     for i in 0..version.hubert_output_layer() {
         let prefix = format!("hubert.model.encoder.layers.{i}");
@@ -119,14 +125,16 @@ pub fn hubert_for_rvc(
         let context = g.matmul(&g.softmax(&scores, 3), &qkv[2], false);
         let context = g.reshape(&g.transpose(&context, &[0, 2, 1, 3]), &[1, frames, 768]);
         let attention = l.linear(&context, &format!("{prefix}.attention.out_proj"), p.hubert)?;
-        let residual = l.norm(
+        let residual = l.normalize(
             &g.add(&x, &attention),
             &format!("{prefix}.layer_norm"),
             2,
             1e-5,
             p.hubert,
-            "weight",
-            "bias",
+            NormWeights {
+                gamma: "weight",
+                beta: "bias",
+            },
         )?;
         let ff = g.unary(
             Op::Gelu,
@@ -141,14 +149,16 @@ pub fn hubert_for_rvc(
             &format!("{prefix}.feed_forward.output_dense"),
             p.hubert,
         )?;
-        x = l.norm(
+        x = l.normalize(
             &g.add(&residual, &ff),
             &format!("{prefix}.final_layer_norm"),
             2,
             1e-5,
             p.hubert,
-            "weight",
-            "bias",
+            NormWeights {
+                gamma: "weight",
+                beta: "bias",
+            },
         )?;
     }
     if version == vocal_model::RvcVersion::V1 {

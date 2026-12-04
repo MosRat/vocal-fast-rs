@@ -17,6 +17,17 @@ struct State {
 mod tests {
     use super::*;
     #[test]
+    fn stale_completion_cannot_publish_over_a_new_job() {
+        let library = ModelLibrary::new(|_| panic!("stale update reached listener"));
+        library.state.lock().unwrap().status.job_id = 2;
+        let before = library.status();
+        library.update(1, |s| s.phase = ImportPhase::Ready);
+        let after = library.status();
+        assert_eq!(after.phase, before.phase);
+        assert_eq!(after.revision, before.revision);
+    }
+
+    #[test]
     fn bounded_job_and_cancel_identity_are_enforced() {
         let library = ModelLibrary::new(|_| {});
         {

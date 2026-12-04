@@ -550,11 +550,7 @@ fn dependency_status(
         path,
         size_bytes: size,
         expected_size_bytes: expected,
-        source: Some(if kind == "hubert" {
-            SHARED_REPOSITORY.into()
-        } else {
-            SHARED_REPOSITORY.into()
-        }),
+        source: Some(SHARED_REPOSITORY.into()),
     }
 }
 
@@ -619,6 +615,23 @@ fn file_hash(path: &Path) -> LibraryResult<Sha256> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_shared_cache_requires_both_verified_artifacts() {
+        let root = std::env::temp_dir().join(format!("vocal-missing-deps-{}", std::process::id()));
+        let shared = shared_status(&root);
+        for (artifact, kind, expected) in [
+            (&shared.0, "hubert", HUBERT_SIZE),
+            (&shared.1, "rmvpe", RMVPE_SIZE),
+        ] {
+            assert_eq!(artifact.kind, kind);
+            assert!(!artifact.present);
+            assert!(artifact.path.is_none());
+            assert_eq!(artifact.expected_size_bytes, Some(expected));
+            assert_eq!(artifact.source.as_deref(), Some(SHARED_REPOSITORY));
+        }
+        assert!(bound_model_path(Path::new("missing.vfrm"), &shared, &root).is_none());
+    }
 
     #[test]
     fn registry_and_phase_contract_are_stable() {

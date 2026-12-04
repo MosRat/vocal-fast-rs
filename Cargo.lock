@@ -1940,6 +1940,7 @@ dependencies = [
 name = "vocal-runtime"
 version = "0.1.7"
 dependencies = [
+ "cpal",
  "fs2",
  "libmimalloc-sys",
  "reqwest",
@@ -1948,6 +1949,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.21",
  "tracing",
+ "vocal-audio",
  "vocal-directml",
  "vocal-engine",
  "vocal-model",

@@ -1,31 +1,22 @@
+#[cfg(directml_native)]
 use std::ffi::{c_char, c_void};
 
-#[repr(C)]
-pub struct Node {
-    pub op: u32,
-    pub dtype: u32,
-    pub rank: u32,
-    pub shape: [u32; 8],
-    pub inputs: *const u32,
-    pub input_count: usize,
-    pub attrs: *const i32,
-    pub attr_count: usize,
-    pub values: [f32; 4],
-    pub data: *const u8,
-    pub data_bytes: usize,
-}
+#[cfg(directml_native)]
+pub(crate) use vocal_graph::graph::NativeNode as Node;
 #[repr(C)]
 pub struct Binding {
     pub data: *mut u8,
     pub bytes: usize,
 }
 
+#[cfg(directml_native)]
 #[repr(C)]
 pub struct Feedback {
     pub input: u32,
     pub output: u32,
 }
 
+#[cfg(directml_native)]
 #[repr(C)]
 pub struct CompileOptions {
     pub pooled_io: u32,
@@ -35,6 +26,7 @@ pub struct CompileOptions {
     pub weight_staging_mib: u32,
 }
 
+#[cfg(directml_native)]
 #[repr(C)]
 #[derive(Default)]
 pub struct AdapterDesc {

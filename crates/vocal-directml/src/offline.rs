@@ -155,27 +155,27 @@ impl DirectMlOfflineGraph {
         drop(graph);
 
         let mut features = raw.clone();
-        if let Some(index) = &self.index {
-            if controls.index_ratio > 0. {
-                let batch = self.hubert_frames.min(128);
-                let build = Instant::now();
-                let mut graph = self
-                    .device
-                    .compile_retrieval_with_search(index, batch, self.config.retrieval_search)
-                    .map_err(|e| stage(e, "retrieval build"))?;
-                preparation_ms += build.elapsed().as_secs_f64() * 1000.;
-                let ratio = controls.index_ratio.to_le_bytes();
-                let mut query = vec![0.; batch * c.feature_width as usize];
-                for rows in features.chunks_mut(query.len()) {
-                    query.fill(0.);
-                    query[..rows.len()].copy_from_slice(rows);
-                    let (result, timings) = graph.run_f32(
-                        "features",
-                        &[("features", bytes(&query)), ("index_ratio", &ratio)],
-                    )?;
-                    rows.copy_from_slice(&result[..rows.len()]);
-                    gpu_timings += timings.gpu_timings;
-                }
+        if let Some(index) = &self.index
+            && controls.index_ratio > 0.
+        {
+            let batch = self.hubert_frames.min(128);
+            let build = Instant::now();
+            let mut graph = self
+                .device
+                .compile_retrieval_with_search(index, batch, self.config.retrieval_search)
+                .map_err(|e| stage(e, "retrieval build"))?;
+            preparation_ms += build.elapsed().as_secs_f64() * 1000.;
+            let ratio = controls.index_ratio.to_le_bytes();
+            let mut query = vec![0.; batch * c.feature_width as usize];
+            for rows in features.chunks_mut(query.len()) {
+                query.fill(0.);
+                query[..rows.len()].copy_from_slice(rows);
+                let (result, timings) = graph.run_f32(
+                    "features",
+                    &[("features", bytes(&query)), ("index_ratio", &ratio)],
+                )?;
+                rows.copy_from_slice(&result[..rows.len()]);
+                gpu_timings += timings.gpu_timings;
             }
         }
         let mut rnd = vec![0.; self.frames * self.latent_channels];

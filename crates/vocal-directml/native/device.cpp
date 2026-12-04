@@ -88,6 +88,8 @@ extern "C" int vdml_device_status(vdml::Device *device, char **error) noexcept {
 }
 extern "C" int vdml_adapters_enumerate(Adapters **out, char **error) noexcept {
   return vdml::guarded(error, [&] {
+    vdml::require(out, "null DirectML adapters output");
+    *out = nullptr;
     auto result = std::make_unique<Adapters>();
     vdml::ComPtr<IDXGIFactory6> factory;
     vdml::check(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)),
@@ -150,6 +152,8 @@ extern "C" int vdml_device_create(uint32_t adapter, char const *selected_id,
                                   uint32_t debug, vdml::Device **out,
                                   char **error) noexcept {
   return vdml::guarded(error, [&] {
+    vdml::require(out, "null DirectML device output");
+    *out = nullptr;
     auto d = std::make_unique<vdml::Device>();
     vdml::ComPtr<IDXGIFactory6> factory;
     d->debug = debug != 0;

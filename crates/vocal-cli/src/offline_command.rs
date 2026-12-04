@@ -36,7 +36,7 @@ pub fn run(
         config.conversion.pitch_semitones = env_float("VOCAL_OFFLINE_PITCH", 0.)?;
         config.conversion.auto_pitch.enabled = env_bool("VOCAL_AUTO_PITCH", true)?;
         config.conversion.auto_pitch.target_hz = env_float("VOCAL_AUTO_PITCH_TARGET", 255.)?;
-        config.conversion.index_ratio = env_float("VOCAL_INDEX_RATIO", 0.)?;
+        config.conversion.index_ratio = crate::cli_config::retrieval_ratio_from_env()?;
         config.conversion.protect = env_float("VOCAL_OFFLINE_PROTECT", 0.5)?;
         config.conversion.rms_mix_rate = env_float("VOCAL_OFFLINE_RMS_MIX", 1.)?;
         config

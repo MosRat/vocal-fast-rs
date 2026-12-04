@@ -43,8 +43,8 @@ fn describe(path: impl AsRef<Path>) -> CliResult<()> {
 
 fn options(args: &[String]) -> CliResult<BTreeMap<&str, &str>> {
     let mut result = BTreeMap::new();
-    let mut pairs = args.chunks_exact(2);
-    for pair in &mut pairs {
+    let (pairs, remainder) = args.as_chunks::<2>();
+    for pair in pairs {
         let key = pair[0].as_str();
         if !matches!(
             key,
@@ -62,7 +62,7 @@ fn options(args: &[String]) -> CliResult<BTreeMap<&str, &str>> {
             return Err(format!("empty or duplicate option {key}").into());
         }
     }
-    if !pairs.remainder().is_empty() {
+    if !remainder.is_empty() {
         return Err("conversion option requires a value".into());
     }
     Ok(result)

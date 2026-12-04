@@ -10,7 +10,7 @@ export function selectedDirectMlDevice(config: GuiConfig, catalog: ProcessingBac
 }
 
 function vendorName(vendor: number): string {
-  return ({ 0x10de: 'NVIDIA', 0x1002: 'AMD', 0x8086: 'Intel', 0x1414: 'Microsoft' } as Record<number, string>)[vendor] ?? 'Graphics adapter';
+  return ({ 4318: 'NVIDIA', 4098: 'AMD', 32902: 'Intel', 5140: 'Microsoft' } as Record<number, string>)[vendor] ?? 'Graphics adapter';
 }
 
 function deviceLabel(device: ProcessingDevice): string {
@@ -53,7 +53,7 @@ export function renderDirectMlSettings(config: GuiConfig, catalog: ProcessingBac
     <div class="dml-device-grid">
       <label class="field-label" for="${prefix}directmlDevice">GPU device<select id="${prefix}directmlDevice" data-directml-device ${locked || !catalog ? 'disabled' : ''} aria-describedby="${prefix}dmlDeviceNote">
         <option value="auto" ${!config.directmlDeviceId ? 'selected' : ''}>Automatic${recommended ? ` · ${escapeHtml(recommended.name)}` : ' · no compatible GPU'}</option>
-        ${missing ? `<option value="${escapeHtml(config.directmlDeviceId!)}" selected disabled>Previously selected GPU · unavailable</option>` : ''}${options}
+        ${missing && config.directmlDeviceId ? `<option value="${escapeHtml(config.directmlDeviceId)}" selected disabled>Previously selected GPU · unavailable</option>` : ''}${options}
       </select></label>
       <div class="dml-device-summary ${available ? '' : 'unavailable'}"><span class="dml-device-icon">${icon('cpu', 20)}</span><div><strong>${escapeHtml(device ? deviceLabel(device) : missing ? 'Saved GPU unavailable' : 'No compatible GPU')}</strong><span>${escapeHtml(device ? vendorName(device.vendorId) : 'DirectML · Windows GPU')}</span><div class="dml-device-tags">${memory.map(item => `<span>${escapeHtml(item)}</span>`).join('')}</div></div></div>
     </div>

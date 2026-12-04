@@ -2,7 +2,7 @@ import './diagnostics.css';
 import { escapeHtml } from './format';
 import { icon } from './icons';
 import { renderAudioRoute } from './audio-routing';
-import { DiagnosticsHistory, HISTORY_MS, type HistoryPoint } from './diagnostics-history';
+import { type DiagnosticsHistory, HISTORY_MS, type HistoryPoint } from './diagnostics-history';
 import type { AudioSample, AudioTelemetry, DirectionTelemetry } from './types';
 
 interface Series {

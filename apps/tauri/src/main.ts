@@ -405,9 +405,10 @@ function acceptSnapshot(next: Snapshot): void {
   // A late command reply must not roll back a newer configuration from another window.
   if (snapshot && next.configRevision < snapshot.configRevision) return;
   if (draftConfig && draftBaseConfig) {
-    const acknowledged = automaticSaveRequest && next.configRevision > automaticSaveRequest.revision
-      && sameConfig(next.config, automaticSaveRequest.config);
-    const rebased = rebaseConfigDraft(draftConfig, acknowledged ? automaticSaveRequest!.config : draftBaseConfig, next.config);
+    const request = automaticSaveRequest;
+    const acknowledged = request && next.configRevision > request.revision
+      && sameConfig(next.config, request.config);
+    const rebased = rebaseConfigDraft(draftConfig, acknowledged ? request.config : draftBaseConfig, next.config);
     draftConfig = rebased.config;
     draftConflict ||= rebased.conflicts.length > 0;
     draftRevision = next.configRevision;
@@ -748,6 +749,10 @@ function readConfigForm(): GuiConfig {
   const element = <T extends HTMLElement>(id: string): T | null =>
     document.querySelector<T>(`#${formId(id)}`) ?? document.querySelector<T>(`#${id}`);
   const number = (id: string, fallback: number) => Number(element<HTMLInputElement>(id)?.value ?? fallback);
+  const selectedDevice = (id: string, fallback: string | null) => {
+    const select = element<HTMLSelectElement>(id);
+    return select ? select.value || null : fallback;
+  };
   const sampleRate = current.inputFormat.sampleRate;
   const channels = current.inputFormat.channels;
   return {
@@ -758,8 +763,8 @@ function readConfigForm(): GuiConfig {
     outputFormat: { ...current.outputFormat },
     modelPath: snapshot?.config.modelPath ?? null,
     modelDirectory: (element<HTMLInputElement>('modelDirectory')?.value ?? current.modelDirectory)?.trim() || null,
-    inputDevice: element<HTMLSelectElement>('inputDevice') ? element<HTMLSelectElement>('inputDevice')!.value || null : current.inputDevice,
-    outputDevice: element<HTMLSelectElement>('outputDevice') ? element<HTMLSelectElement>('outputDevice')!.value || null : current.outputDevice,
+    inputDevice: selectedDevice('inputDevice', current.inputDevice),
+    outputDevice: selectedDevice('outputDevice', current.outputDevice),
     blockFrames: current.blockFrames,
     queueBlocks: current.queueBlocks,
     tensorrt: {
@@ -1158,7 +1163,7 @@ function wireHandlers(): void {
   document.querySelectorAll<HTMLButtonElement>('[data-pitch-target]').forEach((item) =>
     on(item, 'click', () => {
       const target = byId<HTMLInputElement>('autoPitchTarget');
-      if (target) target.value = item.dataset.pitchTarget!;
+      if (target && item.dataset.pitchTarget !== undefined) target.value = item.dataset.pitchTarget;
       setDraftConfig(readConfigForm());
       render();
     }),

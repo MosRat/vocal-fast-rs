@@ -36,14 +36,13 @@ pub(crate) fn installation_directory() -> Option<PathBuf> {
     for view in [KEY_WOW64_32KEY, KEY_WOW64_64KEY] {
         if let Ok(key) =
             RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(KEY, KEY_READ | view)
+            && let Ok(path) = key.get_value::<String, _>("UninstallString")
         {
-            if let Ok(path) = key.get_value::<String, _>("UninstallString") {
-                // The official installer stores an executable path. Do not run
-                // registry command strings or resolve a DLL through PATH/CWD.
-                let path = PathBuf::from(path.trim().trim_matches('"'));
-                if let Some(dir) = path.parent().filter(|dir| remote_dll(dir).is_file()) {
-                    return dir.canonicalize().ok();
-                }
+            // The official installer stores an executable path. Do not run
+            // registry command strings or resolve a DLL through PATH/CWD.
+            let path = PathBuf::from(path.trim().trim_matches('"'));
+            if let Some(dir) = path.parent().filter(|dir| remote_dll(dir).is_file()) {
+                return dir.canonicalize().ok();
             }
         }
     }

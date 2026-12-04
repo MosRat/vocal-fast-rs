@@ -61,5 +61,5 @@ CpuMemory Graph::memory_usage() const {
 }
 } // namespace vocal::cpu
 extern "C" void vocal_cpu_memory(void *ptr, CpuMemory *result) {
-  *result = static_cast<vocal::cpu::Graph *>(ptr)->memory_usage();
+  if (result) *result = ptr ? static_cast<vocal::cpu::Graph *>(ptr)->memory_usage() : CpuMemory{};
 }

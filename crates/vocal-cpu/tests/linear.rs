@@ -144,11 +144,11 @@ fn packed_policy_retains_dynamic_batched_matmul() {
         )
         .unwrap();
         for weight in [0.5f32, -0.25] {
-            let a = vec![1f32; 24]
+            let a = [1f32; 24]
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect::<Vec<_>>();
-            let b = vec![weight; 40]
+            let b = [weight; 40]
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect::<Vec<_>>();

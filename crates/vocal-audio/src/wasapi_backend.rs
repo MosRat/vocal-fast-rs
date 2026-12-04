@@ -10,7 +10,6 @@ use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use wasapi::{
@@ -20,6 +19,7 @@ use wasapi::{
 
 use crate::backend_error::BackendErrorState;
 use crate::logging;
+use crate::record_callback_tick;
 use crate::{
     AudioClock, AudioDirection, AudioFault, AudioIoConfig, AudioLatencySnapshot, AudioLatencyStats,
     AudioTimestamp, StreamLifecycle, StreamState, StreamStatus,
@@ -561,10 +561,10 @@ fn packet_timestamp(
     latency: Option<&AudioLatencyStats>,
     info: &wasapi::BufferInfo,
 ) -> AudioTimestamp {
-    if info.flags.data_discontinuity {
-        if let Some(latency) = latency {
-            latency.record_discontinuity();
-        }
+    if info.flags.data_discontinuity
+        && let Some(latency) = latency
+    {
+        latency.record_discontinuity();
     }
     match clock {
         Some(clock) => {
@@ -582,25 +582,6 @@ fn packet_timestamp(
 
 fn record_error(errors: &BackendErrorState, error: String) {
     errors.record(error);
-}
-
-fn record_callback_tick(
-    latency: Option<&AudioLatencyStats>,
-    last_callback: &mut Option<Instant>,
-    expected: Duration,
-    direction: AudioDirection,
-) {
-    let Some(latency) = latency else {
-        return;
-    };
-    let now = Instant::now();
-    if let Some(previous) = last_callback.replace(now) {
-        latency.record_callback_period_for(
-            direction,
-            now.saturating_duration_since(previous),
-            expected,
-        );
-    }
 }
 
 fn capture_loop(
@@ -670,16 +651,6 @@ fn capture_loop(
                 break;
             }
             let byte_count = packet_frames.saturating_mul(bytes_per_frame);
-            if byte_count > samples.len() * std::mem::size_of::<f32>()
-                && !(packet_frames == config.block_frames && input.available_capacity() > 0)
-            {
-                record_error(
-                    &errors,
-                    "WASAPI capture packet exceeds endpoint buffer".into(),
-                );
-                break 'capture_loop;
-            }
-
             // With a fixed engine period the endpoint packet is already one
             // model block. Read it straight into the ring lease and avoid the
             // endpoint staging buffer plus the assembler copy. If the packet
@@ -698,6 +669,7 @@ fn capture_loop(
                                 let timestamp =
                                     packet_timestamp(clock.as_ref(), latency.as_deref(), &info);
                                 if info.flags.data_discontinuity {
+                                    lease.mark_discontinuity();
                                     assembler.reset();
                                 }
                                 if frames as usize == config.block_frames {
@@ -707,7 +679,9 @@ fn capture_loop(
                                     lease.set_timestamp(timestamp);
                                     lease.commit();
                                     Ok(Some((true, sample_count, timestamp)))
-                                } else if sample_count > samples.len() {
+                                } else if sample_count > samples.len()
+                                    || sample_count > lease.samples().len()
+                                {
                                     Err("WASAPI capture packet exceeds endpoint buffer".into())
                                 } else {
                                     samples[..sample_count]
@@ -745,11 +719,10 @@ fn capture_loop(
                 Ok(Some((false, sample_count, timestamp))) => {
                     if let Err(error) =
                         assembler.push_at(&samples[..sample_count], &mut input, timestamp)
+                        && !matches!(error, AudioError::QueueFull)
                     {
-                        if !matches!(error, AudioError::QueueFull) {
-                            record_error(&errors, error.to_string());
-                            break 'capture_loop;
-                        }
+                        record_error(&errors, error.to_string());
+                        break 'capture_loop;
                     }
                     if let Some(latency) = latency.as_ref() {
                         latency.record_block_path(AudioDirection::Capture, false);
@@ -771,27 +744,41 @@ fn capture_loop(
                 }
             }
 
-            let (frames, info) =
-                match capture.read_from_device(&mut f32_bytes_mut(&mut samples)[..byte_count]) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        record_error(&errors, error.to_string());
-                        break 'capture_loop;
-                    }
-                };
-            let sample_count = frames as usize * config.format.channels as usize;
+            let Some(packet) = f32_bytes_mut(&mut samples).get_mut(..byte_count) else {
+                record_error(
+                    &errors,
+                    "WASAPI capture packet exceeds endpoint buffer".into(),
+                );
+                break 'capture_loop;
+            };
+            let (frames, info) = match capture.read_from_device(packet) {
+                Ok(value) => value,
+                Err(error) => {
+                    record_error(&errors, error.to_string());
+                    break 'capture_loop;
+                }
+            };
+            let sample_count = (frames as usize).saturating_mul(config.format.channels as usize);
+            if sample_count > samples.len() {
+                record_error(
+                    &errors,
+                    "WASAPI capture packet exceeds endpoint buffer".into(),
+                );
+                break 'capture_loop;
+            }
             if info.flags.data_discontinuity {
+                input.mark_discontinuity();
                 assembler.reset();
             }
             if info.flags.silent {
                 samples[..sample_count].fill(0.0);
             }
             let timestamp = packet_timestamp(clock.as_ref(), latency.as_deref(), &info);
-            if let Err(error) = assembler.push_at(&samples[..sample_count], &mut input, timestamp) {
-                if !matches!(error, AudioError::QueueFull) {
-                    record_error(&errors, error.to_string());
-                    break 'capture_loop;
-                }
+            if let Err(error) = assembler.push_at(&samples[..sample_count], &mut input, timestamp)
+                && !matches!(error, AudioError::QueueFull)
+            {
+                record_error(&errors, error.to_string());
+                break 'capture_loop;
             }
             if let Some(latency) = latency.as_ref() {
                 latency.record_block_path(AudioDirection::Capture, false);
@@ -967,4 +954,27 @@ fn render_loop(
     }
     let _ = client.stop_stream();
     wasapi::deinitialize();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_period_rounds_up_to_the_next_hundred_nanoseconds() {
+        let config = StreamConfig {
+            format: vocal_types::AudioFormat::MONO_48K,
+            block_frames: 1,
+            queue_blocks: 2,
+        };
+        assert_eq!(period_hns(config).unwrap(), 209);
+        assert_eq!(
+            period_hns(StreamConfig {
+                block_frames: 480,
+                ..config
+            })
+            .unwrap(),
+            100_000
+        );
+    }
 }

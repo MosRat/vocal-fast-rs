@@ -5,12 +5,13 @@
 //! [`BlockDrainer`], while the worker communicates through [`WorkerIo`].
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, StreamTrait};
 use thiserror::Error;
 
 use crate::logging;
+use crate::record_callback_tick;
 use crate::{
     AudioClock, AudioDirection, AudioError, AudioFault, AudioLatencySnapshot, AudioLatencyStats,
     AudioTimestamp, BlockAssembler, BlockDrainer, DeviceIo, StreamConfig, StreamLifecycle,
@@ -168,6 +169,24 @@ pub fn build_duplex_formats_profiled(
     )
 }
 
+fn endpoint_config(
+    native: &cpal::SupportedStreamConfig,
+    expected: vocal_types::AudioFormat,
+    direction: &'static str,
+) -> Result<cpal::StreamConfig, CpalError> {
+    if native.channels() != expected.channels || native.sample_rate() != expected.sample_rate {
+        return Err(CpalError::DeviceFormatMismatch {
+            direction,
+            sample_rate: native.sample_rate(),
+            channels: native.channels(),
+            expected_sample_rate: expected.sample_rate,
+            expected_channels: expected.channels,
+        });
+    }
+    // CPAL's default period lets the driver choose a legal callback size.
+    Ok(native.config())
+}
+
 fn build_duplex_formats_inner(
     input_device: &cpal::Device,
     output_device: &cpal::Device,
@@ -191,43 +210,8 @@ fn build_duplex_formats_inner(
     let output_default = output_device
         .default_output_config()
         .map_err(CpalError::OutputConfig)?;
-    let expected_channels = config.format.channels;
-    let expected_sample_rate = config.format.sample_rate;
-    if input_default.channels() != expected_channels
-        || input_default.sample_rate() != expected_sample_rate
-    {
-        return Err(CpalError::DeviceFormatMismatch {
-            direction: "input",
-            sample_rate: input_default.sample_rate(),
-            channels: input_default.channels(),
-            expected_sample_rate,
-            expected_channels,
-        });
-    }
-    if output_default.channels() != render_config.format.channels
-        || output_default.sample_rate() != render_config.format.sample_rate
-    {
-        return Err(CpalError::DeviceFormatMismatch {
-            direction: "output",
-            sample_rate: output_default.sample_rate(),
-            channels: output_default.channels(),
-            expected_sample_rate: render_config.format.sample_rate,
-            expected_channels: render_config.format.channels,
-        });
-    }
-
-    // Native driver periods need not equal ring slot sizes. Default lets CPAL
-    // select a legal callback period; assembler/drainer retain exact slot sizes.
-    let capture_native = cpal::StreamConfig {
-        channels: config.format.channels,
-        sample_rate: config.format.sample_rate,
-        buffer_size: cpal::BufferSize::Default,
-    };
-    let render_native = cpal::StreamConfig {
-        channels: render_config.format.channels,
-        sample_rate: render_config.format.sample_rate,
-        buffer_size: cpal::BufferSize::Default,
-    };
+    let capture_native = endpoint_config(&input_default, config.format, "input")?;
+    let render_native = endpoint_config(&output_default, render_config.format, "output")?;
     let state = Arc::new(StreamState::new());
     state.set(StreamLifecycle::Starting);
     let callback_state = Arc::clone(&state);
@@ -429,25 +413,6 @@ impl Drop for CpalDuplexStream {
     }
 }
 
-fn record_callback_tick(
-    latency: Option<&AudioLatencyStats>,
-    last_callback: &mut Option<Instant>,
-    expected: Duration,
-    direction: AudioDirection,
-) {
-    let Some(latency) = latency else {
-        return;
-    };
-    let now = Instant::now();
-    if let Some(previous) = last_callback.replace(now) {
-        latency.record_callback_period_for(
-            direction,
-            now.saturating_duration_since(previous),
-            expected,
-        );
-    }
-}
-
 /// Prefer the native Windows host. On other platforms this returns cpal's
 /// default host so the same application-level stream code remains portable.
 pub fn recommended_host() -> cpal::Host {
@@ -458,5 +423,42 @@ pub fn recommended_host() -> cpal::Host {
     #[cfg(not(windows))]
     {
         cpal::default_host()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vocal_types::AudioFormat;
+
+    #[test]
+    fn capture_and_render_validate_their_own_endpoint_format() {
+        let device = cpal::SupportedStreamConfig::new(
+            1,
+            48_000,
+            cpal::SupportedBufferSize::Unknown,
+            cpal::SampleFormat::F32,
+        );
+        assert!(matches!(
+            endpoint_config(&device, AudioFormat::MONO_48K, "input")
+                .unwrap()
+                .buffer_size,
+            cpal::BufferSize::Default
+        ));
+        for expected in [
+            AudioFormat::MONO_16K,
+            AudioFormat {
+                channels: 2,
+                sample_rate: 48_000,
+            },
+        ] {
+            assert!(matches!(
+                endpoint_config(&device, expected, "output"),
+                Err(CpalError::DeviceFormatMismatch {
+                    direction: "output",
+                    ..
+                })
+            ));
+        }
     }
 }

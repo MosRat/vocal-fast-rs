@@ -46,6 +46,32 @@ mod tests {
     }
 
     #[test]
+    fn non_power_of_two_ring_retains_fifo_and_capacity_across_wraps() {
+        let ring = AudioRing::new(StreamConfig {
+            queue_blocks: 3,
+            ..config()
+        })
+        .unwrap();
+        let (mut producer, mut consumer) = ring.split();
+        for sequence in 0..3 {
+            producer.try_push(&[sequence as f32; 2]).unwrap();
+        }
+        for expected in 0..30 {
+            assert_eq!(producer.available_capacity(), 0);
+            assert_eq!(producer.stats().queued_blocks, 3);
+            assert_eq!(consumer.stats().queued_blocks, 3);
+            let block = consumer.try_acquire().unwrap();
+            assert_eq!(block.sequence(), expected);
+            assert_eq!(block.samples(), &[expected as f32; 2]);
+            drop(block);
+            assert_eq!(producer.available_capacity(), 1);
+            assert_eq!(producer.stats().queued_blocks, 2);
+            assert_eq!(consumer.stats().queued_blocks, 2);
+            producer.try_push(&[(expected + 3) as f32; 2]).unwrap();
+        }
+    }
+
+    #[test]
     fn config_reports_block_duration_and_rejects_allocation_overflow() {
         assert_eq!(config().block_duration(), Duration::from_micros(125));
         let invalid = StreamConfig {
@@ -570,6 +596,53 @@ mod tests {
     }
 
     #[test]
+    fn device_clock_reset_reanchors_drift_measurement() {
+        let stats = AudioLatencyStats::default();
+        let direction = AudioDirection::Render;
+        stats.record_device_clock(direction, 48_000, 12_000_000, 48_000);
+        stats.record_device_clock(direction, 96_004, 22_000_000, 48_000);
+        assert!(stats.snapshot().render.clock_drift_ppm.unwrap() > 0);
+        stats.record_device_clock(direction, 0, 23_000_000, 48_000);
+        assert_eq!(stats.snapshot().render.clock_drift_ppm, None);
+        stats.record_device_clock(direction, 48_000, 33_000_000, 48_000);
+        assert_eq!(stats.snapshot().render.clock_drift_ppm, Some(0));
+    }
+
+    #[test]
+    fn partial_block_timestamp_tracks_first_frame_after_slip() {
+        for slip in [FrameSlip::None, FrameSlip::Drop, FrameSlip::Duplicate] {
+            let config = StreamConfig {
+                block_frames: 4,
+                ..config()
+            };
+            let (mut producer, mut consumer) = AudioRing::new(config).unwrap().split();
+            let stamp = AudioClock::new().now();
+            producer.try_push_at(&[1.; 4], stamp).unwrap();
+            let mut drainer = BlockDrainer::new(config).unwrap();
+            drainer.drain(&mut [0.; 1], &mut consumer).unwrap();
+            let report = drainer
+                .drain_with_slip(&mut [0.; 2], &mut consumer, slip)
+                .unwrap();
+            assert_eq!(
+                report.source_timestamp,
+                stamp.later_by(Duration::from_nanos(62_500))
+            );
+        }
+    }
+
+    #[test]
+    fn full_reservation_does_not_count_as_dropped_audio() {
+        let (mut producer, mut consumer) = AudioRing::new(config().with_queue_blocks(1))
+            .unwrap()
+            .split();
+        producer.try_push(&[0.; 2]).unwrap();
+        assert!(matches!(producer.try_acquire(), Err(AudioError::QueueFull)));
+        assert_eq!(producer.stats().dropped_full, 0);
+        consumer.try_pop().unwrap();
+        assert_eq!(producer.try_push(&[1.; 2]).unwrap(), 1);
+    }
+
+    #[test]
     fn frame_slip_correction_is_bounded_to_one_source_frame() {
         let mut ring = AudioRing::new(StreamConfig {
             block_frames: 2,
@@ -613,6 +686,30 @@ mod tests {
             .drain_with_slip(&mut output, &mut consumer, FrameSlip::Duplicate)
             .unwrap();
         assert_eq!(output, [1.0, 2.0, 3.0, 3.0]);
+    }
+
+    #[test]
+    fn two_frame_drop_refills_or_silences_the_last_frame() {
+        for replacement in [false, true] {
+            let config = StreamConfig {
+                block_frames: 2,
+                queue_blocks: 2,
+                ..config()
+            };
+            let mut ring = AudioRing::new(config).unwrap();
+            ring.push(&[1.0, 2.0]).unwrap();
+            if replacement {
+                ring.push(&[3.0, 4.0]).unwrap();
+            }
+            let (_, mut consumer) = ring.split();
+            let mut drainer = BlockDrainer::new(config).unwrap();
+            let mut output = [99.0; 2];
+            let report = drainer
+                .drain_with_slip(&mut output, &mut consumer, FrameSlip::Drop)
+                .unwrap();
+            assert_eq!(output, [1.0, if replacement { 3.0 } else { 0.0 }]);
+            assert_eq!(report.underflow_samples, usize::from(!replacement));
+        }
     }
 
     #[test]

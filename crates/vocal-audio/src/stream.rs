@@ -340,8 +340,7 @@ impl BlockAssembler {
 pub struct DrainReport {
     pub blocks_consumed: usize,
     pub underflow_samples: usize,
-    /// Timestamp of the oldest queued block contributing to this output
-    /// buffer, or [`AudioTimestamp::ZERO`] when the buffer is silence.
+    /// Source timestamp of the first rendered frame, or [`AudioTimestamp::ZERO`] when the buffer is silence.
     pub source_timestamp: AudioTimestamp,
 }
 
@@ -400,12 +399,6 @@ impl BlockDrainer {
             output.fill(0.0);
             return Ok(report);
         }
-        if self.offset < self.current.len() {
-            report.source_timestamp = self.current_timestamp.later_by(Duration::from_secs_f64(
-                (self.offset / usize::from(self.config.format.channels)) as f64
-                    / f64::from(self.config.format.sample_rate),
-            ));
-        }
         // The common WASAPI/cpal path uses a fixed engine period equal to one
         // inference block. Read directly into the device buffer and avoid the
         // extra `current` staging copy in that case.
@@ -433,9 +426,6 @@ impl BlockDrainer {
                     Ok((_, timestamp)) => {
                         self.offset = 0;
                         self.current_timestamp = timestamp;
-                        if !report.source_timestamp.is_set() {
-                            report.source_timestamp = timestamp;
-                        }
                         report.blocks_consumed += 1;
                     }
                     Err(AudioError::QueueEmpty) => {
@@ -445,6 +435,9 @@ impl BlockDrainer {
                     }
                     Err(error) => return Err(error),
                 }
+            }
+            if written == 0 {
+                report.source_timestamp = self.current_frame_timestamp();
             }
             let take = (self.current.len() - self.offset).min(output.len() - written);
             output[written..written + take]
@@ -492,9 +485,6 @@ impl BlockDrainer {
                     Ok((_, timestamp)) => {
                         self.offset = 0;
                         self.current_timestamp = timestamp;
-                        if !report.source_timestamp.is_set() {
-                            report.source_timestamp = timestamp;
-                        }
                         report.blocks_consumed += 1;
                     }
                     Err(AudioError::QueueEmpty) => {
@@ -509,7 +499,7 @@ impl BlockDrainer {
 
             if frame == correction_frame && slip == FrameSlip::Drop {
                 self.offset += channels;
-                if self.offset == self.current.len() && frame + 1 < output_frames {
+                if self.offset == self.current.len() {
                     match consumer.try_copy_into_with_timestamp(&mut self.current) {
                         Ok((_, timestamp)) => {
                             self.offset = 0;
@@ -532,6 +522,9 @@ impl BlockDrainer {
                 }
             }
 
+            if frame == 0 {
+                report.source_timestamp = self.current_frame_timestamp();
+            }
             let start = frame * channels;
             output[start..start + channels]
                 .copy_from_slice(&self.current[self.offset..self.offset + channels]);
@@ -541,6 +534,13 @@ impl BlockDrainer {
         }
         self.record(report);
         Ok(report)
+    }
+
+    fn current_frame_timestamp(&self) -> AudioTimestamp {
+        let frame = self.offset / usize::from(self.config.format.channels);
+        self.current_timestamp.later_by(Duration::from_secs_f64(
+            frame as f64 / f64::from(self.config.format.sample_rate),
+        ))
     }
 
     fn record(&mut self, report: DrainReport) {

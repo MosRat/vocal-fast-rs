@@ -7,7 +7,6 @@ use std::time::Duration;
 use vocal_types::AudioChunk;
 
 use super::config::StreamConfig;
-use super::config::allocate_samples;
 use super::error::AudioError;
 use super::timing::AudioTimestamp;
 use super::wake::AudioWake;
@@ -34,18 +33,12 @@ struct RingSlot {
     timestamp: UnsafeCell<AudioTimestamp>,
 }
 
-// A slot is only accessed by the producer before it publishes the write index
-// and by the consumer after it observes that index. The acquire/release pairs
-// in RingInner are the ownership hand-off for these cells.
-unsafe impl Send for RingSlot {}
-unsafe impl Sync for RingSlot {}
-
 struct RingInner {
     config: StreamConfig,
     prefill_blocks: usize,
     /// One allocation per ring keeps slot samples contiguous. The producer
     /// and consumer still own disjoint ranges through the SPSC cursors.
-    arena: UnsafeCell<Vec<f32>>,
+    arena: Box<[UnsafeCell<f32>]>,
     slots: Box<[RingSlot]>,
     wake: AudioWake,
     space_wake: AudioWake,
@@ -59,7 +52,9 @@ struct RingInner {
     high_water: CachePadded<AtomicUsize>,
 }
 
-unsafe impl Send for RingInner {}
+// A slot's samples and metadata belong to the producer until publication,
+// and then to the consumer until release. The acquire/release cursor pairs
+// enforce that handoff for every UnsafeCell in this allocation.
 unsafe impl Sync for RingInner {}
 
 impl RingInner {
@@ -70,14 +65,15 @@ impl RingInner {
                 "prefill exceeds ring capacity".into(),
             ));
         }
-        let arena = allocate_samples(
-            config
-                .queue_blocks
-                .checked_mul(config.block_samples())
-                .ok_or_else(|| {
-                    AudioError::InvalidConfig("ring arena size overflows usize".into())
-                })?,
-        )?;
+        let sample_count = config
+            .queue_blocks
+            .checked_mul(config.block_samples())
+            .ok_or_else(|| AudioError::InvalidConfig("ring arena size overflows usize".into()))?;
+        let mut arena = Vec::new();
+        arena
+            .try_reserve_exact(sample_count)
+            .map_err(|error| AudioError::AllocationFailed(error.to_string()))?;
+        arena.resize_with(sample_count, || UnsafeCell::new(0.0));
         let mut slots = Vec::new();
         slots
             .try_reserve_exact(config.queue_blocks)
@@ -92,7 +88,7 @@ impl RingInner {
         Ok(Arc::new(Self {
             config,
             prefill_blocks,
-            arena: UnsafeCell::new(arena),
+            arena: arena.into_boxed_slice(),
             slots,
             wake: AudioWake::new(),
             space_wake: AudioWake::new(),
@@ -107,27 +103,38 @@ impl RingInner {
         }))
     }
 
-    unsafe fn samples(&self, index: usize) -> &[f32] {
-        let start = (index % self.slots.len()) * self.config.block_samples();
-        // SAFETY: the caller has established SPSC ownership of this slot.
-        unsafe {
-            std::slice::from_raw_parts(
-                (*self.arena.get()).as_ptr().add(start),
-                self.config.block_samples(),
-            )
+    // Cursors cover two laps so full and empty have distinct representations.
+    // Wrapping at an exact multiple of capacity keeps adjacent publications in
+    // different slots even when the configured capacity is not a power of two.
+    fn advance(&self, cursor: usize) -> usize {
+        let next = cursor + 1;
+        if next == 2 * self.slots.len() {
+            0
+        } else {
+            next
         }
     }
 
-    unsafe fn samples_mut(&self, index: usize) -> &mut [f32] {
-        let start = (index % self.slots.len()) * self.config.block_samples();
-        // SAFETY: the caller has established exclusive SPSC ownership of this
-        // slot and no published cursor points at it during the mutable borrow.
-        unsafe {
-            std::slice::from_raw_parts_mut(
-                (*self.arena.get()).as_mut_ptr().add(start),
-                self.config.block_samples(),
-            )
+    fn distance(&self, write: usize, read: usize) -> usize {
+        if write >= read {
+            write - read
+        } else {
+            2 * self.slots.len() - (read - write)
         }
+    }
+
+    fn slot_samples(&self, index: usize) -> *mut [f32] {
+        let len = self.config.block_samples();
+        let start = (index % self.slots.len()) * len;
+        // UnsafeCell is transparent. Keep allocation-wide provenance while
+        // forming a pointer to just the slot owned by the calling endpoint.
+        let ptr = self
+            .arena
+            .as_ptr()
+            .wrapping_add(start)
+            .cast::<f32>()
+            .cast_mut();
+        std::ptr::slice_from_raw_parts_mut(ptr, len)
     }
 
     fn try_write(&self, samples: &[f32], timestamp: AudioTimestamp) -> Result<u64, AudioError> {
@@ -141,7 +148,7 @@ impl RingInner {
         let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
         let write = self.write.0.load(Ordering::Relaxed);
         let read = self.read.0.load(Ordering::Acquire);
-        if write.wrapping_sub(read) >= self.slots.len() {
+        if self.distance(write, read) >= self.slots.len() {
             self.dropped_full.0.fetch_add(1, Ordering::Relaxed);
             return Err(AudioError::QueueFull);
         }
@@ -149,13 +156,13 @@ impl RingInner {
         // SAFETY: only the single producer can reach this slot while the
         // write index has not been published.
         unsafe {
-            self.samples_mut(write).copy_from_slice(samples);
+            (&mut *self.slot_samples(write)).copy_from_slice(samples);
             let slot = &self.slots[write % self.slots.len()];
             *slot.sequence.get() = sequence;
             *slot.timestamp.get() = timestamp;
         }
         self.pushed.0.fetch_add(1, Ordering::Relaxed);
-        let next = write.wrapping_add(1);
+        let next = self.advance(write);
         self.update_high_water(next);
         self.write.0.store(next, Ordering::Release);
         self.wake.notify();
@@ -164,7 +171,7 @@ impl RingInner {
 
     fn update_high_water(&self, write: usize) {
         let read = self.read.0.load(Ordering::Acquire);
-        let depth = write.wrapping_sub(read).min(self.slots.len());
+        let depth = self.distance(write, read).min(self.slots.len());
         let mut current = self.high_water.0.load(Ordering::Relaxed);
         while depth > current {
             match self.high_water.0.compare_exchange_weak(
@@ -190,23 +197,21 @@ impl RingInner {
         // producer cannot reuse this slot until the read index is published
         // below.
         let result = unsafe {
-            let samples = self.samples(read);
+            let samples = &*self.slot_samples(read);
             let slot = &self.slots[read % self.slots.len()];
             read_fn(samples, *slot.sequence.get())
         };
         self.popped.0.fetch_add(1, Ordering::Relaxed);
-        self.read.0.store(read.wrapping_add(1), Ordering::Release);
-        if write.wrapping_sub(read) >= self.slots.len() {
+        self.read.0.store(self.advance(read), Ordering::Release);
+        if self.distance(write, read) >= self.slots.len() {
             self.space_wake.notify();
         }
         Ok(result)
     }
 
-    fn stats(&self) -> AudioRingStats {
-        let write = self.write.0.load(Ordering::Acquire);
-        let read = self.read.0.load(Ordering::Acquire);
+    fn stats(&self, queued_blocks: usize) -> AudioRingStats {
         AudioRingStats {
-            queued_blocks: write.wrapping_sub(read).min(self.slots.len()),
+            queued_blocks,
             pushed: self.pushed.0.load(Ordering::Relaxed),
             popped: self.popped.0.load(Ordering::Relaxed),
             dropped_full: self.dropped_full.0.load(Ordering::Relaxed),
@@ -334,7 +339,10 @@ impl AudioRing {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.stats().queued_blocks
+        self.inner.distance(
+            self.inner.write.0.load(Ordering::Relaxed),
+            self.inner.read.0.load(Ordering::Relaxed),
+        )
     }
 
     pub fn is_empty(&self) -> bool {
@@ -342,7 +350,7 @@ impl AudioRing {
     }
 
     pub fn stats(&self) -> AudioRingStats {
-        self.inner.stats()
+        self.inner.stats(self.len())
     }
 
     /// Split ownership for a device callback and a worker thread.
@@ -393,10 +401,9 @@ impl AudioProducer {
 
     fn reserve(&mut self) -> Result<(usize, u64), AudioError> {
         let write = self.write;
-        if write.wrapping_sub(self.cached_read) >= self.inner.slots.len() {
+        if self.inner.distance(write, self.cached_read) >= self.inner.slots.len() {
             self.cached_read = self.inner.read.0.load(Ordering::Acquire);
-            if write.wrapping_sub(self.cached_read) >= self.inner.slots.len() {
-                self.inner.dropped_full.0.fetch_add(1, Ordering::Relaxed);
+            if self.inner.distance(write, self.cached_read) >= self.inner.slots.len() {
                 return Err(AudioError::QueueFull);
             }
         }
@@ -440,6 +447,7 @@ impl AudioProducer {
         let (index, sequence) = match self.reserve() {
             Ok(reserved) => reserved,
             Err(AudioError::QueueFull) => {
+                self.inner.dropped_full.0.fetch_add(1, Ordering::Relaxed);
                 self.mark_discontinuity();
                 return Err(AudioError::QueueFull);
             }
@@ -472,10 +480,11 @@ impl AudioProducer {
     }
 
     pub fn available_capacity(&self) -> usize {
+        let read = self.inner.read.0.load(Ordering::Acquire);
         self.inner
             .slots
             .len()
-            .saturating_sub(self.inner.stats().queued_blocks)
+            .saturating_sub(self.inner.distance(self.write, read))
     }
 
     /// Wait until at least one unpublished slot is available. This is meant
@@ -493,7 +502,8 @@ impl AudioProducer {
     }
 
     pub fn stats(&self) -> AudioRingStats {
-        self.inner.stats()
+        self.inner
+            .stats(self.inner.slots.len() - self.available_capacity())
     }
 }
 
@@ -511,14 +521,14 @@ impl AudioWriteLease<'_> {
     pub fn samples_mut(&mut self) -> &mut [f32] {
         // SAFETY: the producer owns this unpublished slot for the lifetime of
         // the lease; no consumer can observe it until commit.
-        unsafe { self.producer.inner.samples_mut(self.index) }
+        unsafe { &mut *self.producer.inner.slot_samples(self.index) }
     }
 
     pub fn samples(&self) -> &[f32] {
         // SAFETY: the producer owns this unpublished slot for the lifetime of
         // the lease. This read-only view is used only to recover an unusual
         // short packet before the lease is dropped.
-        unsafe { self.producer.inner.samples(self.index) }
+        unsafe { &*self.producer.inner.slot_samples(self.index) }
     }
 
     pub fn sequence(&self) -> u64 {
@@ -529,12 +539,21 @@ impl AudioWriteLease<'_> {
         self.timestamp
     }
 
+    /// A direct capture read can discover a device discontinuity after it
+    /// has acquired this slot. Preserve that gap even if the lease is aborted
+    /// and a short packet is subsequently published through the assembler.
+    #[cfg(all(windows, feature = "wasapi-backend"))]
+    pub(crate) fn mark_discontinuity(&mut self) {
+        self.producer.mark_discontinuity();
+        self.sequence = self.producer.next_sequence;
+    }
+
     pub fn set_timestamp(&mut self, timestamp: AudioTimestamp) {
         self.timestamp = timestamp;
     }
 
     pub fn commit(self) -> u64 {
-        let next = self.index.wrapping_add(1);
+        let next = self.producer.inner.advance(self.index);
         let sequence = self.sequence;
         let inner = &self.producer.inner;
         let slot = &inner.slots[self.index % inner.slots.len()];
@@ -575,7 +594,7 @@ impl AudioConsumer {
     pub fn ready_for_playback(&mut self) -> bool {
         if !self.primed {
             let write = self.inner.write.0.load(Ordering::Acquire);
-            self.primed = write.wrapping_sub(self.read) >= self.inner.prefill_blocks;
+            self.primed = self.inner.distance(write, self.read) >= self.inner.prefill_blocks;
         }
         self.primed
     }
@@ -676,7 +695,7 @@ impl AudioConsumer {
     /// temporary scheduling stall without replaying stale audio.
     pub fn discard_stale(&mut self) -> usize {
         let mut discarded = 0;
-        while self.inner.stats().queued_blocks > 1 {
+        while self.len() > 1 {
             if self.try_acquire().is_err() {
                 break;
             }
@@ -694,7 +713,8 @@ impl AudioConsumer {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.stats().queued_blocks
+        let write = self.inner.write.0.load(Ordering::Acquire);
+        self.inner.distance(write, self.read)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -702,7 +722,7 @@ impl AudioConsumer {
     }
 
     pub fn stats(&self) -> AudioRingStats {
-        self.inner.stats()
+        self.inner.stats(self.len())
     }
 }
 
@@ -719,7 +739,7 @@ pub struct AudioReadLease<'a> {
 impl AudioReadLease<'_> {
     pub fn samples(&self) -> &[f32] {
         // SAFETY: the consumer owns this published slot until the lease drops.
-        unsafe { self.consumer.inner.samples(self.index) }
+        unsafe { &*self.consumer.inner.slot_samples(self.index) }
     }
 
     pub fn sequence(&self) -> u64 {
@@ -733,13 +753,10 @@ impl AudioReadLease<'_> {
 
 impl Drop for AudioReadLease<'_> {
     fn drop(&mut self) {
-        let next = self.index.wrapping_add(1);
+        let next = self.consumer.inner.advance(self.index);
         self.consumer.inner.popped.0.fetch_add(1, Ordering::Relaxed);
         self.consumer.inner.read.0.store(next, Ordering::Release);
-        let write = self.consumer.inner.write.0.load(Ordering::Acquire);
-        if write.wrapping_sub(self.index) >= self.consumer.inner.slots.len() {
-            self.consumer.inner.space_wake.notify();
-        }
+        self.consumer.inner.space_wake.notify();
         self.consumer.read = next;
     }
 }

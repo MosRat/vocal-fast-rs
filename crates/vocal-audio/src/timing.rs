@@ -18,6 +18,26 @@ impl AudioDirection {
     }
 }
 
+#[cfg(any(feature = "cpal-backend", all(windows, feature = "wasapi-backend")))]
+pub(crate) fn record_callback_tick(
+    latency: Option<&AudioLatencyStats>,
+    last_callback: &mut Option<Instant>,
+    expected: Duration,
+    direction: AudioDirection,
+) {
+    let Some(latency) = latency else {
+        return;
+    };
+    let now = Instant::now();
+    if let Some(previous) = last_callback.replace(now) {
+        latency.record_callback_period_for(
+            direction,
+            now.saturating_duration_since(previous),
+            expected,
+        );
+    }
+}
+
 static PROFILE_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 fn profile_now_nanos() -> u64 {
@@ -657,12 +677,13 @@ impl AudioLatencyStats {
         self.clock_qpc[index].store(qpc_100ns, Ordering::Relaxed);
         saturating_add(&self.clock_samples[index], 1);
         let anchor_qpc = self.clock_anchor_qpc[index].load(Ordering::Relaxed);
-        if anchor_qpc == 0 {
+        let anchor_position = self.clock_anchor_position[index].load(Ordering::Relaxed);
+        if anchor_qpc == 0 || qpc_100ns < anchor_qpc || position_frames < anchor_position {
+            self.clock_drift_valid[index].store(false, Ordering::Relaxed);
             self.clock_anchor_position[index].store(position_frames, Ordering::Relaxed);
             self.clock_anchor_qpc[index].store(qpc_100ns, Ordering::Relaxed);
             return;
         }
-        let anchor_position = self.clock_anchor_position[index].load(Ordering::Relaxed);
         // Estimate over at least one second. Per-period integer frame deltas
         // are too quantized to be a useful ppm signal at a 10 ms period.
         if qpc_100ns > anchor_qpc
@@ -792,12 +813,16 @@ impl AudioLatencyStats {
             endpoint_p95: self.direction_endpoint_percentile(index, 95, 100),
             endpoint_p99: self.direction_endpoint_percentile(index, 99, 100),
             endpoint_p999: self.direction_endpoint_percentile(index, 999, 1000),
-            max_assembler_frames: (direction == AudioDirection::Capture)
-                .then(|| self.direction_max_assembler_frames.load(Ordering::Relaxed) as usize)
-                .unwrap_or(0),
-            max_drainer_frames: (direction == AudioDirection::Render)
-                .then(|| self.direction_max_drainer_frames.load(Ordering::Relaxed) as usize)
-                .unwrap_or(0),
+            max_assembler_frames: if direction == AudioDirection::Capture {
+                self.direction_max_assembler_frames.load(Ordering::Relaxed) as usize
+            } else {
+                0
+            },
+            max_drainer_frames: if direction == AudioDirection::Render {
+                self.direction_max_drainer_frames.load(Ordering::Relaxed) as usize
+            } else {
+                0
+            },
             direct_blocks: self.direction_direct_blocks[index].load(Ordering::Relaxed),
             staged_blocks: self.direction_staged_blocks[index].load(Ordering::Relaxed),
             direct_ratio_percent: {

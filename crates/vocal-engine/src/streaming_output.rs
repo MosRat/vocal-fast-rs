@@ -389,8 +389,11 @@ mod tests {
         for i in 0..chunks {
             let bytes = std::fs::read(dir.join(format!("{i:04}/audio.bin"))).unwrap();
             let audio: Vec<_> = bytes
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
                 .collect();
             if i < 13 {
                 output.extend(std::iter::repeat_n(0.0, block));

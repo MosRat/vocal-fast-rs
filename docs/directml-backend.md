@@ -335,13 +335,13 @@ Reports with `fixed` in their names supersede the early `target/dml-*` runs.
 ### Reproduce
 
 ```powershell
-rtk cargo test -p vocal-directml -- --ignored --nocapture --test-threads=1
-rtk cargo run -p vocal-directml --example validate -- pipeline target/dml-sources.json target/chinese-input-44960.f32 target/dml-debug.json mixed 10
-rtk .venv/Scripts/python.exe scripts/compare-directml-python.py pipeline target/dml-debug.json target/chinese-input-44960.f32 target/dml-parity.json
-rtk cargo run -p vocal-directml --example validate -- pipeline target/dml-sources.json target/chinese-input-44960.f32 target/dml-production.json mixed 30 nodebug
-rtk cargo run -p vocal-directml --example validate -- streaming target/dml-sources-rolling.json target/dml-chinese-stream.f32 target/dml-stream-debug.json mixed 30
-rtk .venv/Scripts/python.exe scripts/compare-directml-python.py streaming target/dml-stream-debug.json target/dml-chinese-stream.f32 target/dml-stream-parity.json
-rtk cargo run -p vocal-directml --example validate -- retrieval target/default-canonical-with-index.vfr target/compare/retrieval-fixed/zero-debug.json target/dml-retrieval-sparse.json mixed 30 sparse
+rtk cargo test -p vocal-directml --features native -- --ignored --nocapture --test-threads=1
+rtk cargo run -p vocal-directml --features native --example validate -- pipeline target/dml-sources.json target/chinese-input-44960.f32 target/dml-debug.json mixed 10
+rtk .venv/Scripts/python.exe scripts/experiments/compare-directml-python.py pipeline target/dml-debug.json target/chinese-input-44960.f32 target/dml-parity.json
+rtk cargo run -p vocal-directml --features native --example validate -- pipeline target/dml-sources.json target/chinese-input-44960.f32 target/dml-production.json mixed 30 nodebug
+rtk cargo run -p vocal-directml --features native --example validate -- streaming target/dml-sources-rolling.json target/dml-chinese-stream.f32 target/dml-stream-debug.json mixed 30
+rtk .venv/Scripts/python.exe scripts/experiments/compare-directml-python.py streaming target/dml-stream-debug.json target/dml-chinese-stream.f32 target/dml-stream-parity.json
+rtk cargo run -p vocal-directml --features native --example validate -- retrieval target/default-canonical-with-index.vfr target/compare/retrieval-fixed/zero-debug.json target/dml-retrieval-sparse.json mixed 30 sparse
 rtk cargo test -p vocal-runtime --features directml bundle_loading_worker_handoff_and_small_callbacks -- --ignored --nocapture --test-threads=1
 ```
 

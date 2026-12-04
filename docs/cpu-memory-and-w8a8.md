@@ -77,7 +77,7 @@ max_abs **9.702e-4**，coarse F0 **0/298** 不一致。见 `target/cpu-memory/ap
 
 ## W8A8 精度实验
 
-新增 `scripts/cpu_quantization.py` 和 `scripts/experiment-cpu-w8a8.py`。
+新增 `scripts/experiments/cpu_quantization.py` 和 `scripts/experiments/experiment-cpu-w8a8.py`。
 以原始 Applio FP32 Synth/RMVPE、本地 HF HuBERT 为参考，关闭 TF32；CUDA FP32 仅用于加快
 fake quant 精度实验，不把它的耗时称为 CPU INT8 性能。
 
@@ -206,14 +206,14 @@ RMVPE intermediate 的主要收益是权重存储理论上减少 213 MiB，不�
 ## 复现
 
 ```powershell
-rtk cargo build -p vocal-cpu --example benchmark
+rtk cargo build -p vocal-cpu --features vocal-cpu/native --example benchmark
 rtk proxy powershell -NoProfile -File scripts/setup-cpu-operators.ps1 -Int8BenchOnly
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-cpu-memory.py --threads 6 --output target/cpu-memory/current.json
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-cpu-memory.py --threads 4 6 8 --spin-us 0 50 200 --output target/cpu-memory/tune.json
-rtk proxy .venv/Scripts/python.exe scripts/experiment-cpu-w8a8.py --output target/cpu-w8a8/applio-accuracy.json
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-cpu-int8.py --output target/cpu-w8a8/operators.json
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-cpu-memory.py --threads 6 --output target/cpu-memory/current.json
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-cpu-memory.py --threads 4 6 8 --spin-us 0 50 200 --output target/cpu-memory/tune.json
+rtk proxy .venv/Scripts/python.exe scripts/experiments/experiment-cpu-w8a8.py --output target/cpu-w8a8/applio-accuracy.json
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-cpu-int8.py --output target/cpu-w8a8/operators.json
 rtk cargo build -p vocal-fast --features cpu-graph
-rtk proxy .venv/Scripts/python.exe scripts/validate-cpu-migration.py --input target/compare/cpu-input.wav --output-dir target/cpu-memory/applio-parity --device cuda
+rtk proxy .venv/Scripts/python.exe scripts/experiments/validate-cpu-migration.py --input target/compare/cpu-input.wav --output-dir target/cpu-memory/applio-parity --device cuda
 ```
 
 `setup-cpu-operators.ps1 -Int8BenchOnly` 仅构建独立 oneDNN/INT8 probes，无需 CPU Torch SDK。

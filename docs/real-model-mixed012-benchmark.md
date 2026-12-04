@@ -54,7 +54,7 @@ rtk target\debug\vocal-fast.exe model benchmark-trt `
   target\compare\real-bench\amitaro-default.plan `
   target\compare\sine-44960-random.vin `
   target\compare\real-bench\amitaro-default.f32 30
-rtk .venv\Scripts\python.exe scripts\compare-synth-vin.py `
+rtk .venv\Scripts\python.exe scripts\experiments\compare-synth-vin.py `
   --vfrm target\compare\real-vfrm\amitaro_v2_40k.vfr `
   --vin target\compare\sine-44960-random.vin `
   --native target\compare\real-bench\amitaro-default.f32

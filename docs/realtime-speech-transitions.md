@@ -93,7 +93,7 @@ Reproduce the identical-tail DSP comparison (use a target directory with space):
 ```powershell
 $env:VOCAL_DSP_TRACE_DIR = "$env:LOCALAPPDATA/vocal-fast/transition-verification/trace"
 rtk cargo test -p vocal-engine --all-features --lib replay_real_decoder_tails -- --ignored
-rtk .venv/Scripts/python.exe -X utf8 scripts/analyze-speech-transitions.py `
+rtk .venv/Scripts/python.exe -X utf8 scripts/experiments/analyze-speech-transitions.py `
   $env:VOCAL_DSP_TRACE_DIR `
   $env:LOCALAPPDATA/vocal-fast/transition-verification/trace-after.wav `
   $env:LOCALAPPDATA/vocal-fast/transition-verification/dsp-report.json

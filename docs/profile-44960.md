@@ -53,7 +53,7 @@ covered three details that are easy to miss when expanding the ONNX graph:
 * each encoder layer adds the FFN output to the **post-LayerNorm** attention
   residual, matching `HubertEncoderLayer.forward`.
 
-The CPU layer checker is `scripts/check-hubert-alignment.py`; every stage from
+The CPU layer checker is `scripts/experiments/check-hubert-alignment.py`; every stage from
 the feature extractor through encoder layer 11 is within about `6e-6` max
 error against the local Applio/Transformers FP32 reference. The converter now
 folds the positional weight norm over axes `(0,1)` (the previous `(1,2)` fold

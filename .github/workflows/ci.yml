@@ -20,29 +20,89 @@ jobs:
     name: Rust core
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: rustfmt
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
       - name: Format
         run: cargo fmt --all -- --check
       - name: Check repository whitespace
-        run: git diff --check
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            git diff --check "$BASE...$HEAD"
+          elif git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            git diff --check "$BASE" "$HEAD"
+          elif base=$(git merge-base "$HEAD" "origin/$DEFAULT_BRANCH"); then
+            git diff --check "$base" "$HEAD"
+          else
+            git diff-tree --root -r --check "$HEAD"
+          fi
       - name: Check core workspace
-        run: cargo check --workspace --exclude vocal-cpu --exclude vocal-tensorrt --locked
+        run: cargo check --workspace --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
       - name: Test core workspace
-        run: cargo test --workspace --exclude vocal-cpu --exclude vocal-tensorrt --locked
+        run: cargo test --workspace --locked
+
+      - name: Test portable CPAL device host
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev
+          cargo test -p vocal-runtime --features audio-host --locked
+
+  windows-native:
+    name: Windows audio, native backends and Tauri
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/tauri/package-lock.json
+      - run: npm ci
+        working-directory: apps/tauri
+      - run: npm run build
+        working-directory: apps/tauri
+      - name: Install DirectML SDK
+        run: ./scripts/setup-directml.ps1
+      - name: Install oneDNN SDK
+        run: ./scripts/setup-cpu.ps1 -Jobs 2
+      - name: Test native backends and Windows audio
+        run: cargo test --workspace --locked --features "vocal-cpu/native,vocal-directml/native,vocal-runtime/audio-host"
+      - name: Check Tauri formatting
+        run: cargo fmt --manifest-path apps/tauri/src-tauri/Cargo.toml -- --check
+      - name: Check Tauri with Clippy
+        run: cargo clippy --manifest-path apps/tauri/src-tauri/Cargo.toml --all-targets --locked
+      - name: Check Tauri production configuration
+        run: cargo check --release --manifest-path apps/tauri/src-tauri/Cargo.toml --features tauri/custom-protocol --locked
+      - name: Test Tauri
+        run: cargo test --manifest-path apps/tauri/src-tauri/Cargo.toml --locked
 
   python-tools:
     name: Python tooling
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-python@v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
       - name: Compile scripts
         run: python -m compileall -q scripts
+      - run: python -m pip install torch==2.14.1+cpu --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install numpy==2.5.3 onnx==1.23.1
+      - run: python -m unittest discover -s scripts/tests
 
   tauri-frontend:
     name: Tauri frontend
@@ -51,12 +111,13 @@ jobs:
       run:
         working-directory: apps/tauri
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: apps/tauri/package-lock.json
       - run: npm ci
+      - run: npm run lint
       - run: npm test
       - run: npm run build

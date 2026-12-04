@@ -1,6 +1,6 @@
 # Synth 精度敏感性分析
 
-`scripts/synth-precision-applio.py` 使用 Applio 的 `Synthesizer` 作为外部
+`scripts/experiments/synth-precision-applio.py` 使用 Applio 的 `Synthesizer` 作为外部
 FP32 标准。它加载 VFRM canonical 权重和确定性的 `.vin` 输入，在 CUDA 上
 逐次将一个组件包在 FP16 autocast 中，然后把组件边界恢复为 FP32。这样得到
 的误差是相对于 RVC WebUI/Applio Python 实现，而不是相对于 TensorRT 实现。
@@ -32,7 +32,7 @@ rtk .venv\Scripts\python.exe scripts\make-synth-vin.py `
 然后运行敏感性矩阵：
 
 ```powershell
-rtk .venv-cuda\Scripts\python.exe scripts\synth-precision-applio.py `
+rtk .venv-cuda\Scripts\python.exe scripts\experiments\synth-precision-applio.py `
   --vin target\compare\sine-11200.vin `
   --output target\compare\synth-precision-applio-11200.json `
   --warmups 10 --iterations 30

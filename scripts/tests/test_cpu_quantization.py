@@ -5,7 +5,7 @@ import unittest
 import torch
 from torch import nn
 from torch.nn import functional as F
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "experiments"))
 from cpu_quantization import Calibration, FakeW8A8, fold_batchnorm
 
 

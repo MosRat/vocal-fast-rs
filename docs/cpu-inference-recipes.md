@@ -47,7 +47,7 @@ CPU 配方需要按算子与硬件选择，当前不采用 TensorRT 的 FP16 配
 
 ## 完整链路实测
 
-配方名与 `scripts/benchmark-cpu-recipes.py` 一致。
+配方名与 `scripts/experiments/benchmark-cpu-recipes.py` 一致。
 `balanced_stage2` 包含 RMVPE intermediate、HuBERT mixed、Synth flow、noise Conv、
 generator 第三阶段的 residual；不是只量化某一个孤立 Synth 算子。
 
@@ -200,9 +200,9 @@ calibration map 本身不包含来源指纹：调用方必须绑定模型、图�
 `target/cpu-w8a8/broad/inputs.json`；模型与产物不进入 Git。
 
 ```powershell
-rtk cargo build -p vocal-cpu --example quantization_benchmark
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-cpu-recipes.py --directory target/cpu-recipes/fusion --recipes linear_gelu --iterations 32
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-cpu-recipes.py --directory target/cpu-recipes/precision --recipes rmvpe_intermediate memory_attention balanced balanced_stage2 --iterations 32
+rtk cargo build -p vocal-cpu --features vocal-cpu/native --example quantization_benchmark
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-cpu-recipes.py --directory target/cpu-recipes/fusion --recipes linear_gelu --iterations 32
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-cpu-recipes.py --directory target/cpu-recipes/precision --recipes rmvpe_intermediate memory_attention balanced balanced_stage2 --iterations 32
 ```
 
 `--binary` 可指定 Cargo 输出位置；`--threads` 调整硬件策略并重新测量。

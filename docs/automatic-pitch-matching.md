@@ -87,7 +87,7 @@ Windows、RTX 3060，GPU 操作串行。生成报告与 WAV 保持在 ignored �
 
 ```powershell
 rtk cargo test -p vocal-types -p vocal-engine -p vocal-runtime --all-features -- --test-threads=1
-rtk cargo test -p vocal-directml pitch_matching -- --ignored --nocapture --test-threads=1
-rtk cargo test -p vocal-tensorrt pitch_matching -- --ignored --nocapture --test-threads=1
+rtk cargo test -p vocal-directml --features native pitch_matching -- --ignored --nocapture --test-threads=1
+rtk cargo test -p vocal-tensorrt --features native pitch_matching -- --ignored --nocapture --test-threads=1
 rtk cargo run -p vocal-fast --all-features --example idle_reload_probe -- runtime.json input-mono16k.wav target/pitch-idle
 ```

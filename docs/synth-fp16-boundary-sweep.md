@@ -1,6 +1,6 @@
 # Python FP16 boundary sweep
 
-`scripts/sweep-synth-fp16-boundaries.py` runs the Applio/PyTorch Synthesizer
+`scripts/experiments/sweep-synth-fp16-boundaries.py` runs the Applio/PyTorch Synthesizer
 with one decoder operation family at a time under CUDA FP16 autocast.  The
 reference is the same VFRM checkpoint and VIN latent/pitch/noise input decoded
 entirely in FP32.  This isolates numerical sensitivity before changing the
@@ -12,7 +12,7 @@ overflow or become FP16 subnormals.  Use `--modes` for a short candidate sweep
 on another voice model:
 
 ```powershell
-rtk .venv-cuda\Scripts\python.exe scripts\sweep-synth-fp16-boundaries.py `
+rtk .venv-cuda\Scripts\python.exe scripts\experiments\sweep-synth-fp16-boundaries.py `
   --vfrm target\compare\real-vfrm\kikoto_kurage_v2_40k.vfr `
   --vin target\compare\sine-44960.vin `
   --modes fp32,native_mixed,native_mixed_keep_last,native_mixed_keep_final `

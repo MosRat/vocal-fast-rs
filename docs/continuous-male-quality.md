@@ -223,7 +223,7 @@ Applio 参考后，在参考 RMS >0.02 的位置，两个输出都没有对应�
 rtk cargo build --release -p vocal-fast --example offline_audio_probe --features directml
 rtk target/release/examples/offline_audio_probe.exe target/compare/continuous-male-quality/gui-config-at-run.json target/compare/continuous-male-quality/male-01-liangzhu-input-48k.wav target/compare/continuous-male-quality/repro-liangzhu.wav target/compare/continuous-male-quality/repro-liangzhu.json
 rtk cargo run -p vocal-fast --example replay_queue_timing --features directml -- target/compare/continuous-male-quality/repro-liangzhu.json target/compare/continuous-male-quality/repro-queue.json
-rtk .venv/Scripts/python.exe scripts/run-applio-offline.py --input target/test-assets/mandarin-continuous/male-01-liangzhu-16k.wav --output target/compare/continuous-male-quality/repro-applio.wav --checkpoint models/voices/default-v2/default.pth --index models/voices/default-v2/added_IVF511_Flat_nprobe_1_default_v2.index --index-ratio 0 --protect 0.33 --volume-envelope 1 --report target/compare/continuous-male-quality/repro-applio.json
+rtk .venv/Scripts/python.exe scripts/experiments/run-applio-offline.py --input target/test-assets/mandarin-continuous/male-01-liangzhu-16k.wav --output target/compare/continuous-male-quality/repro-applio.wav --checkpoint models/voices/default-v2/default.pth --index models/voices/default-v2/added_IVF511_Flat_nprobe_1_default_v2.index --index-ratio 0 --protect 0.33 --volume-envelope 1 --report target/compare/continuous-male-quality/repro-applio.json
 ```
 
 当前缓存、模型与 ref 依赖需保留；耗时会随驱动、系统负载、cache 状态而变化。

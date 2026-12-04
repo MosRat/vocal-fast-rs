@@ -162,8 +162,8 @@ RMS mix=1、自动变调关闭。另测了 index=0.5。
 投影/FFN GEMM 与 RMVPE 卷积。提供逐节点计时用于进一步定位；正常执行关闭它。
 
 ```powershell
-rtk cargo build -p vocal-cpu --example benchmark
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-cpu.py --synth target/default-canonical-with-index.vfr --hubert models/shared/hubert_base/hubert_features.vfr --rmvpe models/shared/rmvpe/rmvpe.vfr --waveform target/compare/cpu-final2-trace/0000/waveform.bin --iterations 10 --output target/compare/cpu-benchmark.json
+rtk cargo build -p vocal-cpu --features vocal-cpu/native --example benchmark
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-cpu.py --synth target/default-canonical-with-index.vfr --hubert models/shared/hubert_base/hubert_features.vfr --rmvpe models/shared/rmvpe/rmvpe.vfr --waveform target/compare/cpu-final2-trace/0000/waveform.bin --iterations 10 --output target/compare/cpu-benchmark.json
 ```
 
 性能任务应串行执行，避免多个 CPU 推理进程互相干扰。基准使用固定波形和正常

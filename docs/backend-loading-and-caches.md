@@ -122,7 +122,7 @@ rtk cargo build -p vocal-fast --all-features --example model_memory_probe --exam
 rtk target/debug/examples/model_memory_probe.exe target/compare/idle-reload/trt.json target/test-assets/mandarin-continuous/male-01-liangzhu-16k.wav target/compare/backend-loading/repeat.json
 rtk target/debug/examples/plan_build_probe.exe target/compare/idle-reload/trt.json $env:LOCALAPPDATA/Temp/vocal-fast-loading-check-20261008 target/compare/backend-loading/plan-repeat.json
 rtk cargo test -p vocal-model -p vocal-tensorrt -p vocal-engine -p vocal-runtime --all-features -- --test-threads=1
-rtk cargo test -p vocal-directml --lib -- --include-ignored --test-threads=1
+rtk cargo test -p vocal-directml --features native --lib -- --include-ignored --test-threads=1
 rtk cargo check --workspace --all-features
 rtk cargo test --workspace -- --test-threads=1
 rtk cargo test --manifest-path apps/tauri/src-tauri/Cargo.toml --lib --all-features -- --test-threads=1

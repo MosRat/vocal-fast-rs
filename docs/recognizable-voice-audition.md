@@ -77,7 +77,7 @@ Applio offline Pipeline / HuBERT / RMVPE / Synth，FP32 CUDA；禁用 TF32。
 
 - 离线 CLI 接入 `VOCAL_OFFLINE_PITCH`，默认 0；在模型物化、GPU 初始化前验证
   ConversionConfig 的合法范围，避免无效配置触发耗时加载。
-- `scripts/run-applio-offline.py` 接入 `--pitch`；允许无 index 且 ratio 0 的模型。
+- `scripts/experiments/run-applio-offline.py` 接入 `--pitch`；允许无 index 且 ratio 0 的模型。
 - `scripts/audition-voice-models.py` 提供连续剪切、串行推理、报告、统一音量试听和
   本地播放页。resume 校验输入哈希、EXE 哈希、模型位置/大小/修改时间及控制参数。
 - 本轮离线试听使用 DirectML；现有 TensorRT frontend 仍拒绝非零 pitch，本轮没有
@@ -91,7 +91,7 @@ rtk .venv/Scripts/python.exe -X utf8 scripts/audition-voice-models.py --library 
 Applio：
 
 ```powershell
-rtk .venv/Scripts/python.exe -X utf8 scripts/run-applio-offline.py --input target/compare/recognizable-voices/input-male-liangzhu-20s.wav --output target/compare/recognizable-voices/elysia-cn-applio-p12-i0.5.wav --checkpoint $env:LOCALAPPDATA/vocal-fast/model-library/recognizable-chinese-female/source/elysia-cn/elysiav3.pth --index $env:LOCALAPPDATA/vocal-fast/model-library/recognizable-chinese-female/source/elysia-cn/added_IVF345_Flat_nprobe_1_elysiav3_v2.index --index-ratio 0.5 --pitch 12 --protect 0.33 --volume-envelope 1 --report target/compare/recognizable-voices/elysia-cn-applio-p12-i0.5.json --trace-dir target/compare/recognizable-voices/traces/elysia-cn-applio-p12-i0.5 --native-noise target/compare/recognizable-voices/traces/elysia-cn-directml-p12-i0.5/0000
+rtk .venv/Scripts/python.exe -X utf8 scripts/experiments/run-applio-offline.py --input target/compare/recognizable-voices/input-male-liangzhu-20s.wav --output target/compare/recognizable-voices/elysia-cn-applio-p12-i0.5.wav --checkpoint $env:LOCALAPPDATA/vocal-fast/model-library/recognizable-chinese-female/source/elysia-cn/elysiav3.pth --index $env:LOCALAPPDATA/vocal-fast/model-library/recognizable-chinese-female/source/elysia-cn/added_IVF345_Flat_nprobe_1_elysiav3_v2.index --index-ratio 0.5 --pitch 12 --protect 0.33 --volume-envelope 1 --report target/compare/recognizable-voices/elysia-cn-applio-p12-i0.5.json --trace-dir target/compare/recognizable-voices/traces/elysia-cn-applio-p12-i0.5 --native-noise target/compare/recognizable-voices/traces/elysia-cn-directml-p12-i0.5/0000
 ```
 
 初次运行保存的输入文件名如上；新版 suite 用 `input-male-20s.wav`，重新运行参考时

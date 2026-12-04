@@ -96,7 +96,7 @@ def main() -> None:
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     if not args.download_only and not args.converter.is_file():
-        parser.error("Build the converter first: rtk cargo build -p vocal-model --example prepare-rvc")
+        parser.error("Build the converter first: cargo build -p vocal-model --example prepare-rvc")
     for model_id in args.models:
         spec = MODELS[model_id]
         directory = args.output / "downloads" / model_id
@@ -140,7 +140,7 @@ def main() -> None:
         if output.exists():
             print(f"Bundle already exists, retained: {output}", flush=True)
             continue
-        report = subprocess.run(["rtk", "proxy", str(args.converter.resolve()), str(directory.resolve()), str(args.hubert.resolve()), str(args.rmvpe.resolve()), str(output.resolve())], check=True, capture_output=True, text=True, encoding="utf-8")
+        report = subprocess.run([str(args.converter.resolve()), str(directory.resolve()), str(args.hubert.resolve()), str(args.rmvpe.resolve()), str(output.resolve())], check=True, capture_output=True, text=True, encoding="utf-8")
         (args.output / f"{model_id}-inspection.json").write_text(report.stdout, encoding="utf-8")
         provenance["bundle"] = {"path": str(output), "bytes": output.stat().st_size, "sha256": sha256(output)}
         provenance["acoustic_sources"] = [{"path": str(path), "sha256": sha256(path)} for path in [args.hubert, args.rmvpe]]

@@ -39,8 +39,8 @@ The core workspace can be checked without a GPU SDK:
 
 ```powershell
 cargo fmt --all -- --check
-cargo check --workspace --exclude vocal-cpu --exclude vocal-tensorrt
-cargo test --workspace --exclude vocal-cpu --exclude vocal-tensorrt
+cargo check --workspace
+cargo test --workspace
 cargo run -p vocal-fast -- doctor
 cargo run -p vocal-fast -- demo 8
 ```

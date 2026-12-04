@@ -112,8 +112,8 @@ above establish the retrieval improvement.
 Reproduce (test executable hash varies with Cargo's dependency configuration):
 
 ```powershell
-rtk cargo test -p vocal-tensorrt --lib --no-run
-rtk .venv/Scripts/python.exe scripts/benchmark-retrieval.py `
+rtk cargo test -p vocal-tensorrt --features native --lib --no-run
+rtk .venv/Scripts/python.exe scripts/experiments/benchmark-retrieval.py `
   --snapshot target/compare/retrieval-fixed/zero-debug.json `
   --index models/voices/default-v2/added_IVF511_Flat_nprobe_1_default_v2.index `
   --binary target/debug/deps/vocal_tensorrt-804daac88a329e23.exe `

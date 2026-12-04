@@ -144,7 +144,7 @@ CPU LibTorch SDK 用于捕获、对照，以及提供独立 XNNPACK 静态归档
 
 ```powershell
 rtk proxy powershell -NoProfile -File scripts/setup-cpu-operators.ps1
-rtk cargo build -p vocal-cpu --examples
+rtk cargo build -p vocal-cpu --features vocal-cpu/native --examples
 foreach ($samples in @(11200, 44960)) {
     rtk proxy target/debug/examples/export_operator_cases.exe `
         target/default-canonical-with-index.vfr `
@@ -153,7 +153,7 @@ foreach ($samples in @(11200, 44960)) {
         target/compare/cpu-final2-trace/0000/waveform.bin `
         $samples "target/compare/cpu-operators/$samples" 6
 }
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-cpu-operators.py `
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-cpu-operators.py `
     --fixtures target/compare/cpu-operators `
     --output target/compare/cpu-operators/final-report.json `
     --threads 6 --samples 11200 44960 `

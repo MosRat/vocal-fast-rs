@@ -162,10 +162,10 @@ let config = CpuConfig {
 
 ```powershell
 rtk proxy powershell -NoProfile -File scripts/setup-cpu-operators.ps1 -SdkOnly
-rtk cargo build --release -p vocal-cpu --example linear_benchmark --example convolution_benchmark
+rtk cargo build --release -p vocal-cpu --features vocal-cpu/native --example linear_benchmark --example convolution_benchmark
 rtk cargo build --release -p vocal-engine --features cpu-graph --example cpu_streaming_benchmark
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-cpu-convolutions.py --directory target/cpu-kernels --binary-dir target/release/examples --sources sources.json --input heldout.wav --baseline-report fp32_io/benchmark.json --skip-operators --linear-operators --variants residual_hybrid_linear --trace --profile
-rtk proxy .venv/Scripts/python.exe scripts/validate-cpu-streaming-recipes.py --reference-directory fp32_io --candidates target/cpu-kernels/residual_hybrid_linear --report target/cpu-kernels/parity.json
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-cpu-convolutions.py --directory target/cpu-kernels --binary-dir target/release/examples --sources sources.json --input heldout.wav --baseline-report fp32_io/benchmark.json --skip-operators --linear-operators --variants residual_hybrid_linear --trace --profile
+rtk proxy .venv/Scripts/python.exe scripts/experiments/validate-cpu-streaming-recipes.py --reference-directory fp32_io --candidates target/cpu-kernels/residual_hybrid_linear --report target/cpu-kernels/parity.json
 ```
 
 sources、baseline-report、已验证的参考和 fixture 必须属于同一实验合同。空间

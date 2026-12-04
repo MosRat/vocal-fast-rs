@@ -71,11 +71,11 @@ jobs:
           INPUT_BUMP: ${{ inputs.bump }}
         run: |
           set -euo pipefail
-          current="$(python scripts/release-version.py read)"
+          current="$(python scripts/ci/release-version.py read)"
           if [[ -n "$INPUT_VERSION" ]]; then
-            version="$(python scripts/release-version.py normalize "$INPUT_VERSION")"
+            version="$(python scripts/ci/release-version.py normalize "$INPUT_VERSION")"
           else
-            version="$(python scripts/release-version.py bump "$current" "$INPUT_BUMP")"
+            version="$(python scripts/ci/release-version.py bump "$current" "$INPUT_BUMP")"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
@@ -86,7 +86,7 @@ jobs:
         if: ${{ inputs.dry_run != true }}
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: python scripts/release-version.py set "$VERSION"
+        run: python scripts/ci/release-version.py set "$VERSION"
 
       - name: Refresh lockfiles
         if: ${{ inputs.dry_run != true }}
@@ -100,7 +100,7 @@ jobs:
         if: ${{ inputs.dry_run != true }}
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: python scripts/release-version.py verify --expected "$VERSION"
+        run: python scripts/ci/release-version.py verify --expected "$VERSION"
 
       - name: Commit version files
         if: ${{ inputs.dry_run != true }}

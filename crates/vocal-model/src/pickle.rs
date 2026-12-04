@@ -48,9 +48,15 @@ pub(crate) fn load_rvc_pth(path: &Path) -> Result<(JsonValue, Vec<crate::Tensor>
     if archive.len() > 100_000 {
         return Err(bad("checkpoint has too many ZIP entries"));
     }
+    let mut storage_entries = HashMap::new();
     let mut expanded = 0_u64;
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(|e| bad(e.to_string()))?;
+        // Older exporters also place storage entries outside the data.pkl directory.
+        let mut parts = entry.name().rsplit('/');
+        if let (Some(key), Some("data")) = (parts.next(), parts.next()) {
+            storage_entries.entry(key.to_owned()).or_insert(i);
+        }
         expanded = expanded
             .checked_add(entry.size())
             .ok_or_else(|| bad("checkpoint size overflow"))?;
@@ -58,16 +64,11 @@ pub(crate) fn load_rvc_pth(path: &Path) -> Result<(JsonValue, Vec<crate::Tensor>
             return Err(bad("checkpoint expanded size exceeds import limits"));
         }
     }
-    let pickle_name = (0..archive.len())
-        .find_map(|i| {
-            archive.by_index(i).ok().and_then(|entry| {
-                entry
-                    .name()
-                    .ends_with("/data.pkl")
-                    .then(|| entry.name().to_owned())
-            })
-        })
-        .ok_or_else(|| bad("RVC checkpoint is not a modern PyTorch ZIP (data.pkl missing)"))?;
+    let pickle_name = archive
+        .file_names()
+        .find(|name| name.ends_with("/data.pkl") || *name == "data.pkl")
+        .ok_or_else(|| bad("RVC checkpoint is not a modern PyTorch ZIP (data.pkl missing)"))?
+        .to_owned();
     let mut pickle_bytes = Vec::new();
     let pickle = archive
         .by_name(&pickle_name)
@@ -75,20 +76,23 @@ pub(crate) fn load_rvc_pth(path: &Path) -> Result<(JsonValue, Vec<crate::Tensor>
     if pickle.size() > 16 * 1024 * 1024 {
         return Err(bad("checkpoint metadata exceeds 16 MiB"));
     }
-    pickle
-        .take(16 * 1024 * 1024 + 1)
-        .read_to_end(&mut pickle_bytes)?;
+    let declared = pickle.size();
+    pickle.take(declared + 1).read_to_end(&mut pickle_bytes)?;
+    if pickle_bytes.len() as u64 != declared {
+        return Err(bad("checkpoint metadata size mismatch"));
+    }
     let parsed = parse(&pickle_bytes)?;
-    let root = parsed.dict(parsed.root)?;
+    let root = parsed.arena.dict(parsed.root)?;
     let weight_id = *root
         .get("weight")
         .ok_or_else(|| bad("RVC checkpoint has no weight state_dict"))?;
-    let weight = parsed.dict(weight_id)?;
+    let weight = parsed.arena.dict(weight_id)?;
     if weight.len() > 100_000 {
         return Err(bad("checkpoint contains too many tensors"));
     }
     let mut tensors = Vec::with_capacity(weight.len());
     let mut tensor_bytes = 0_u64;
+    let mut storage_read_budget = 4_u64 * 1024 * 1024 * 1024;
     for (name, value_id) in weight {
         let Value::Tensor(view) = &parsed.arena[value_id] else {
             return Err(bad(format!("RVC weight {name} is not a tensor")));
@@ -106,14 +110,24 @@ pub(crate) fn load_rvc_pth(path: &Path) -> Result<(JsonValue, Vec<crate::Tensor>
         if tensor_bytes > 2 * 1024 * 1024 * 1024 {
             return Err(bad("materialized checkpoint tensors exceed 2 GiB"));
         }
-        tensors.push(materialize_tensor(name, view, &mut archive)?);
+        tensors.push(materialize_tensor(
+            name.to_owned(),
+            view,
+            *storage_entries
+                .get(&view.storage.key)
+                .ok_or_else(|| bad(format!("missing storage {}", view.storage.key)))?,
+            &mut archive,
+            &mut storage_read_budget,
+        )?);
     }
     let mut metadata = serde_json::Map::new();
+    let mut budget = METADATA_BUDGET;
     for (key, value_id) in root {
         if key == "weight" {
             continue;
         }
-        metadata.insert(key, parsed.json(value_id, 0)?);
+        charge(&mut budget, key.len())?;
+        metadata.insert(key.to_owned(), parsed.arena.json(value_id, 0, &mut budget)?);
     }
     metadata.insert("source_format".into(), "rvc-pytorch-checkpoint".into());
     metadata.insert("tensor_count".into(), tensors.len().into());
@@ -123,7 +137,9 @@ pub(crate) fn load_rvc_pth(path: &Path) -> Result<(JsonValue, Vec<crate::Tensor>
 fn materialize_tensor(
     name: String,
     view: &View,
+    storage_index: usize,
     archive: &mut ZipArchive<File>,
+    storage_read_budget: &mut u64,
 ) -> Result<crate::Tensor, ModelError> {
     let count = view
         .shape
@@ -137,28 +153,23 @@ fn materialize_tensor(
     if view.stride != expected_stride {
         return Err(bad(format!("RVC tensor {name} is a non-contiguous view")));
     }
-    let storage_name = (0..archive.len())
-        .find_map(|i| {
-            archive.by_index(i).ok().and_then(|entry| {
-                let suffix = format!("/data/{}", view.storage.key);
-                (entry.name().ends_with(&suffix)
-                    || entry.name() == format!("data/{}", view.storage.key))
-                .then(|| entry.name().to_owned())
-            })
-        })
-        .ok_or_else(|| bad(format!("storage {} is missing", view.storage.key)))?;
-    let mut storage = Vec::new();
-    archive
-        .by_name(&storage_name)
-        .map_err(|e| bad(format!("cannot read storage: {e}")))?
-        .take(512 * 1024 * 1024 + 1)
-        .read_to_end(&mut storage)?;
     let element_size = view.storage.dtype.element_size();
     let expected_storage = view
         .storage
         .elements
         .checked_mul(element_size as u64)
         .ok_or_else(|| bad("RVC storage size overflows"))?;
+    let entry = archive
+        .by_index(storage_index)
+        .map_err(|e| bad(format!("cannot read storage: {e}")))?;
+    if entry.size() != expected_storage {
+        return Err(bad("storage size disagrees with tensor descriptor"));
+    }
+    *storage_read_budget = storage_read_budget
+        .checked_sub(expected_storage)
+        .ok_or_else(|| bad("checkpoint storage read limit exceeded"))?;
+    let mut storage = Vec::new();
+    entry.take(expected_storage + 1).read_to_end(&mut storage)?;
     if storage.len() as u64 != expected_storage {
         return Err(bad(format!(
             "storage {} has {} bytes, expected {}",
@@ -197,30 +208,52 @@ pub(crate) struct Pickle {
     pub root: Id,
 }
 
-impl Pickle {
-    pub fn dict(&self, id: Id) -> Result<HashMap<String, Id>, ModelError> {
-        let Value::Dict(pairs) = &self.arena[id] else {
+const MAX_CONTAINER_ITEMS: usize = 100_000;
+const METADATA_BUDGET: usize = 16 * 1024 * 1024;
+
+trait Arena {
+    fn dict(&self, id: Id) -> Result<HashMap<&str, Id>, ModelError>;
+    fn string(&self, id: Id) -> Result<&str, ModelError>;
+    fn json(&self, id: Id, depth: usize, budget: &mut usize) -> Result<JsonValue, ModelError>;
+}
+
+fn charge(budget: &mut usize, bytes: usize) -> Result<(), ModelError> {
+    *budget = budget
+        .checked_sub(bytes)
+        .ok_or_else(|| bad("expanded metadata exceeds import limit"))?;
+    Ok(())
+}
+
+impl Arena for [Value] {
+    fn dict(&self, id: Id) -> Result<HashMap<&str, Id>, ModelError> {
+        let Value::Dict(pairs) = &self[id] else {
             return Err(bad("expected dictionary"));
         };
         let mut out = HashMap::new();
         for &(key, value) in pairs {
-            if out.insert(self.string(key)?.to_owned(), value).is_some() {
+            if out.insert(self.string(key)?, value).is_some() {
                 return Err(bad("duplicate dictionary key"));
             }
         }
         Ok(out)
     }
-    pub fn string(&self, id: Id) -> Result<&str, ModelError> {
-        match &self.arena[id] {
+    fn string(&self, id: Id) -> Result<&str, ModelError> {
+        match &self[id] {
             Value::String(s) => Ok(s),
             _ => Err(bad("expected string")),
         }
     }
-    pub fn json(&self, id: Id, depth: usize) -> Result<serde_json::Value, ModelError> {
+    fn json(
+        &self,
+        id: Id,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Result<serde_json::Value, ModelError> {
+        charge(budget, std::mem::size_of::<JsonValue>())?;
         if depth > 32 {
             return Err(bad("recursive or excessively nested pickle metadata"));
         }
-        Ok(match &self.arena[id] {
+        Ok(match &self[id] {
             Value::Null => serde_json::Value::Null,
             Value::Bool(v) => (*v).into(),
             Value::Int(v) => i64::try_from(*v)
@@ -229,25 +262,28 @@ impl Pickle {
             Value::Float(v) => serde_json::Number::from_f64(*v)
                 .ok_or_else(|| bad("non-finite metadata"))?
                 .into(),
-            Value::String(s) => s.clone().into(),
+            Value::String(s) => {
+                charge(budget, s.len())?;
+                s.clone().into()
+            }
             Value::List(ids) | Value::Tuple(ids) => {
                 if ids.len() > 4096 {
                     return Err(bad("metadata list too long"));
                 }
                 serde_json::Value::Array(
                     ids.iter()
-                        .map(|&v| self.json(v, depth + 1))
+                        .map(|&v| self.json(v, depth + 1, budget))
                         .collect::<Result<_, _>>()?,
                 )
             }
-            Value::Dict(_) => {
-                let dict = self.dict(id)?;
-                if dict.len() > 256 {
+            Value::Dict(pairs) => {
+                if pairs.len() > 256 {
                     return Err(bad("metadata dictionary too large"));
                 }
                 let mut out = serde_json::Map::new();
-                for (key, value) in dict {
-                    out.insert(key, self.json(value, depth + 1)?);
+                for (key, value) in self.dict(id)? {
+                    charge(budget, key.len())?;
+                    out.insert(key.to_owned(), self.json(value, depth + 1, budget)?);
                 }
                 out.into()
             }
@@ -274,8 +310,13 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Pickle, ModelError> {
         marks: vec![],
         memo: HashMap::new(),
     };
+    let mut build_budget = METADATA_BUDGET;
     for _ in 0..2_000_000 {
-        if vm.arena.len() > 200_000 || vm.stack.len() > 100_000 || vm.marks.len() > 64 {
+        if vm.arena.len() > 200_000
+            || vm.memo.len() > 200_000
+            || vm.stack.len() > MAX_CONTAINER_ITEMS
+            || vm.marks.len() > 64
+        {
             return Err(bad("pickle resource limit"));
         }
         let opcode = vm.byte()?;
@@ -391,6 +432,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Pickle, ModelError> {
                 let Value::List(list) = &mut vm.arena[id] else {
                     return Err(bad("APPEND target is not list"));
                 };
+                if values.len() > MAX_CONTAINER_ITEMS - list.len() {
+                    return Err(bad("pickle list too long"));
+                }
                 list.extend(values);
             }
             b's' | b'u' | b'd' => {
@@ -411,6 +455,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Pickle, ModelError> {
                 let Value::Dict(dict) = &mut vm.arena[id] else {
                     return Err(bad("SETITEM target is not dictionary"));
                 };
+                if values.len() / 2 > MAX_CONTAINER_ITEMS - dict.len() {
+                    return Err(bad("pickle dictionary too large"));
+                }
                 dict.extend(values.chunks(2).map(|p| (p[0], p[1])));
             }
             b'q' | b'r' => {
@@ -445,21 +492,18 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Pickle, ModelError> {
                 // Only harmless OrderedDict state_dict metadata is accepted.
                 let state = vm.pop()?;
                 let id = vm.top()?;
-                if !matches!(vm.arena[id], Value::Dict(_))
-                    || !matches!(vm.arena[state], Value::Dict(_))
-                {
+                if !matches!(vm.arena[id], Value::Dict(_)) {
                     return Err(bad("unsupported pickle BUILD"));
                 }
-                let p = Pickle {
-                    arena: vm.arena.clone(),
-                    root: state,
+                let Value::Dict(attrs) = &vm.arena[state] else {
+                    return Err(bad("unsupported pickle BUILD state"));
                 };
-                let dict = p.dict(state)?;
-                if dict.keys().any(|k| k != "_metadata") {
-                    return Err(bad("unsupported OrderedDict attributes"));
-                }
-                for (_, v) in dict {
-                    p.json(v, 0)?;
+                match attrs.as_slice() {
+                    [] => {}
+                    &[(key, value)] if vm.string(key)? == "_metadata" => {
+                        vm.arena.json(value, 0, &mut build_budget)?;
+                    }
+                    _ => return Err(bad("unsupported OrderedDict attributes")),
                 }
             }
             _ => {
@@ -595,7 +639,7 @@ impl Vm<'_> {
             _ => return Err(bad("unsupported storage dtype")),
         };
         let key = self.string(ids[2])?.to_owned();
-        if key.is_empty() || !key.bytes().all(|c| c.is_ascii_digit()) {
+        if key.len() > 64 || key.is_empty() || !key.bytes().all(|c| c.is_ascii_digit()) {
             return Err(bad("invalid storage key"));
         }
         let device = self.string(ids[3])?;
@@ -618,7 +662,7 @@ impl Vm<'_> {
         let Value::Global(name) = &self.arena[callable] else {
             return Err(bad("non-GLOBAL pickle reducer"));
         };
-        let args = self.tuple(args_id)?.to_vec();
+        let args = self.tuple(args_id)?;
         match name.as_str() {
             "collections.OrderedDict" if args.is_empty() => self.push(Value::Dict(vec![])),
             "torch._utils._rebuild_tensor" | "torch._utils._rebuild_tensor_v2" => {
@@ -655,6 +699,18 @@ impl Vm<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn metadata_budget_counts_each_materialized_reference() {
+        let arena = [Value::String("speaker".into()), Value::List(vec![0, 0])];
+        let exact = 3 * std::mem::size_of::<JsonValue>() + 2 * "speaker".len();
+        let mut budget = exact;
+        assert_eq!(
+            arena.json(1, 0, &mut budget).unwrap(),
+            serde_json::json!(["speaker", "speaker"])
+        );
+        assert!(arena.json(1, 0, &mut (exact - 1)).is_err());
+    }
+
     #[test]
     fn rejects_executable_global() {
         assert!(parse(b"\x80\x02cos\nsystem\n.").is_err());

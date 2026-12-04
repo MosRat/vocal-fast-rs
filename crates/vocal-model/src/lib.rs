@@ -409,10 +409,7 @@ pub fn load_rvc_directory_with_config(
         .as_deref()
     {
         Some("pth") => load_rvc_pth_with_config(&model_path, manifest.clone(), load_config)?,
-        Some("onnx") => {
-            ensure_file_size(&model_path, load_config.max_tensor_bytes)?;
-            load_rvc_onnx(&model_path, manifest.clone())?
-        }
+        Some("onnx") => load_rvc_onnx_with_config(&model_path, manifest.clone(), load_config)?,
         _ => {
             return Err(ModelError::UnsupportedModel(
                 "RVC model must end in .pth or .onnx".into(),
@@ -450,7 +447,17 @@ pub fn load_rvc_onnx(
     path: impl AsRef<Path>,
     manifest: RvcModelManifest,
 ) -> Result<ModelPackage, ModelError> {
-    let (metadata, tensors) = onnx::load_rvc_onnx(path.as_ref(), &manifest)?;
+    load_rvc_onnx_with_config(path, manifest, &ModelLoadConfig::default())
+}
+
+pub fn load_rvc_onnx_with_config(
+    path: impl AsRef<Path>,
+    manifest: RvcModelManifest,
+    config: &ModelLoadConfig,
+) -> Result<ModelPackage, ModelError> {
+    config.validate()?;
+    let (metadata, tensors) =
+        onnx::load_rvc_onnx(path.as_ref(), config.max_tensor_bytes, &manifest)?;
     validate_rvc_tensors(&manifest, &tensors)?;
     Ok(ModelPackage {
         manifest,
@@ -490,6 +497,16 @@ fn validate_rvc_tensors(manifest: &RvcModelManifest, tensors: &[Tensor]) -> Resu
     Ok(())
 }
 
+fn checkpoint_sample_rate(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        let text = value.as_str()?;
+        match text.strip_suffix('k') {
+            Some(khz) => khz.parse::<u64>().ok()?.checked_mul(1000),
+            None => text.parse().ok(),
+        }
+    })
+}
+
 fn validate_rvc_checkpoint_metadata(
     manifest: &RvcModelManifest,
     metadata: &Value,
@@ -519,17 +536,9 @@ fn validate_rvc_checkpoint_metadata(
         ));
     }
     if let Some(sr) = metadata.get("sr") {
-        let rate = sr.as_u64().or_else(|| {
-            sr.as_str().and_then(|s| {
-                s.trim_end_matches('k')
-                    .parse::<u64>()
-                    .ok()
-                    .map(|x| x * 1000)
-            })
-        });
-        if let Some(rate) = rate
-            && rate != manifest.sample_rate as u64
-        {
+        let rate = checkpoint_sample_rate(sr)
+            .ok_or_else(|| ModelError::UnsupportedModel("invalid checkpoint sample rate".into()))?;
+        if rate != u64::from(manifest.sample_rate) {
             return Err(ModelError::UnsupportedModel(format!(
                 "checkpoint sample rate {rate} does not match manifest {}",
                 manifest.sample_rate
@@ -756,8 +765,23 @@ fn ensure_file_size(path: &Path, limit: u64) -> Result<(), ModelError> {
 }
 
 fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, ModelError> {
-    ensure_file_size(path, limit)?;
-    Ok(fs::read(path)?)
+    let file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > limit {
+        return Err(ModelError::InvalidCache(format!(
+            "file {} is {size} bytes, limit is {limit}",
+            path.display()
+        )));
+    }
+    let mut data = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        return Err(ModelError::InvalidCache(format!(
+            "file {} exceeds {limit} bytes",
+            path.display()
+        )));
+    }
+    Ok(data)
 }
 
 fn align_up(value: u64, alignment: u64) -> u64 {
@@ -898,6 +922,29 @@ mod tests {
             fs::canonicalize(&cache_path).unwrap()
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn onnx_loader_checks_length_before_decoding() {
+        let path =
+            std::env::temp_dir().join(format!("vocal-onnx-limit-{}.onnx", std::process::id()));
+        fs::write(&path, [0; 8]).unwrap();
+        let config = ModelLoadConfig {
+            max_tensor_bytes: 7,
+            ..Default::default()
+        };
+        let result = load_rvc_onnx_with_config(&path, fixture().manifest, &config);
+        fs::remove_file(path).unwrap();
+        assert!(matches!(result, Err(ModelError::InvalidCache(_))));
+    }
+
+    #[test]
+    fn rejects_overflowing_checkpoint_sample_rates() {
+        let metadata = serde_json::json!({"sr": format!("{}k", u64::MAX)});
+        assert!(matches!(
+            validate_rvc_checkpoint_metadata(&fixture().manifest, &metadata),
+            Err(ModelError::UnsupportedModel(_))
+        ));
     }
 
     #[test]

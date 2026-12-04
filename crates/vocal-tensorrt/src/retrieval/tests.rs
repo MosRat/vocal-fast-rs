@@ -1,5 +1,5 @@
 //! Opt-in real CUDA retrieval benchmark and FAISS fixture comparison.
-//! File generation and timing summaries live in scripts/benchmark-retrieval.py.
+//! File generation and timing summaries live in scripts/experiments/benchmark-retrieval.py.
 use super::*;
 use crate::timing::CudaEvent;
 use std::{env, fs, path::PathBuf};

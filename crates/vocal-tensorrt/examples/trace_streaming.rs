@@ -1,5 +1,5 @@
 //! Record an entire realtime stream for independent FP32 Python validation.
-//! trace_streaming <pipeline.json> <model.vfr> <mono16k.f32> <trace_dir> [ratio]
+//! trace_streaming <pipeline.json> <model.vfr> <mono16k.f32> <trace_dir> [ratio] [pitch_semitones]
 //! Diagnostic downloads are intentional here; use the shared offline CLI for timing.
 use std::{error::Error, path::PathBuf};
 use vocal_tensorrt::{RvcTrtPipeline, RvcTrtPipelineArtifacts, TensorRtConfig};
@@ -16,8 +16,8 @@ fn save_f32(path: PathBuf, values: &[f32]) -> Result<(), std::io::Error> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if !(4..=5).contains(&args.len()) {
-        return Err("trace_streaming <pipeline> <model> <mono16k.f32> <trace_dir> [ratio]".into());
+    if !(4..=6).contains(&args.len()) {
+        return Err("trace_streaming <pipeline> <model> <mono16k.f32> <trace_dir> [ratio] [pitch_semitones]".into());
     }
     let artifacts: RvcTrtPipelineArtifacts = serde_json::from_slice(&std::fs::read(&args[0])?)?;
     if artifacts.profile.max_samples != 44960 || !artifacts.synth_tail_mode {
@@ -38,13 +38,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     let ratio = args.get(4).map(|x| x.parse()).transpose()?.unwrap_or(0.5);
     pipeline.set_retrieval_ratio(ratio)?;
+    let pitch_semitones = args.get(5).map(|x| x.parse()).transpose()?.unwrap_or(0.0);
+    pipeline.set_pitch_controls(pitch_semitones, vocal_types::AutoPitchConfig::disabled())?;
     let bytes = std::fs::read(&args[2])?;
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return Err("input must be a non-empty little-endian f32 waveform".into());
     }
     let wave = bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
         .collect::<Vec<_>>();
     let dir = PathBuf::from(&args[3]);
     std::fs::create_dir_all(&dir)?;
@@ -101,7 +106,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "backend": "tensorrt",
             "config": {"window_samples": 44960, "skip_head_frames": 250,
                 "f0": {"mode": "rolling", "advance_samples": advance, "rmvpe_samples": 4960}},
-            "controls": {"speaker_id": 0, "pitch_semitones": 0., "index_ratio": ratio,
+            "controls": {"speaker_id": 0, "pitch_semitones": pitch_semitones, "index_ratio": ratio,
                 "protect": 0.33, "valid_frames": 281},
             "advance_samples": advance, "chunks": count, "input_samples": wave.len(),
             "sample_rate": synth.sample_rate, "frames": 281,

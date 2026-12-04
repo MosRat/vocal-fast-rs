@@ -125,7 +125,7 @@ mod tests {
         stream.synchronize().unwrap();
         let mut actual = vec![0.; 15];
         features.download_f32(&mut actual).unwrap();
-        for (frame, row) in actual.chunks_exact(3).enumerate() {
+        for (frame, row) in actual.as_chunks::<3>().0.iter().enumerate() {
             for (channel, &value) in row.iter().enumerate() {
                 let expected = if frame % 2 == 1 {
                     10.

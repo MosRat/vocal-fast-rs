@@ -3,7 +3,6 @@
 use std::{
     collections::HashMap,
     fs,
-    hash::{Hash, Hasher},
     os::raw::c_void,
     path::{Path, PathBuf},
     ptr,
@@ -13,6 +12,7 @@ use std::{
 };
 
 use crate::{error::NativeBuildError, ffi};
+use sha2::{Digest, Sha256};
 
 /// Deserialized TensorRT engine. A context borrows this value and therefore
 /// cannot outlive the engine that owns it.
@@ -29,6 +29,35 @@ struct RuntimeCacheKey {
 }
 
 impl RuntimeCacheKey {
+    fn jit_filename(&self, native_graphs: bool) -> String {
+        #[cfg(windows)]
+        let path = {
+            use std::os::windows::ffi::OsStrExt;
+            self.canonical_path
+                .as_os_str()
+                .encode_wide()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            self.canonical_path.as_os_str().as_bytes()
+        };
+        let modified = match self.modified.duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => elapsed.as_nanos() as i128,
+            Err(before_epoch) => -(before_epoch.duration().as_nanos() as i128),
+        };
+        let mut hash = Sha256::new();
+        hash.update(b"vocal-trt-runtime-cache-v2");
+        hash.update((path.len() as u64).to_le_bytes());
+        hash.update(path);
+        hash.update(self.file_size.to_le_bytes());
+        hash.update(modified.to_le_bytes());
+        hash.update([u8::from(native_graphs)]);
+        format!("{:x}.jit", hash.finalize())
+    }
+
     fn from_path(path: impl AsRef<Path>) -> Result<Self, NativeBuildError> {
         let canonical_path = fs::canonicalize(path)?;
         let metadata = fs::metadata(&canonical_path)?;
@@ -139,7 +168,7 @@ impl Runtime {
             ))
         } else {
             Ok(Context {
-                raw,
+                execution: ExecutionContext { raw },
                 _runtime: self,
             })
         }
@@ -156,10 +185,11 @@ impl Runtime {
 /// A context that owns a reference-counted runtime. This is the form used by
 /// multi-engine pipelines, where several engines must live in one struct.
 pub struct OwnedContext {
-    raw: *mut ffi::Context,
+    // Drop the execution context before releasing its parent engine.
+    execution: ExecutionContext,
     _runtime: Arc<Runtime>,
     runtime_cache_path: Option<PathBuf>,
-    saved_cache_hash: Option<u64>,
+    saved_cache_hash: Option<[u8; 32]>,
     // TensorRT keeps tensor addresses in the execution context.  Repeating
     // the FFI call for every binding on every callback is unnecessary when a
     // fixed profile reuses the same device allocations.  The cache is
@@ -173,7 +203,7 @@ unsafe impl Send for OwnedContext {}
 impl OwnedContext {
     /// Profiling is deliberately opt-in: TensorRT's layer profiler adds overhead.
     pub fn enable_profiling(&mut self, enabled: bool) {
-        unsafe { ffi::vocal_trt_profile_enable(self.raw, enabled as i32) }
+        unsafe { ffi::vocal_trt_profile_enable(self.execution.raw, enabled as i32) }
     }
     pub fn layer_timings(&mut self) -> Vec<(String, f64)> {
         unsafe extern "C" fn collect(
@@ -191,7 +221,11 @@ impl OwnedContext {
         }
         let mut rows = Vec::<(String, f64)>::new();
         unsafe {
-            ffi::vocal_trt_profile_read(self.raw, &mut rows as *mut _ as *mut c_void, collect)
+            ffi::vocal_trt_profile_read(
+                self.execution.raw,
+                &mut rows as *mut _ as *mut c_void,
+                collect,
+            )
         };
         rows
     }
@@ -207,12 +241,8 @@ impl OwnedContext {
         enabled: bool,
     ) -> Result<Self, NativeBuildError> {
         let started = Instant::now();
-        let mut key = std::collections::hash_map::DefaultHasher::new();
-        "vocal-trt-runtime-cache-v1".hash(&mut key);
-        runtime.cache_key.hash(&mut key);
-        enabled.hash(&mut key);
         let cache_path = crate::cache_io::runtime_root()
-            .map(|root| root.join(format!("{:016x}.jit", key.finish())));
+            .map(|root| root.join(runtime.cache_key.jit_filename(enabled)));
         let cached = cache_path.as_deref().and_then(|path| {
             // Reject oversized/corrupt files without allocating an unbounded
             // host buffer. SDK validation handles GPU/driver/version mismatch.
@@ -244,14 +274,13 @@ impl OwnedContext {
                 "context creation returned null handle".into(),
             ))
         } else {
-            let saved_cache_hash = cached.as_ref().filter(|_| accepted != 0).map(|bytes| {
-                let mut hash = std::collections::hash_map::DefaultHasher::new();
-                bytes[..].hash(&mut hash);
-                hash.finish()
-            });
+            let saved_cache_hash = cached
+                .as_ref()
+                .filter(|_| accepted != 0)
+                .map(|bytes| Sha256::digest(&bytes[..]).into());
             drop(cached);
             let mut context = Self {
-                raw,
+                execution: ExecutionContext { raw },
                 _runtime: runtime,
                 runtime_cache_path: cache_path,
                 saved_cache_hash,
@@ -299,10 +328,7 @@ impl OwnedContext {
             tracing::warn!(%error, "retaining original TensorRT context");
         } else if !raw.is_null() {
             if accepted != 0 {
-                unsafe {
-                    ffi::vocal_trt_context_free(self.raw);
-                }
-                self.raw = raw;
+                self.execution = ExecutionContext { raw };
                 tracing::info!(
                     elapsed_ms = started.elapsed().as_secs_f64() * 1000.,
                     "released initial TensorRT JIT context"
@@ -323,7 +349,9 @@ impl OwnedContext {
         };
         let result = (|| -> Result<(), NativeBuildError> {
             let (mut build, mut error) = (ptr::null_mut(), ptr::null_mut());
-            if unsafe { ffi::vocal_trt_context_cache(self.raw, &mut build, &mut error) } != 0 {
+            if unsafe { ffi::vocal_trt_context_cache(self.execution.raw, &mut build, &mut error) }
+                != 0
+            {
                 return Err(NativeBuildError::Api(ffi::native_message(
                     error,
                     "serialize runtime cache failed",
@@ -355,9 +383,7 @@ impl OwnedContext {
                 ));
             }
             let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-            let mut hash = std::collections::hash_map::DefaultHasher::new();
-            bytes.hash(&mut hash);
-            let hash = hash.finish();
+            let hash = Sha256::digest(bytes).into();
             if self.saved_cache_hash != Some(hash) {
                 crate::cache_io::publish(path, bytes)?;
                 self.saved_cache_hash = Some(hash);
@@ -377,7 +403,7 @@ impl OwnedContext {
         let (mut capturable, mut error) = (0_i32, ptr::null_mut());
         let code = unsafe {
             ffi::vocal_trt_context_is_stream_capturable(
-                self.raw,
+                self.execution.raw,
                 stream.device_ptr(),
                 &mut capturable,
                 &mut error,
@@ -394,47 +420,23 @@ impl OwnedContext {
     }
 
     pub fn set_input_shape(&mut self, name: &str, dims: &[i64]) -> Result<(), NativeBuildError> {
-        let name = crate::cstring(name)?;
-        let mut error = ptr::null_mut();
-        let code = unsafe {
-            ffi::vocal_trt_set_input_shape(
-                self.raw,
-                name.as_ptr(),
-                dims.as_ptr(),
-                i32::try_from(dims.len())
-                    .map_err(|_| NativeBuildError::Argument("rank exceeds i32".into()))?,
-                &mut error,
-            )
-        };
-        if code != 0 {
-            Err(NativeBuildError::Api(ffi::native_message(
-                error,
-                "set input shape failed",
-            )))
-        } else {
-            self.bound_addresses.clear();
-            Ok(())
-        }
+        self.execution.set_input_shape(name, dims)?;
+        self.bound_addresses.clear();
+        Ok(())
     }
 
-    pub fn set_tensor_address(
+    /// # Safety
+    /// The address must identify correctly sized, aligned device storage for this
+    /// tensor and all enqueues using this binding must complete before it is freed.
+    pub unsafe fn set_tensor_address(
         &mut self,
         name: &str,
         address: *mut c_void,
     ) -> Result<(), NativeBuildError> {
-        let name = crate::cstring(name)?;
-        let mut error = ptr::null_mut();
-        let code = unsafe {
-            ffi::vocal_trt_set_tensor_address(self.raw, name.as_ptr(), address, &mut error)
-        };
-        if code != 0 {
-            Err(NativeBuildError::Api(ffi::native_message(
-                error,
-                "set tensor address failed",
-            )))
-        } else {
-            Ok(())
-        }
+        unsafe { self.execution.set_tensor_address(name, address)? };
+        self.bound_addresses
+            .insert(name.to_owned(), address as usize);
+        Ok(())
     }
 
     /// Set a binding only when its device pointer changed since the last
@@ -442,7 +444,10 @@ impl OwnedContext {
     /// so this removes repeated name conversion and native FFI work from the
     /// fixed-profile hot path while preserving the explicit setter for callers
     /// that need unconditional rebinding.
-    pub fn set_tensor_address_cached(
+    /// # Safety
+    /// The address must identify correctly sized, aligned device storage for this
+    /// tensor and all enqueues using this binding must complete before it is freed.
+    pub unsafe fn set_tensor_address_cached(
         &mut self,
         name: &str,
         address: *mut c_void,
@@ -451,34 +456,11 @@ impl OwnedContext {
         if self.bound_addresses.get(name).copied() == Some(key) {
             return Ok(());
         }
-        self.set_tensor_address(name, address)?;
-        self.bound_addresses.insert(name.to_owned(), key);
-        Ok(())
+        unsafe { self.set_tensor_address(name, address) }
     }
 
     pub fn tensor_shape(&mut self, name: &str) -> Result<Vec<i64>, NativeBuildError> {
-        let name = crate::cstring(name)?;
-        let mut dimensions = [0_i64; 8];
-        let (mut rank, mut error) = (0_i32, ptr::null_mut());
-        let code = unsafe {
-            ffi::vocal_trt_get_tensor_shape(
-                self.raw,
-                name.as_ptr(),
-                dimensions.as_mut_ptr(),
-                dimensions.len() as i32,
-                &mut rank,
-                &mut error,
-            )
-        };
-        if code != 0 {
-            return Err(NativeBuildError::Api(ffi::native_message(
-                error,
-                "get tensor shape failed",
-            )));
-        }
-        Ok(dimensions[..usize::try_from(rank)
-            .map_err(|_| NativeBuildError::Api("negative tensor rank".into()))?]
-            .to_vec())
+        self.execution.tensor_shape(name)
     }
 
     /// Check whether an input/output tensor exists without asking TensorRT for
@@ -489,7 +471,12 @@ impl OwnedContext {
         let mut found = 0_i32;
         let mut error = ptr::null_mut();
         let code = unsafe {
-            ffi::vocal_trt_context_has_tensor(self.raw, name.as_ptr(), &mut found, &mut error)
+            ffi::vocal_trt_context_has_tensor(
+                self.execution.raw,
+                name.as_ptr(),
+                &mut found,
+                &mut error,
+            )
         };
         if code != 0 {
             return Err(NativeBuildError::Api(ffi::native_message(
@@ -512,28 +499,11 @@ impl OwnedContext {
         stream: &CudaStream,
         range_name: Option<&str>,
     ) -> Result<(), NativeBuildError> {
-        let range_name = range_name.map(crate::cstring).transpose()?;
-        let mut error = ptr::null_mut();
-        let code = unsafe {
-            ffi::vocal_trt_enqueue_named(
-                self.raw,
-                stream.device_ptr(),
-                range_name.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
-                &mut error,
-            )
-        };
-        if code != 0 {
-            Err(NativeBuildError::Api(ffi::native_message(
-                error,
-                "enqueue failed",
-            )))
-        } else {
-            Ok(())
-        }
+        self.execution.enqueue_named(stream, range_name)
     }
 }
 
-impl Drop for OwnedContext {
+impl Drop for ExecutionContext {
     fn drop(&mut self) {
         unsafe { ffi::vocal_trt_context_free(self.raw) }
     }
@@ -546,12 +516,50 @@ impl Drop for Runtime {
 }
 
 pub struct Context<'runtime> {
-    raw: *mut ffi::Context,
+    // Drop the execution context before releasing its parent engine.
+    execution: ExecutionContext,
     _runtime: &'runtime Runtime,
 }
 
 impl Context<'_> {
     pub fn set_input_shape(&mut self, name: &str, dims: &[i64]) -> Result<(), NativeBuildError> {
+        self.execution.set_input_shape(name, dims)
+    }
+
+    /// # Safety
+    /// The address must identify correctly sized, aligned device storage for this
+    /// tensor and all enqueues using this binding must complete before it is freed.
+    pub unsafe fn set_tensor_address(
+        &mut self,
+        name: &str,
+        address: *mut c_void,
+    ) -> Result<(), NativeBuildError> {
+        unsafe { self.execution.set_tensor_address(name, address) }
+    }
+
+    pub fn tensor_shape(&mut self, name: &str) -> Result<Vec<i64>, NativeBuildError> {
+        self.execution.tensor_shape(name)
+    }
+
+    pub fn enqueue(&mut self, stream: &CudaStream) -> Result<(), NativeBuildError> {
+        self.enqueue_named(stream, None)
+    }
+
+    pub fn enqueue_named(
+        &mut self,
+        stream: &CudaStream,
+        range_name: Option<&str>,
+    ) -> Result<(), NativeBuildError> {
+        self.execution.enqueue_named(stream, range_name)
+    }
+}
+
+struct ExecutionContext {
+    raw: *mut ffi::Context,
+}
+
+impl ExecutionContext {
+    fn set_input_shape(&mut self, name: &str, dims: &[i64]) -> Result<(), NativeBuildError> {
         let name = crate::cstring(name)?;
         let mut error = ptr::null_mut();
         let code = unsafe {
@@ -574,12 +582,7 @@ impl Context<'_> {
         }
     }
 
-    /// Bind a device allocation returned by [`CudaBuffer::device_ptr`].
-    ///
-    /// The pointer must remain allocated and refer to the tensor's declared
-    /// device type until the next enqueue completes.
-    #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn set_tensor_address(
+    unsafe fn set_tensor_address(
         &mut self,
         name: &str,
         address: *mut c_void,
@@ -599,7 +602,7 @@ impl Context<'_> {
         }
     }
 
-    pub fn tensor_shape(&mut self, name: &str) -> Result<Vec<i64>, NativeBuildError> {
+    fn tensor_shape(&mut self, name: &str) -> Result<Vec<i64>, NativeBuildError> {
         let name = crate::cstring(name)?;
         let mut dimensions = [0_i64; 8];
         let (mut rank, mut error) = (0_i32, ptr::null_mut());
@@ -624,11 +627,7 @@ impl Context<'_> {
             .to_vec())
     }
 
-    pub fn enqueue(&mut self, stream: &CudaStream) -> Result<(), NativeBuildError> {
-        self.enqueue_named(stream, None)
-    }
-
-    pub fn enqueue_named(
+    fn enqueue_named(
         &mut self,
         stream: &CudaStream,
         range_name: Option<&str>,
@@ -679,28 +678,25 @@ impl<'runtime> Context<'runtime> {
             ))
         } else {
             Ok(Self {
-                raw,
+                execution: ExecutionContext { raw },
                 _runtime: runtime,
             })
         }
     }
 }
 
-impl Drop for Context<'_> {
-    fn drop(&mut self) {
-        unsafe { ffi::vocal_trt_context_free(self.raw) }
-    }
-}
-
 pub struct CudaStream {
-    raw: *mut ffi::Stream,
+    handle: Arc<StreamHandle>,
+    // A capture must finish on its initiating thread.
+    _single_thread: std::marker::PhantomData<std::cell::Cell<()>>,
 }
 
-// CUDA stream handles are opaque ownership tokens.  The pipeline moves the
-// complete stream/context bundle to one worker thread and never accesses it
-// concurrently, which is the same ownership model used by `Runtime` and
-// `OwnedContext` above.
-unsafe impl Send for CudaStream {}
+struct StreamHandle(*mut ffi::Stream);
+
+// The handle is immutable. CUDA stream destruction happens once, when the
+// last owner releases it. Shared owners stay private to the pipeline.
+unsafe impl Send for StreamHandle {}
+unsafe impl Sync for StreamHandle {}
 
 impl CudaStream {
     pub fn new() -> Result<Self, NativeBuildError> {
@@ -716,13 +712,23 @@ impl CudaStream {
                 "cuda stream creation returned null handle".into(),
             ))
         } else {
-            Ok(Self { raw })
+            Ok(Self {
+                handle: Arc::new(StreamHandle(raw)),
+                _single_thread: std::marker::PhantomData,
+            })
+        }
+    }
+
+    pub(crate) fn share_for_capture(&self) -> Self {
+        Self {
+            handle: Arc::clone(&self.handle),
+            _single_thread: std::marker::PhantomData,
         }
     }
 
     pub fn synchronize(&self) -> Result<(), NativeBuildError> {
         let mut error = ptr::null_mut();
-        let code = unsafe { ffi::vocal_cuda_stream_sync(self.raw, &mut error) };
+        let code = unsafe { ffi::vocal_cuda_stream_sync(self.handle.0, &mut error) };
         if code != 0 {
             Err(NativeBuildError::Api(ffi::native_message(
                 error,
@@ -735,9 +741,17 @@ impl CudaStream {
 
     /// Begin a CUDA stream capture.  All TensorRT enqueues and device copies
     /// issued until [`CudaGraphCapture::finish`] become graph nodes.
-    pub fn begin_capture(&self) -> Result<CudaGraphCapture, NativeBuildError> {
+    ///
+    /// ```compile_fail,E0505
+    /// use vocal_tensorrt::CudaStream;
+    /// let stream = CudaStream::new().unwrap();
+    /// let capture = stream.begin_capture().unwrap();
+    /// drop(stream);
+    /// capture.finish().unwrap();
+    /// ```
+    pub fn begin_capture(&self) -> Result<CudaGraphCapture<'_>, NativeBuildError> {
         let mut error = ptr::null_mut();
-        let code = unsafe { ffi::vocal_cuda_graph_begin(self.raw, &mut error) };
+        let code = unsafe { ffi::vocal_cuda_graph_begin(self.handle.0, &mut error) };
         if code != 0 {
             return Err(NativeBuildError::Api(ffi::native_message(
                 error,
@@ -745,33 +759,33 @@ impl CudaStream {
             )));
         }
         Ok(CudaGraphCapture {
-            stream: self.raw,
+            stream: self,
             active: true,
         })
     }
 
     pub(crate) fn device_ptr(&self) -> *mut c_void {
-        unsafe { ffi::vocal_cuda_stream_ptr(self.raw) }
+        unsafe { ffi::vocal_cuda_stream_ptr(self.handle.0) }
     }
 
     pub(crate) fn native_handle(&self) -> *mut ffi::Stream {
-        self.raw
+        self.handle.0
     }
 }
 
 /// RAII guard for an active CUDA stream capture.  Dropping an unfinished
 /// capture aborts it so a TensorRT enqueue error cannot poison the stream for
 /// the next realtime block.
-pub struct CudaGraphCapture {
-    stream: *mut ffi::Stream,
+pub struct CudaGraphCapture<'stream> {
+    stream: &'stream CudaStream,
     active: bool,
 }
 
-impl CudaGraphCapture {
+impl CudaGraphCapture<'_> {
     pub fn finish(mut self) -> Result<CudaGraphExec, NativeBuildError> {
         let mut raw = ptr::null_mut();
         let mut error = ptr::null_mut();
-        let code = unsafe { ffi::vocal_cuda_graph_end(self.stream, &mut raw, &mut error) };
+        let code = unsafe { ffi::vocal_cuda_graph_end(self.stream.handle.0, &mut raw, &mut error) };
         self.active = false;
         if code != 0 {
             return Err(NativeBuildError::Api(ffi::native_message(
@@ -788,14 +802,14 @@ impl CudaGraphCapture {
     }
 }
 
-impl Drop for CudaGraphCapture {
+impl Drop for CudaGraphCapture<'_> {
     fn drop(&mut self) {
         if !self.active {
             return;
         }
         let mut error = ptr::null_mut();
         unsafe {
-            let _ = ffi::vocal_cuda_graph_abort(self.stream, &mut error);
+            let _ = ffi::vocal_cuda_graph_abort(self.stream.handle.0, &mut error);
             if !error.is_null() {
                 ffi::vocal_trt_free_error(error);
             }
@@ -814,7 +828,7 @@ unsafe impl Send for CudaGraphExec {}
 impl CudaGraphExec {
     pub fn launch(&self, stream: &CudaStream) -> Result<(), NativeBuildError> {
         let mut error = ptr::null_mut();
-        let code = unsafe { ffi::vocal_cuda_graph_launch(self.raw, stream.raw, &mut error) };
+        let code = unsafe { ffi::vocal_cuda_graph_launch(self.raw, stream.handle.0, &mut error) };
         if code != 0 {
             Err(NativeBuildError::Api(ffi::native_message(
                 error,
@@ -832,9 +846,9 @@ impl Drop for CudaGraphExec {
     }
 }
 
-impl Drop for CudaStream {
+impl Drop for StreamHandle {
     fn drop(&mut self) {
-        unsafe { ffi::vocal_cuda_stream_destroy(self.raw) }
+        unsafe { ffi::vocal_cuda_stream_destroy(self.0) }
     }
 }
 
@@ -1164,7 +1178,7 @@ impl CudaBuffer {
                 source.raw(),
                 0,
                 bytes,
-                stream.raw,
+                stream.handle.0,
                 &mut error,
             )
         };
@@ -1197,7 +1211,7 @@ impl CudaBuffer {
                 destination.raw,
                 0,
                 bytes,
-                stream.raw,
+                stream.handle.0,
                 &mut error,
             )
         };
@@ -1246,8 +1260,8 @@ impl CudaBuffer {
         if !cfg!(target_endian = "little") {
             let mut raw = vec![0_u8; bytes];
             self.download_bytes(&mut raw)?;
-            for (value, chunk) in data.iter_mut().zip(raw.chunks_exact(4)) {
-                *value = f32::from_le_bytes(chunk.try_into().expect("f32 chunk"));
+            for (value, chunk) in data.iter_mut().zip(raw.as_chunks::<4>().0) {
+                *value = f32::from_le_bytes(*chunk);
             }
             return Ok(());
         }
@@ -1286,7 +1300,7 @@ impl CudaBuffer {
                 source.raw,
                 source_offset,
                 bytes,
-                stream.raw,
+                stream.handle.0,
                 &mut error,
             )
         };
@@ -1304,5 +1318,25 @@ impl CudaBuffer {
 impl Drop for CudaBuffer {
     fn drop(&mut self) {
         unsafe { ffi::vocal_cuda_free(self.raw) }
+    }
+}
+
+#[cfg(test)]
+mod cache_key_tests {
+    use super::*;
+
+    #[test]
+    fn jit_cache_name_is_stable_and_selects_graph_mode() {
+        let key = RuntimeCacheKey {
+            canonical_path: PathBuf::from("plan"),
+            file_size: 123,
+            modified: UNIX_EPOCH,
+        };
+        #[cfg(windows)]
+        let expected = "c67f38e9956e26a0ab8c3729511b8b527dad2b60b667912aaab901f9aeabc648.jit";
+        #[cfg(unix)]
+        let expected = "978b4e4e6431069bb213c67bf1b133d8084a2e8bb4bb43681268e0a366aa948b.jit";
+        assert_eq!(key.jit_filename(false), expected);
+        assert_ne!(key.jit_filename(true), expected);
     }
 }

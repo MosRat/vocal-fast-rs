@@ -21,19 +21,14 @@ use crate::{
 /// device-resident pipeline. `HybridSubgraphs` captures an acoustic graph and
 /// a decode graph separately, preserving a smaller failure and shape scope.
 /// `Disabled` is the explicit eager baseline used for comparisons.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum GraphReplayMode {
+    #[default]
     NativeSubgraphs,
     WholePipeline,
     HybridSubgraphs,
     Disabled,
-}
-
-impl Default for GraphReplayMode {
-    fn default() -> Self {
-        Self::NativeSubgraphs
-    }
 }
 
 impl GraphReplayMode {
@@ -114,7 +109,7 @@ impl PipelineRuntimeConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct DiagnosticsConfig {
     pub trace: bool,
     pub debug_graph_outputs: bool,
@@ -125,22 +120,6 @@ pub struct DiagnosticsConfig {
     pub allow_nonfinite: bool,
     pub dump_hubert: Option<PathBuf>,
     pub dump_audio: Option<PathBuf>,
-}
-
-impl Default for DiagnosticsConfig {
-    fn default() -> Self {
-        Self {
-            trace: false,
-            debug_graph_outputs: false,
-            rmvpe_debug_outputs: false,
-            debug_intermediates: false,
-            layer_profile: false,
-            log_build_options: false,
-            allow_nonfinite: false,
-            dump_hubert: None,
-            dump_audio: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -164,25 +143,13 @@ impl Default for PipelineRunConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct TensorRtConfig {
     pub build: NativeBuildOptions,
     pub profile: RvcTrtProfile,
     pub runtime: PipelineRuntimeConfig,
     pub diagnostics: DiagnosticsConfig,
     pub run: PipelineRunConfig,
-}
-
-impl Default for TensorRtConfig {
-    fn default() -> Self {
-        Self {
-            build: NativeBuildOptions::default(),
-            profile: RvcTrtProfile::reference(),
-            runtime: PipelineRuntimeConfig::default(),
-            diagnostics: DiagnosticsConfig::default(),
-            run: PipelineRunConfig::default(),
-        }
-    }
 }
 
 impl TensorRtConfig {
@@ -320,7 +287,7 @@ impl TensorRtConfig {
         };
         config.runtime.cuda_graph = bool_value("VOCAL_TRT_CUDA_GRAPH", true)?;
         config.runtime.native_cuda_graph = bool_value("VOCAL_TRT_NATIVE_CUDA_GRAPH", true)?;
-        if let Some(value) = env::var("VOCAL_TRT_GRAPH_MODE").ok() {
+        if let Ok(value) = env::var("VOCAL_TRT_GRAPH_MODE") {
             let graph_mode =
                 GraphReplayMode::parse(&value).ok_or_else(|| ConfigError::InvalidValue {
                     name: "VOCAL_TRT_GRAPH_MODE".into(),
@@ -804,8 +771,10 @@ mod tests {
 
     #[test]
     fn legacy_graph_flags_resolve_to_whole_pipeline() {
-        let mut runtime = PipelineRuntimeConfig::default();
-        runtime.native_cuda_graph = false;
+        let mut runtime = PipelineRuntimeConfig {
+            native_cuda_graph: false,
+            ..Default::default()
+        };
         assert_eq!(
             runtime.resolved_graph_mode(),
             GraphReplayMode::WholePipeline
@@ -816,8 +785,10 @@ mod tests {
 
     #[test]
     fn explicit_graph_mode_wins_over_legacy_native_flag() {
-        let mut runtime = PipelineRuntimeConfig::default();
-        runtime.graph_mode = GraphReplayMode::HybridSubgraphs;
+        let mut runtime = PipelineRuntimeConfig {
+            graph_mode: GraphReplayMode::HybridSubgraphs,
+            ..Default::default()
+        };
         assert_eq!(
             runtime.resolved_graph_mode(),
             GraphReplayMode::HybridSubgraphs

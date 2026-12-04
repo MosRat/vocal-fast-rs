@@ -209,6 +209,13 @@ mod tests {
         );
     }
     #[test]
+    fn native_config_rejects_dilations_that_spill_into_the_next_resblock() {
+        let mut config = package().validate_rvc_synth().unwrap();
+        config.resblock_dilations[0].push(7);
+        assert!(crate::abi::native_config(&config).is_err());
+    }
+
+    #[test]
     fn plan_validates_all_weights() {
         let p = package();
         let plan = NativeGraphPlan::from_package(&p).unwrap();

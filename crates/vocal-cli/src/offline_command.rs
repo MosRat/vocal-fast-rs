@@ -170,7 +170,7 @@ pub fn run(
                 "output_sample_rate": report.output_sample_rate, "output_samples": report.output_samples,
             }))?
         );
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx")))]
     {

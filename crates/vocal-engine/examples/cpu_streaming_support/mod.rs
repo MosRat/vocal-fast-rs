@@ -69,10 +69,9 @@ impl Experiment {
             if let vocal_cpu::CpuF0Config::Rolling {
                 advance_samples, ..
             } = config.f0
+                && advance_samples != super::ADVANCE
             {
-                if advance_samples != super::ADVANCE {
-                    return Err("F0 history advance must match the streaming block".into());
-                }
+                return Err("F0 history advance must match the streaming block".into());
             }
         }
         if baseline.threads != candidate.threads

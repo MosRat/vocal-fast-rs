@@ -5,23 +5,13 @@ use crate::EngineError;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
 pub struct CpuExecutionConfig {
     /// Zero selects a bounded pool instead of taking all logical processors.
     pub threads: usize,
     pub spin_wait_us: u32,
     pub pin_to_performance_cores: bool,
     pub profile: bool,
-}
-
-impl Default for CpuExecutionConfig {
-    fn default() -> Self {
-        Self {
-            threads: 0,
-            spin_wait_us: 0,
-            pin_to_performance_cores: false,
-            profile: false,
-        }
-    }
 }
 
 impl CpuExecutionConfig {

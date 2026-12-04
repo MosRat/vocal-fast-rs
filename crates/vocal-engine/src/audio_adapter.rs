@@ -13,6 +13,80 @@ use crate::EngineError;
 #[cfg(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx"))]
 pub(crate) use crate::streaming_output::StreamingOutputJoiner;
 
+#[derive(Clone, Debug)]
+pub struct GraphStreamConfig {
+    pub chunk_samples_16k: usize,
+    pub crossfade_samples_16k: usize,
+    pub sola_search_samples_16k: usize,
+    /// Diagnostic startup muting. Normal sessions publish zero-padded context
+    /// tails immediately so speaking just after Start does not lose audio.
+    pub warmup: bool,
+}
+impl Default for GraphStreamConfig {
+    fn default() -> Self {
+        Self {
+            chunk_samples_16k: 4000,
+            crossfade_samples_16k: 800,
+            sola_search_samples_16k: 160,
+            warmup: false,
+        }
+    }
+}
+impl GraphStreamConfig {
+    pub fn for_window(samples: usize) -> Self {
+        if samples == 11200 {
+            Self {
+                chunk_samples_16k: 8192,
+                crossfade_samples_16k: 1365,
+                sola_search_samples_16k: 192,
+                warmup: false,
+            }
+        } else {
+            Self::default()
+        }
+    }
+}
+/// Format conversion and validated output shared by the native streaming engines.
+#[cfg(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx"))]
+#[derive(Default)]
+pub(crate) struct StreamingBackendAdapter {
+    input: Option<(AudioFormat, crate::streaming_resampler::ModelInputResampler)>,
+}
+
+#[cfg(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx"))]
+impl StreamingBackendAdapter {
+    pub(crate) fn format(&self) -> Option<AudioFormat> {
+        self.input.as_ref().map(|(format, _)| *format)
+    }
+
+    pub(crate) fn input(
+        &mut self,
+        format: AudioFormat,
+        samples: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
+        let converter = match &mut self.input {
+            Some((previous, converter)) if *previous == format => converter,
+            slot => {
+                let converter =
+                    crate::streaming_resampler::ModelInputResampler::new(format.sample_rate)?;
+                &mut slot.insert((format, converter)).1
+            }
+        };
+        let mono = to_mono(format, samples);
+        let internal = converter.process(&mono)?;
+        Ok((mono, internal))
+    }
+
+    pub(crate) fn output(mono: &[f32], channels: u16) -> Result<Vec<f32>, EngineError> {
+        if mono.iter().any(|sample| !sample.is_finite()) {
+            return Err(EngineError::BackendUnavailable(
+                "inference produced non-finite audio".into(),
+            ));
+        }
+        Ok(interleave(mono, channels))
+    }
+}
+
 /// Convert an interleaved block to mono by averaging its channels.
 pub(crate) fn to_mono(format: AudioFormat, samples: &[f32]) -> Vec<f32> {
     let channels = format.channels as usize;
@@ -205,6 +279,18 @@ impl RealtimeBufferState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx"))]
+    #[test]
+    fn native_outputs_reject_nonfinite_samples_before_interleaving() {
+        for sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(StreamingBackendAdapter::output(&[0., sample], 2).is_err());
+        }
+        assert_eq!(
+            StreamingBackendAdapter::output(&[0.25], 2).unwrap(),
+            [0.25, 0.25]
+        );
+    }
 
     #[test]
     fn mono_and_interleave_preserve_frame_count() {

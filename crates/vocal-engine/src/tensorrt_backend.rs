@@ -14,8 +14,8 @@ use vocal_types::{AudioChunk, AudioFormat, ConversionConfig, LatencyMetrics, Mod
 use crate::{
     EngineError, EngineReloadConfig, InferenceEngine,
     audio_adapter::{
-        RealtimeBufferState, StreamingOutputJoiner, StreamingWindow, apply_rms_mix, interleave,
-        tail_with_length, to_mono,
+        RealtimeBufferState, StreamingBackendAdapter, StreamingOutputJoiner, StreamingWindow,
+        apply_rms_mix, tail_with_length,
     },
     config::{TensorRtEngineSpec, TensorRtReloadConfig},
     logging,
@@ -91,6 +91,7 @@ impl TensorRtBackendConfig {
 /// native Synth graph.  All CUDA state remains inside `RvcTrtPipeline`; this
 /// type is `Send` and can be moved into the runtime's worker thread.
 pub struct TensorRtEngine {
+    dump_directory: Option<std::path::PathBuf>,
     pipeline: RvcTrtPipeline,
     retrieval: Option<RetrievalIndex>,
     window: StreamingWindow,
@@ -104,8 +105,7 @@ pub struct TensorRtEngine {
     realtime_config: RvcRealtimeConfig,
     stream_config: RvcRealtimeConfig,
     realtime_buffers: RealtimeBufferState,
-    input_resampler: Option<crate::streaming_resampler::ModelInputResampler>,
-    format: Option<AudioFormat>,
+    adapter: StreamingBackendAdapter,
 }
 
 impl TensorRtEngine {
@@ -207,8 +207,8 @@ impl TensorRtEngine {
             realtime_config,
             stream_config: realtime_config,
             realtime_buffers: RealtimeBufferState::default(),
-            input_resampler: None,
-            format: None,
+            dump_directory: std::env::var_os("VOCAL_TRT_DUMP_STREAM_BLOCKS").map(Into::into),
+            adapter: StreamingBackendAdapter::default(),
         })
     }
 
@@ -220,9 +220,9 @@ impl TensorRtEngine {
         self.window.reset();
         self.output_joiner.reset();
         self.realtime_buffers.reset();
-        self.input_resampler = None;
+
         self.last_timings = None;
-        self.format = None;
+        self.adapter = StreamingBackendAdapter::default();
         self.status.ready();
         Ok(())
     }
@@ -298,10 +298,10 @@ impl TensorRtEngine {
             self.stream_config = realtime_config;
             self.output_joiner = joiner;
             self.realtime_buffers.reset();
-            self.input_resampler = None;
+
             self.speaker_id = backend.speaker_id;
             self.last_timings = None;
-            self.format = None;
+            self.adapter = StreamingBackendAdapter::default();
             self.status.ready();
         }))
     }
@@ -323,24 +323,15 @@ impl TensorRtEngine {
         self.pipeline
             .set_protect(config.protect)
             .map_err(|error| backend_error("set unvoiced protection", error))?;
-        if self.format.is_some_and(|previous| previous != format) {
+        if self
+            .adapter
+            .format()
+            .is_some_and(|previous| previous != format)
+        {
             self.reset()?;
         }
-        if self.format != Some(format) {
-            self.input_resampler = Some(crate::streaming_resampler::ModelInputResampler::new(
-                format.sample_rate,
-            )?);
-            self.format = Some(format);
-        }
         let started = Instant::now();
-        let mono = to_mono(format, samples);
-        let internal = self
-            .input_resampler
-            .as_mut()
-            .ok_or_else(|| {
-                EngineError::InvalidState("TensorRT input converter was not prepared".into())
-            })?
-            .process(&mono)?;
+        let (mono, internal) = self.adapter.input(format, samples)?;
         let output_mono = if self.pipeline.config.uses_f0 {
             self.realtime_buffers.append_input(&internal, &mono);
             let target_internal = self.stream_config.chunk_samples_16k.max(160);
@@ -364,12 +355,7 @@ impl TensorRtEngine {
         } else {
             self.infer_non_realtime_chunk(format, &internal, &mono, sequence, config)?
         };
-        if output_mono.iter().any(|sample| !sample.is_finite()) {
-            return Err(EngineError::BackendUnavailable(
-                "TensorRT inference produced non-finite audio".into(),
-            ));
-        }
-        let samples = interleave(&output_mono, format.channels);
+        let samples = StreamingBackendAdapter::output(&output_mono, format.channels)?;
         let frames = output_mono.len() as u64;
         self.metrics.input_frames = self.metrics.input_frames.saturating_add(mono.len() as u64);
         self.metrics.output_frames = self.metrics.output_frames.saturating_add(frames);
@@ -395,7 +381,7 @@ impl TensorRtEngine {
         let window = self.window.push(internal)?;
         let output = self
             .pipeline
-            .process_realtime(&window, self.speaker_id, advance_frames)
+            .process_realtime(window, self.speaker_id, advance_frames)
             .map_err(|error| backend_error("TensorRT inference", error))?;
         self.last_timings = Some(output.timings);
         let block_frames =
@@ -441,8 +427,8 @@ impl TensorRtEngine {
             format.sample_rate,
             config.rms_mix_rate,
         );
-        if let Some(directory) = std::env::var_os("VOCAL_TRT_DUMP_STREAM_BLOCKS") {
-            let path = std::path::PathBuf::from(directory).join(format!("block-{sequence:04}.f32"));
+        if let Some(directory) = &self.dump_directory {
+            let path = directory.join(format!("block-{sequence:04}.f32"));
             let bytes = converted
                 .iter()
                 .flat_map(|sample| sample.to_le_bytes())
@@ -472,7 +458,7 @@ impl TensorRtEngine {
         let window = self.window.push(internal)?;
         let output = self
             .pipeline
-            .process(&window, self.speaker_id)
+            .process(window, self.speaker_id)
             .map_err(|error| backend_error("TensorRT inference", error))?;
         self.last_timings = Some(output.timings);
         let converted = crate::pipeline::resample_linear(
@@ -655,7 +641,7 @@ fn validate_window(
     let profile = &artifacts.profile;
     if window_samples < profile.min_samples.max(0) as usize
         || window_samples > profile.max_samples.max(0) as usize
-        || window_samples % 160 != 0
+        || !window_samples.is_multiple_of(160)
     {
         return Err(EngineError::InvalidConfig(format!(
             "TensorRT window {} is outside profile [{}..={}] or is not 160-sample aligned",

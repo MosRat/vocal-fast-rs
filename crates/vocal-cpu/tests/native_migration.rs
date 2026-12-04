@@ -269,7 +269,7 @@ fn stft_periodic_hann_reflection_and_magnitude_match_independent_dft() {
         .unwrap()
         .f32("y")
         .unwrap();
-    for t in 0..frames {
+    for (t, actual) in out[..frames].iter().copied().enumerate() {
         let (mut re, mut im) = (0f64, 0f64);
         for i in 0..1024 {
             let p = (t * 160 + i) as isize - 512;
@@ -288,9 +288,8 @@ fn stft_periodic_hann_reflection_and_magnitude_match_independent_dft() {
         }
         let expected = ((re * re + im * im).sqrt().max(1e-5)).ln() as f32;
         assert!(
-            (out[t] - expected).abs() < 2e-5,
-            "STFT {} != {expected}",
-            out[t]
+            (actual - expected).abs() < 2e-5,
+            "STFT {actual} != {expected}"
         );
     }
 }

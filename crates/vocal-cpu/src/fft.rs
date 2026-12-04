@@ -72,8 +72,7 @@ unsafe extern "C" fn vocal_cpu_fft_run(
             }
             ctx.plan
                 .process_with_scratch(&mut ctx.buffer, &mut ctx.scratch);
-            for bin in 0..513 {
-                let c = ctx.buffer[bin];
+            for (bin, c) in ctx.buffer[..513].iter().enumerate() {
                 unsafe {
                     magnitude
                         .add(bin * frames + frame)

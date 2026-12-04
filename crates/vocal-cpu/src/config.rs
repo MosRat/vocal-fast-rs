@@ -31,20 +31,18 @@ impl CpuF0Config {
             advance_samples,
             rmvpe_samples,
         } = *self
-        {
-            if !realtime
+            && (!realtime
                 || advance_samples == 0
                 || advance_samples % 160 != 0
                 || rmvpe_samples < 4960
                 || rmvpe_samples % 160 != 0
                 || rmvpe_samples > window
                 || window / 160 > crate::pitch::HISTORY_FRAMES
-                || advance_samples / 160 > rmvpe_samples / 160 - 3
-            {
-                return Err(CpuError::Config(
+                || advance_samples / 160 > rmvpe_samples / 160 - 3)
+        {
+            return Err(CpuError::Config(
                     "rolling F0 requires realtime geometry, integral 160-sample advances and compatible RMVPE context/history".into(),
                 ));
-            }
         }
         Ok(())
     }
@@ -131,7 +129,7 @@ impl CpuConfig {
             || self.threads > 256
             || !(4960..=800000).contains(&self.window_samples)
             || self.skip_head_frames >= self.window_samples / 160
-            || (self.append_hubert_frame && self.window_samples % 160 != 0)
+            || (self.append_hubert_frame && !self.window_samples.is_multiple_of(160))
         {
             return Err(CpuError::Config(
                 "invalid CPU threads, window or tail crop".into(),

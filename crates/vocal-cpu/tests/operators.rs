@@ -178,8 +178,11 @@ fn index_and_exclusive_phase_semantics() {
     assert_eq!(out.f32("reverse").unwrap(), [0.4, 0.3, 0.2, 0.1]);
     assert_eq!(out.f32("phase").unwrap(), [0., 0.1, 0.3, 0.6]);
     let index = out.tensors["index"]
-        .chunks_exact(4)
-        .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(i32::from_le_bytes)
         .collect::<Vec<_>>();
     assert_eq!(index, [3, 2]);
 }

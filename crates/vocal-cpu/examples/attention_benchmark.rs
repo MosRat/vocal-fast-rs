@@ -23,8 +23,11 @@ fn floats(path: &Path) -> Result<Vec<f32>, Error> {
         return Err("invalid FP32 fixture".into());
     }
     Ok(data
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
         .collect())
 }
 fn token_major(data: &[f32], shape: [usize; 4]) -> Vec<f32> {
@@ -121,7 +124,6 @@ fn main() -> Result<(), Error> {
                 query_tile: 8,
                 key_tile: 64,
                 token_major_output: true,
-                ..CpuAttentionConfig::default()
             },
         ),
     ];

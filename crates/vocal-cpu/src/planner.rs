@@ -124,15 +124,15 @@ pub fn lower(
                     nodes[id].op = Op::AddLeaky;
                     nodes[id].inputs = inputs;
                 }
-            } else if matches!(nodes[id].op, Op::Add) {
-                if let Some((matmul, bias_id)) = linear_bias_inputs(&nodes, id) {
-                    let mut inputs = matmul.inputs.clone();
-                    inputs.push(bias_id);
-                    let attrs = matmul.attrs.clone();
-                    nodes[id].op = Op::LinearBias;
-                    nodes[id].inputs = inputs;
-                    nodes[id].attrs = attrs;
-                }
+            } else if matches!(nodes[id].op, Op::Add)
+                && let Some((matmul, bias_id)) = linear_bias_inputs(&nodes, id)
+            {
+                let mut inputs = matmul.inputs.clone();
+                inputs.push(bias_id);
+                let attrs = matmul.attrs.clone();
+                nodes[id].op = Op::LinearBias;
+                nodes[id].inputs = inputs;
+                nodes[id].attrs = attrs;
             }
         }
     }

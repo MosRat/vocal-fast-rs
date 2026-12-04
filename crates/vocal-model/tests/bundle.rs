@@ -170,8 +170,10 @@ fn v1_bundle_requires_projection_and_preserves_feature_identity() {
     let mut graph_mismatch = load_cache(&output).unwrap();
     graph_mismatch.metadata["graph_schema"] = "rvc-v2-f0-feats".into();
     let graph_mismatch_path = fixture.root.join("v1-graph-mismatch.vfrm");
-    let mut unchecked = ModelLoadConfig::default();
-    unchecked.validate_canonical = false;
+    let unchecked = ModelLoadConfig {
+        validate_canonical: false,
+        ..Default::default()
+    };
     write_cache_with_config(&graph_mismatch_path, &graph_mismatch, &unchecked).unwrap();
     assert!(load_cache(&graph_mismatch_path).is_err());
     let paths = materialize_acoustic_sources(&output, fixture.root.join("cache")).unwrap();

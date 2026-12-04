@@ -304,8 +304,10 @@ impl LegacyWasapiStream {
                     capture_stop,
                     capture_errors,
                     capture_ready_tx,
-                    capture_clock,
-                    capture_latency,
+                    LatencyProfile {
+                        clock: capture_clock,
+                        stats: capture_latency,
+                    },
                 );
             })
             .map_err(WasapiBackendError::Spawn)?;
@@ -591,8 +593,10 @@ fn capture_loop(
     stop: Arc<AtomicBool>,
     errors: Arc<BackendErrorState>,
     ready: mpsc::SyncSender<Result<(), String>>,
-    clock: Option<AudioClock>,
-    latency: Option<Arc<AudioLatencyStats>>,
+    LatencyProfile {
+        clock,
+        stats: latency,
+    }: LatencyProfile,
 ) {
     let com_result = initialize_mta();
     if com_result.is_err() {

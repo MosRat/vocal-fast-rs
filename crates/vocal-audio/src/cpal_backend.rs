@@ -133,8 +133,7 @@ fn build_duplex_inner(
 ) -> Result<(CpalDuplexStream, WorkerIo), CpalError> {
     let config = config.validate()?;
     build_duplex_formats_inner(
-        input_device,
-        output_device,
+        (input_device, output_device),
         config,
         config,
         device_io,
@@ -147,6 +146,10 @@ fn build_duplex_inner(
 /// Open capture and render in their respective native formats. Conversion is
 /// performed by `DuplexWorkerAdapter` outside callbacks, with no format equality
 /// requirement between directions.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserve the public duplex builder signature"
+)]
 pub fn build_duplex_formats_profiled(
     input_device: &cpal::Device,
     output_device: &cpal::Device,
@@ -158,8 +161,7 @@ pub fn build_duplex_formats_profiled(
     error_handler: impl Fn(cpal::Error) + Send + Sync + 'static,
 ) -> Result<(CpalDuplexStream, WorkerIo), CpalError> {
     build_duplex_formats_inner(
-        input_device,
-        output_device,
+        (input_device, output_device),
         capture,
         render,
         device_io,
@@ -188,8 +190,7 @@ fn endpoint_config(
 }
 
 fn build_duplex_formats_inner(
-    input_device: &cpal::Device,
-    output_device: &cpal::Device,
+    (input_device, output_device): (&cpal::Device, &cpal::Device),
     config: StreamConfig,
     render_config: StreamConfig,
     device_io: DeviceIo,

@@ -148,7 +148,7 @@ export class RoutingWizard {
       return `<label class="field-label"><span>${e(label)}</span><select data-routing-field="${key}" ${disable || !!status?.backupPath ? 'disabled' : ''}><option value="">Choose a device</option>${choices.map(d => `<option value="${e(d.id)}" ${d.id === this[key] ? 'selected' : ''}>${e(d.name)}</option>`).join('')}</select></label>`;
     };
     const a1Choices = status?.a1Devices ?? [];
-    const a1Select = `<label class="field-label"><span>Hardware Out → A1</span><select data-routing-field="a1DeviceId" ${disable || !!status?.backupPath ? 'disabled' : ''}><option value="">Choose a physical output</option>${a1Choices.map(device => `<option value="${e(device.id)}" ${device.id === this.a1DeviceId ? 'selected' : ''}>${e(device.name)} (${device.driver.toUpperCase()})</option>`).join('')}</select></label>`;
+    const a1Select = `<label class="field-label"><span>Hardware Out → A1</span><select data-routing-field="a1DeviceId" ${disable || !!status?.backupPath ? 'disabled' : ''}><option value="">Choose a physical output</option>${a1Choices.map(device => `<option value="${e(device.id)}" ${device.id === this.a1DeviceId ? 'selected' : ''}>${e(device.name)} (${e(device.driver.toUpperCase())})</option>`).join('')}</select></label>`;
     const issue = routingDeviceIssue(this.view?.devices.devices ?? [], this.captureId, this.renderId, this.b2Id);
     const route = `<div class="routing-flow" aria-label="Audio connection"><span>Physical microphone</span><b aria-hidden="true">→</b><span>vocal-fast</span><b aria-hidden="true">→</b><span>Voicemeeter AUX</span><b aria-hidden="true">→</b><span>B2 virtual microphone</span></div>`;
     let body = '';

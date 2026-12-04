@@ -26,7 +26,7 @@ pub enum GuiError {
     #[error("audio device error: {0}")]
     Audio(String),
     #[error(transparent)]
-    AudioStartup(#[from] crate::audio_error::AudioStartError),
+    AudioStartup(#[from] vocal_runtime::audio_host::AudioStartError),
     #[error("audio device discovery error: {0}")]
     AudioDiscovery(String),
     #[error("audio routing: {0}")]

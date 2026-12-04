@@ -4337,7 +4337,6 @@ dependencies = [
 name = "vocal-fast-tauri"
 version = "0.1.7"
 dependencies = [
- "cpal",
  "mimalloc",
  "rfd",
  "serde",

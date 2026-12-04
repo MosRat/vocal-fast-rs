@@ -1,14 +1,14 @@
+import { installNativeInteractionGuards, openAuxiliaryWindow, runningInTauri } from './native-window';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { setTheme as setNativeTheme } from '@tauri-apps/api/app';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { emit, listen } from '@tauri-apps/api/event';
 import './style.css';
 import './effects.css';
 import './pitch-controls.css';
 import { renderPitchMatching } from './pitch-controls';
 import { icon, type IconName } from './icons';
-import { displayPath, escapeHtml, formatBytes, formatNumber, lifecycleLabel, samePath, statusTone, themeLabel } from './format';
+import { displayPath, escapeHtml, formatBytes, lifecycleLabel, samePath, statusTone, themeLabel } from './format';
 import {
   defaultConfig,
   type AudioDeviceCatalog,
@@ -16,7 +16,6 @@ import {
   type BootStatus,
   type ErrorReport,
   type GuiConfig,
-  type Lifecycle,
   type ModelCatalog,
   type ModelArtifactInspection,
   type ModelComponents,
@@ -143,54 +142,6 @@ const modelManagement = new ModelManagement({
     scheduleRender();
   },
 });
-function runningInTauri(): boolean {
-  return '__TAURI_INTERNALS__' in window;
-}
-
-function isNativeInspectorShortcut(event: KeyboardEvent): boolean {
-  const modifier = event.ctrlKey || event.metaKey;
-  const key = event.key.toLowerCase();
-  return (
-    event.key === 'F12' ||
-    event.key === 'ContextMenu' ||
-    (event.shiftKey && event.key === 'F10') ||
-    (modifier && event.shiftKey && (key === 'i' || key === 'j' || key === 'c')) ||
-    (modifier && key === 'u')
-  );
-}
-
-/** Keep Tauri windows feeling like a native shell while leaving Vite preview usable. */
-function installNativeInteractionGuards(): void {
-  if (!runningInTauri()) return;
-  document.addEventListener(
-    'contextmenu',
-    (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-    },
-    { capture: true },
-  );
-  document.addEventListener(
-    'auxclick',
-    (event) => {
-      if (event.button === 2) {
-        event.preventDefault();
-        event.stopPropagation();
-      }
-    },
-    { capture: true },
-  );
-  window.addEventListener(
-    'keydown',
-    (event) => {
-      if (!isNativeInspectorShortcut(event)) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-    },
-    { capture: true },
-  );
-}
-
 installNativeInteractionGuards();
 
 function readStoredTheme(): ThemePreference {
@@ -507,57 +458,6 @@ function validateConfig(config: GuiConfig): string | null {
   return null;
 }
 
-type AuxiliaryWindow = 'settings' | 'diagnostics';
-
-async function openAuxiliaryWindow(kind: AuxiliaryWindow): Promise<void> {
-  const label = `vocal-${kind}`;
-  if (!runningInTauri()) {
-    window.open(`/#/${kind}`, `${label}-preview`, 'noopener,noreferrer');
-    return;
-  }
-  try {
-    const existing = await WebviewWindow.getByLabel(label);
-    if (existing) {
-      await existing.show();
-      await existing.setFocus();
-      return;
-    }
-    const child = new WebviewWindow(label, {
-      url: `/#/${kind}`,
-      title: kind === 'settings' ? 'vocal-fast · Settings' : 'vocal-fast · Diagnostics',
-      width: kind === 'settings' ? 760 : 980,
-      height: kind === 'settings' ? 680 : 720,
-      minWidth: kind === 'settings' ? 560 : 760,
-      minHeight: 520,
-      resizable: true,
-      decorations: false,
-      shadow: true,
-      visible: false,
-      devtools: true,
-      zoomHotkeysEnabled: false,
-      noRedirectionBitmap: true,
-      parent: 'main',
-      focus: true,
-      center: true,
-    });
-    await child.once('tauri://created', async () => {
-      await child.show();
-      await child.setFocus();
-    });
-    await child.once('tauri://error', (event) => {
-      localError = {
-        code: 'window_error',
-        message: String(event.payload ?? 'Unable to open window'),
-        recoverable: true,
-      };
-      render();
-    });
-  } catch (error) {
-    localError = normalizeError(error);
-    render();
-  }
-}
-
 function openInspector(): void {
   void runAction(
     async () => {
@@ -650,7 +550,7 @@ function renderErrorDialog(report: ErrorReport): string {
 }
 
 function renderTitlebar(): string {
-  return `<header class="titlebar" data-tauri-drag-region><div class="titlebar-brand"><div class="app-glyph">${icon('waveform', 17)}</div><span>vocal-fast</span><span class="titlebar-divider"></span><span class="titlebar-context">${activeSection === 'settings' ? 'Settings' : activeSection === 'diagnostics' ? 'Diagnostics' : 'Studio'}</span></div><div class="titlebar-tools"><button id="openInspect" class="titlebar-tool" title="Open WebView inspector">${icon('inspect', 15)}<span>Inspect</span></button></div><div class="titlebar-actions"><button id="minimizeWindow" class="window-button" title="Minimize">${icon('minimize', 15)}</button><button id="maximizeWindow" class="window-button" title="Maximize">${icon(windowMaximized ? 'restore' : 'maximize', 14)}</button><button id="closeWindow" class="window-button close" title="Close">${icon('close', 15)}</button></div></header>`;
+  return `<header class="titlebar" data-tauri-drag-region><div class="titlebar-brand"><div class="app-glyph">${icon('waveform', 17)}</div><span>vocal-fast</span><span class="titlebar-divider"></span><span class="titlebar-context">${activeSection === 'settings' ? 'Settings' : activeSection === 'diagnostics' ? 'Diagnostics' : 'Studio'}</span></div><div class="titlebar-tools">${import.meta.env.DEV ? `<button id="openInspect" class="titlebar-tool" title="Open WebView inspector">${icon('inspect', 15)}<span>Inspect</span></button>` : ''}</div><div class="titlebar-actions"><button id="minimizeWindow" class="window-button" title="Minimize">${icon('minimize', 15)}</button><button id="maximizeWindow" class="window-button" title="Maximize">${icon(windowMaximized ? 'restore' : 'maximize', 14)}</button><button id="closeWindow" class="window-button close" title="Close">${icon('close', 15)}</button></div></header>`;
 }
 
 function renderTabs(): string {
@@ -994,20 +894,25 @@ function wireHandlers(): void {
       return prepareDependenciesAndLoad(path, true);
     }, 'install-model-dependencies', false, true);
   });
-  on(byId<HTMLButtonElement>('pickHubertDependency'), 'click', () => {
-    runAction(async () => {
-      const path = await call<string | null>('pick_model_file', { kind: 'acoustic' });
-      if (path) { dependencyHubertSource = path; modelDependencyStatus = { ...(modelDependencyStatus as ModelDependencyStatus), message: 'HuBERT selected; choose RMVPE or download the remaining dependency' }; render(); }
-      return snapshot;
-    }, 'pick-hubert-dependency');
-  });
-  on(byId<HTMLButtonElement>('pickRmvpeDependency'), 'click', () => {
-    runAction(async () => {
-      const path = await call<string | null>('pick_model_file', { kind: 'acoustic' });
-      if (path) { dependencyRmvpeSource = path; modelDependencyStatus = { ...(modelDependencyStatus as ModelDependencyStatus), message: 'RMVPE selected; choose HuBERT or continue' }; render(); }
-      return snapshot;
-    }, 'pick-rmvpe-dependency');
-  });
+  for (const kind of ['HuBERT', 'RMVPE'] as const) {
+    const hubert = kind === 'HuBERT';
+    on(byId<HTMLButtonElement>(hubert ? 'pickHubertDependency' : 'pickRmvpeDependency'), 'click', () =>
+      runAction(async () => {
+        const inspection = dependencyInspectionSequence;
+        const model = modelSelectionPath();
+        const path = await call<string | null>('pick_model_file', { kind: 'acoustic' });
+        if (path && modelDependencyStatus && inspection === dependencyInspectionSequence && samePath(model, modelSelectionPath())) {
+          if (hubert) dependencyHubertSource = path;
+          else dependencyRmvpeSource = path;
+          modelDependencyStatus = {
+            ...modelDependencyStatus,
+            message: hubert ? 'HuBERT selected; choose RMVPE or download the remaining dependency' : 'RMVPE selected; choose HuBERT or continue',
+          };
+          render();
+        }
+        return snapshot;
+      }, hubert ? 'pick-hubert-dependency' : 'pick-rmvpe-dependency'));
+  }
   on(byId<HTMLButtonElement>('cancelModelDependencies'), 'click', () => runAction(async () => {
     if (!modelDependencyStatus?.jobId) return snapshot;
     modelDependencyStatus = await call<ModelDependencyStatus>('cancel_model_dependency_install', { jobId: modelDependencyStatus.jobId });
@@ -1016,46 +921,27 @@ function wireHandlers(): void {
   on(byId<HTMLInputElement>('modelPath'), 'keydown', (event) => {
     if (event.key === 'Enter') byId<HTMLButtonElement>('load')?.click();
   });
-  on(byId<HTMLButtonElement>('browseModels'), 'click', () =>
-    runAction(async () => {
-      const directory = await call<string | null>('pick_model_directory');
-      if (!directory) return undefined;
-      const directoryInput = activeSection === 'settings'
-        ? byId<HTMLInputElement>('settings-modelDirectory')
-        : byId<HTMLInputElement>('modelDirectory');
-      if (directoryInput) directoryInput.value = directory;
-      modelCatalog = await call<ModelCatalog>('list_models', { path: directory });
-      setDraftConfig(readConfigForm());
-      return undefined;
-    }, 'browse-models'));
-  on(byId<HTMLButtonElement>('settingsBrowseModels'), 'click', () =>
-    runAction(async () => {
-      const directory = await call<string | null>('pick_model_directory');
-      if (!directory) return undefined;
-      const directoryInput = byId<HTMLInputElement>('settings-modelDirectory');
-      if (directoryInput) directoryInput.value = directory;
-      modelCatalog = await call<ModelCatalog>('list_models', { path: directory });
-      setDraftConfig(readConfigForm());
-      return undefined;
-    }, 'settings-browse-models'));
-  on(byId<HTMLButtonElement>('scanModels'), 'click', () =>
-    runAction(async () => {
-      const directory = (activeSection === 'settings'
-        ? byId<HTMLInputElement>('settings-modelDirectory')
-        : byId<HTMLInputElement>('modelDirectory'))?.value.trim();
-      if (!directory) throw new Error('Model library folder is required');
-      modelCatalog = await call<ModelCatalog>('list_models', { path: directory });
-      setDraftConfig({ ...(draftConfig ?? snapshot?.config ?? defaultConfig()), modelDirectory: directory });
-      return undefined;
-    }, 'scan-models'));
-  on(byId<HTMLButtonElement>('settingsScanModels'), 'click', () =>
-    runAction(async () => {
-      const directory = byId<HTMLInputElement>('settings-modelDirectory')?.value.trim();
-      if (!directory) throw new Error('Model library folder is required');
-      modelCatalog = await call<ModelCatalog>('list_models', { path: directory });
-      setDraftConfig({ ...(draftConfig ?? snapshot?.config ?? defaultConfig()), modelDirectory: directory });
-      return undefined;
-    }, 'settings-scan-models'));
+  for (const settings of [false, true]) {
+    const directoryField = () => byId<HTMLInputElement>(
+      settings || activeSection === 'settings' ? 'settings-modelDirectory' : 'modelDirectory',
+    );
+    on(byId<HTMLButtonElement>(settings ? 'settingsBrowseModels' : 'browseModels'), 'click', () =>
+      runAction(async () => {
+        const directory = await call<string | null>('pick_model_directory');
+        if (!directory) return;
+        const input = directoryField();
+        if (input) input.value = directory;
+        modelCatalog = await call<ModelCatalog>('list_models', { path: directory });
+        setDraftConfig(readConfigForm());
+      }, settings ? 'settings-browse-models' : 'browse-models'));
+    on(byId<HTMLButtonElement>(settings ? 'settingsScanModels' : 'scanModels'), 'click', () =>
+      runAction(async () => {
+        const directory = directoryField()?.value.trim();
+        if (!directory) throw new Error('Model library folder is required');
+        modelCatalog = await call<ModelCatalog>('list_models', { path: directory });
+        setDraftConfig({ ...(draftConfig ?? snapshot?.config ?? defaultConfig()), modelDirectory: directory });
+      }, settings ? 'settings-scan-models' : 'scan-models'));
+  }
   document.querySelectorAll<HTMLButtonElement>('[data-model-path]').forEach((item) =>
     on(item, 'click', () => {
       const path = item.dataset.modelPath;
@@ -1529,7 +1415,10 @@ if (runningInTauri()) {
   });
   void listen<string>('vocal-fast://open-route', (event) => {
     if (event.payload === 'settings' || event.payload === 'diagnostics') {
-      void openAuxiliaryWindow(event.payload);
+      void openAuxiliaryWindow(event.payload, (error) => {
+        localError = error;
+        render();
+      });
     } else if (isWorkspaceRoute(event.payload)) {
       navigateTo(event.payload as ViewRoute);
     }

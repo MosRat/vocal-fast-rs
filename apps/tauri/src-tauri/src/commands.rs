@@ -58,7 +58,7 @@ pub async fn list_processing_backends() -> GuiResult<vocal_runtime::ProcessingBa
 #[tauri::command]
 pub async fn list_audio_devices(
     state: State<'_, AppState>,
-) -> GuiResult<crate::audio::AudioDeviceCatalog> {
+) -> GuiResult<vocal_runtime::audio_host::AudioDeviceCatalog> {
     run_blocking(state.inner().clone(), |state| state.list_audio_devices()).await
 }
 
@@ -93,10 +93,10 @@ pub async fn pick_model_directory() -> GuiResult<Option<String>> {
     tauri::async_runtime::spawn_blocking(|| {
         #[cfg(windows)]
         {
-            return Ok(rfd::FileDialog::new()
+            Ok(rfd::FileDialog::new()
                 .set_title("Choose model library")
                 .pick_folder()
-                .map(|path| path.to_string_lossy().into_owned()));
+                .map(|path| path.to_string_lossy().into_owned()))
         }
         #[cfg(not(windows))]
         {
@@ -222,35 +222,39 @@ pub async fn process_block(
     .await
 }
 
-/// Open the native WebView inspector on an explicit user action.
-///
-/// DevTools are enabled in the Tauri feature set, but no browser shortcut or
-/// context menu is exposed by the frontend. Keeping this behind a command
-/// makes the escape hatch available to diagnostics and automation without
-/// making it part of the normal window interaction model.
+/// Open the debug build's native WebView inspector on an explicit user action.
 #[tauri::command]
-pub fn open_devtools(window: WebviewWindow) -> GuiResult<()> {
-    harden_webview_impl(&window)?;
-    window.open_devtools();
-    Ok(())
+pub async fn open_devtools(window: WebviewWindow) -> GuiResult<()> {
+    #[cfg(debug_assertions)]
+    {
+        harden_webview_impl(&window).await?;
+        window.open_devtools();
+        Ok(())
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = window;
+        Err(crate::error::GuiError::InvalidState {
+            state: "release_build".into(),
+            action: "open_devtools".into(),
+        })
+    }
 }
 
 /// Disable browser-owned context menus and accelerator keys while keeping the
 /// WebView inspector enabled for the explicit diagnostics command.
 #[tauri::command]
-pub fn harden_webview(window: WebviewWindow) -> GuiResult<()> {
-    harden_webview_impl(&window)
+pub async fn harden_webview(window: WebviewWindow) -> GuiResult<()> {
+    harden_webview_impl(&window).await
 }
 
-fn harden_webview_impl(window: &WebviewWindow) -> GuiResult<()> {
+async fn harden_webview_impl(window: &WebviewWindow) -> GuiResult<()> {
     #[cfg(windows)]
     {
-        use std::sync::{Arc, Mutex};
         use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
         use windows_core::Interface;
 
-        let failure = Arc::new(Mutex::new(None::<String>));
-        let failure_in_callback = failure.clone();
+        let (completed, mut completion) = tauri::async_runtime::channel(1);
         window.with_webview(move |webview| {
             let result = (|| -> Result<(), String> {
                 let core = unsafe { webview.controller().CoreWebView2() }
@@ -269,18 +273,24 @@ fn harden_webview_impl(window: &WebviewWindow) -> GuiResult<()> {
                 }
                 Ok(())
             })();
-            if let Err(error) = result {
-                if let Ok(mut slot) = failure_in_callback.lock() {
-                    *slot = Some(error);
-                }
-            }
+            let _ = completed.try_send(result);
         })?;
-        if let Some(error) = failure.lock().ok().and_then(|mut slot| slot.take()) {
-            return Err(crate::error::GuiError::Internal(format!(
-                "failed to configure WebView2 interaction policy: {error}"
-            )));
-        }
+        completion
+            .recv()
+            .await
+            .ok_or_else(|| {
+                crate::error::GuiError::Internal(
+                    "WebView2 closed before configuration completed".into(),
+                )
+            })?
+            .map_err(|error| {
+                crate::error::GuiError::Internal(format!(
+                    "failed to configure WebView2 interaction policy: {error}"
+                ))
+            })?;
     }
+    #[cfg(not(windows))]
+    let _ = window;
     Ok(())
 }
 

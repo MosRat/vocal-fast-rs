@@ -26,7 +26,6 @@
         "focus": true,
         "shadow": true,
         "noRedirectionBitmap": true,
-        "devtools": true,
         "zoomHotkeysEnabled": false,
         "visible": false,
         "decorations": false
@@ -54,7 +53,7 @@
         "visible": true
       }
     ],
-    "security": { "csp": null, "capabilities": ["default"] }
+    "security": { "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'", "devCsp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420 ws://127.0.0.1:1420", "capabilities": ["default"] }
   },
   "bundle": { "active": false }
 }

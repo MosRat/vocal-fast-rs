@@ -1,5 +1,4 @@
 mod audio;
-mod audio_error;
 mod audio_telemetry;
 mod commands;
 mod config;

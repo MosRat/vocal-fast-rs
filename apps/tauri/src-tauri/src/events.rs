@@ -29,7 +29,7 @@ pub enum BackendEvent {
     },
     Snapshot {
         sequence: u64,
-        payload: UiSnapshot,
+        payload: Box<UiSnapshot>,
     },
     Error {
         sequence: u64,
@@ -72,7 +72,7 @@ impl BackendEvent {
     pub fn snapshot(payload: UiSnapshot) -> Self {
         Self::Snapshot {
             sequence: 0,
-            payload,
+            payload: Box::new(payload),
         }
     }
 
@@ -102,7 +102,7 @@ pub struct ErrorReport {
     pub message: String,
     pub recoverable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<crate::audio_error::AudioStartError>,
+    pub details: Option<vocal_runtime::audio_host::AudioStartError>,
 }
 
 impl ErrorReport {

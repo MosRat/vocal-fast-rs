@@ -1,8 +1,7 @@
-﻿//! Presentation adapter: Windows endpoints stay in the existing audio catalog;
+//! Presentation adapter: Windows endpoints stay in the existing audio catalog;
 //! external mixer configuration belongs to vocal-routing and is shared by all
 //! inference backends. Backend revisions guard endpoint selection transactions.
 use crate::{
-    audio::AudioDeviceCatalog,
     error::{GuiError, GuiResult},
     state::{AppState, UiSnapshot},
 };
@@ -12,6 +11,7 @@ use vocal_routing::{
     EndpointRole, RouteSelection, RoutingHelp, RoutingManager, RoutingPlan, RoutingRequest,
     RoutingStatus, SelectionChange, endpoint_role,
 };
+use vocal_runtime::audio_host::AudioDeviceCatalog;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -265,7 +265,7 @@ pub async fn routing_open_help(app: tauri::AppHandle, help: RoutingHelp) -> GuiR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::AudioDeviceInfo;
+    use vocal_runtime::audio_host::AudioDeviceInfo;
 
     fn device(id: &str, name: &str, input: bool, output: bool) -> AudioDeviceInfo {
         AudioDeviceInfo {

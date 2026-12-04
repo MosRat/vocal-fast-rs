@@ -1,7 +1,9 @@
 //! Build-time deployment helpers for the Windows TensorRT-RTX runtime.
 
 use std::{
+    collections::BTreeMap,
     env, fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
@@ -27,43 +29,60 @@ pub fn enabled() -> bool {
 }
 
 pub fn deploy(tensorrt_root: &Path, cuda_root: &Path, out_dir: &Path) {
-    let destination = env::var_os("VOCAL_TRT_DLL_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| profile_output_dir(out_dir));
-    if let Err(error) = fs::create_dir_all(&destination) {
-        panic!(
-            "failed to create TensorRT DLL deployment directory {}: {error}",
-            destination.display()
-        );
-    }
-
-    let trt_bin = tensorrt_root.join("bin");
+    let profile = profile_output_dir(out_dir);
+    let destinations = match env::var_os("VOCAL_TRT_DLL_DIR") {
+        Some(directory) => vec![PathBuf::from(directory)],
+        None => vec![
+            profile.clone(),
+            profile.join("deps"),
+            profile.join("examples"),
+        ],
+    };
+    let cuda_dirs = [cuda_root.join("bin/x64"), cuda_root.join("bin")];
+    let mut libraries = BTreeMap::new();
     for name in TRT_DLLS {
-        copy_required(&trt_bin.join(name), &destination);
+        libraries.insert((*name).to_owned(), tensorrt_root.join("bin").join(name));
     }
-
-    let cuda_bin = cuda_root.join("bin").join("x64");
     for pattern in CUDA_DLL_PATTERNS {
-        for source in matching_dlls(&cuda_bin, pattern) {
-            copy_optional(&source, &destination);
+        for directory in &cuda_dirs {
+            for source in matching_dlls(directory, pattern) {
+                let name = source
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                libraries.entry(name).or_insert(source);
+            }
+        }
+    }
+    for destination in &destinations {
+        fs::create_dir_all(destination).expect("create native runtime directory");
+    }
+    for source in libraries.values() {
+        println!("cargo:rerun-if-changed={}", source.display());
+        for directory in &destinations {
+            copy_runtime(source, directory).unwrap_or_else(|error| {
+                panic!(
+                    "failed to deploy {} to {}: {error}",
+                    source.display(),
+                    directory.display()
+                )
+            });
         }
     }
     println!(
         "cargo:warning=TensorRT runtime DLLs deployed to {}",
-        destination.display()
+        destinations[0].display()
     );
 }
 
 fn profile_output_dir(out_dir: &Path) -> PathBuf {
-    let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".into());
     out_dir
         .ancestors()
-        .find(|path| {
-            path.file_name()
-                .is_some_and(|name| name == profile.as_str())
-        })
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| out_dir.to_path_buf())
+        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "build"))
+        .and_then(std::path::Path::parent)
+        .expect("OUT_DIR should be under the Cargo profile's build directory")
+        .to_owned()
 }
 
 fn matching_dlls(directory: &Path, pattern: &str) -> Vec<PathBuf> {
@@ -93,32 +112,32 @@ fn matching_dlls(directory: &Path, pattern: &str) -> Vec<PathBuf> {
     matches
 }
 
-fn copy_required(source: &Path, destination: &Path) {
-    if !source.is_file() {
-        panic!(
-            "required TensorRT runtime DLL is missing: {}",
-            source.display()
-        );
+fn copy_runtime(source: &Path, directory: &Path) -> io::Result<()> {
+    let target = directory.join(source.file_name().expect("runtime DLL file name"));
+    let mut input = fs::File::open(source)?;
+    if let Ok(mut existing) = fs::File::open(&target)
+        && input.metadata()?.len() == existing.metadata()?.len()
+    {
+        // An SDK update can replace a DLL with a different binary of the same size.
+        let mut left = vec![0u8; 256 * 1024];
+        let mut right = vec![0u8; left.len()];
+        loop {
+            let read = input.read(&mut left)?;
+            if read == 0 {
+                return Ok(());
+            }
+            existing.read_exact(&mut right[..read])?;
+            if left[..read] != right[..read] {
+                break;
+            }
+        }
     }
-    copy_optional(source, destination);
-}
-
-fn copy_optional(source: &Path, destination: &Path) {
-    let target = destination.join(source.file_name().expect("DLL has a file name"));
-    let source_size = fs::metadata(source)
-        .unwrap_or_else(|error| panic!("failed to stat source DLL {}: {error}", source.display()))
-        .len();
-    let should_copy = fs::metadata(&target)
-        .map(|metadata| metadata.len() != source_size)
-        .unwrap_or(true);
-    if !should_copy {
-        return;
+    // A same-directory rename publishes the entire file at once even if a
+    // parallel Cargo build reads it or a previous deployment was interrupted.
+    let temp = target.with_extension(format!("{}.tmp", std::process::id()));
+    let result = fs::copy(source, &temp).and_then(|_| fs::rename(&temp, &target));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    if let Err(error) = fs::copy(source, &target) {
-        panic!(
-            "failed to copy TensorRT runtime DLL {} -> {}: {error}",
-            source.display(),
-            target.display()
-        );
-    }
+    result
 }

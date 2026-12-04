@@ -18,7 +18,7 @@ unsafe impl Send for DeviceHandle {}
 unsafe impl Sync for DeviceHandle {}
 impl Drop for DeviceHandle {
     fn drop(&mut self) {
-        #[cfg(windows)]
+        #[cfg(directml_native)]
         unsafe {
             ffi::vdml_device_free(self.raw)
         }
@@ -53,7 +53,7 @@ impl DirectMlDevice {
         id: Option<&str>,
         debug: bool,
     ) -> Result<Self, DirectMlError> {
-        #[cfg(windows)]
+        #[cfg(directml_native)]
         {
             let (mut raw, mut error) = (ptr::null_mut(), ptr::null_mut());
             let id = id.map(CString::new).transpose().map_err(|_| {
@@ -82,7 +82,7 @@ impl DirectMlDevice {
                 ExecutionConfig::default(),
             ))
         }
-        #[cfg(not(windows))]
+        #[cfg(not(directml_native))]
         {
             let _ = (adapter, id, debug);
             Err(DirectMlError::Runtime("DirectML requires Windows".into()))
@@ -101,7 +101,7 @@ impl DirectMlDevice {
     }
     pub(crate) fn compile(&self, g: &GraphBuilder) -> Result<DirectMlGraph, DirectMlError> {
         self.1.validate()?;
-        #[cfg(windows)]
+        #[cfg(directml_native)]
         {
             let _guard = self
                 .0
@@ -219,7 +219,7 @@ impl DirectMlDevice {
             tracing::info!(resources = ?graph.memory(), "DirectML graph resource budget");
             Ok(graph)
         }
-        #[cfg(not(windows))]
+        #[cfg(not(directml_native))]
         {
             let _ = g;
             Err(DirectMlError::Runtime("DirectML requires Windows".into()))
@@ -330,7 +330,7 @@ impl GraphOutput {
 impl DirectMlGraph {
     pub fn memory(&self) -> GraphMemory {
         let mut memory = GraphMemory::default();
-        #[cfg(windows)]
+        #[cfg(directml_native)]
         unsafe {
             ffi::vdml_graph_memory(self.raw, &mut memory);
         }
@@ -338,7 +338,7 @@ impl DirectMlGraph {
     }
     /// Clear GPU history without recompiling the graph or changing its weights.
     pub fn reset_states(&mut self) -> Result<(), DirectMlError> {
-        #[cfg(windows)]
+        #[cfg(directml_native)]
         {
             let _guard = self
                 .device
@@ -352,7 +352,7 @@ impl DirectMlGraph {
                 error,
             )
         }
-        #[cfg(not(windows))]
+        #[cfg(not(directml_native))]
         Err(DirectMlError::Runtime("DirectML requires Windows".into()))
     }
     pub fn input_names(&self) -> impl Iterator<Item = &str> {
@@ -431,7 +431,7 @@ impl DirectMlGraph {
         }
         let mut timings = GpuTimings::default();
         let started = Instant::now();
-        #[cfg(windows)]
+        #[cfg(directml_native)]
         {
             let _guard = self
                 .device
@@ -455,7 +455,7 @@ impl DirectMlGraph {
                 error,
             )?;
         }
-        #[cfg(not(windows))]
+        #[cfg(not(directml_native))]
         {
             return Err(DirectMlError::Runtime("DirectML requires Windows".into()));
         }
@@ -464,13 +464,13 @@ impl DirectMlGraph {
 }
 impl Drop for DirectMlGraph {
     fn drop(&mut self) {
-        #[cfg(windows)]
+        #[cfg(directml_native)]
         unsafe {
             ffi::vdml_graph_free(self.raw)
         }
     }
 }
-#[cfg(windows)]
+#[cfg(directml_native)]
 pub(crate) fn check(code: i32, error: *mut c_char) -> Result<(), DirectMlError> {
     if code == 0 {
         return Ok(());
@@ -487,11 +487,11 @@ pub(crate) fn check(code: i32, error: *mut c_char) -> Result<(), DirectMlError> 
     Err(DirectMlError::Runtime(message))
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, directml_native))]
 #[path = "runtime_tests.rs"]
 mod optimization_tests;
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, directml_native))]
 mod tests {
     use super::*;
     use crate::Precision;

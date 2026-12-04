@@ -34,7 +34,7 @@ name = "trt_context_memory_probe"
 required-features = ["tensorrt-rtx"]
 
 [dependencies]
-vocal-cpu = { path = "../vocal-cpu", optional = true }
+vocal-cpu = { path = "../vocal-cpu", features = ["native"], optional = true }
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -44,8 +44,8 @@ vocal-engine.workspace = true
 vocal-model.workspace = true
 vocal-runtime.workspace = true
 vocal-types.workspace = true
-vocal-tensorrt = { path = "../vocal-tensorrt", optional = true }
-vocal-directml = { path = "../vocal-directml", optional = true }
+vocal-tensorrt = { path = "../vocal-tensorrt", optional = true, features = ["native"] }
+vocal-directml = { path = "../vocal-directml", optional = true, features = ["native"] }
 
 [target.'cfg(windows)'.dependencies]
 mimalloc = { workspace = true, features = ["win_direct_tls"] }

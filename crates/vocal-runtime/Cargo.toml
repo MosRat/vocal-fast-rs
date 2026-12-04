@@ -22,8 +22,8 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 sha2 = "0.10"
 fs2 = "0.4"
 zip = { version = "8", default-features = false, features = ["deflate"] }
-vocal-tensorrt = { path = "../vocal-tensorrt", optional = true }
-vocal-directml = { path = "../vocal-directml", optional = true }
+vocal-tensorrt = { path = "../vocal-tensorrt", optional = true, features = ["native"] }
+vocal-directml = { path = "../vocal-directml", optional = true, features = ["native"] }
 
 [target.'cfg(windows)'.dependencies]
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }

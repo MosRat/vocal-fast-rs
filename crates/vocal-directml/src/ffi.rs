@@ -49,7 +49,7 @@ pub struct AdapterDesc {
     pub software: u32,
 }
 
-#[cfg(windows)]
+#[cfg(directml_native)]
 unsafe extern "C" {
     pub fn vdml_adapters_enumerate(out: *mut *mut c_void, error: *mut *mut c_char) -> i32;
     pub fn vdml_adapters_len(adapters: *const c_void) -> usize;

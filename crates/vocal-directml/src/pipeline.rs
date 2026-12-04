@@ -190,7 +190,7 @@ impl DirectMlPipeline {
         // hundreds of MiB on an otherwise idle control thread. Return those
         // pages before the driver allocates its compiled operator resources.
         // This construction boundary is never part of inference replay.
-        #[cfg(windows)]
+        #[cfg(directml_native)]
         unsafe {
             libmimalloc_sys::mi_collect(true);
         }

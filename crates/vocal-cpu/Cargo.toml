@@ -4,15 +4,78 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+native = ["dep:vocal-graph", "dep:vocal-model", "dep:vocal-types", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:tracing", "dep:rustfft"]
+
 [dependencies]
-vocal-graph = { path = "../vocal-graph" }
-vocal-model.workspace = true
-vocal-types.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
-rustfft = "6.4"
+vocal-graph = { path = "../vocal-graph", optional = true }
+vocal-model = { workspace = true, optional = true }
+vocal-types = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+rustfft = { version = "6.4", optional = true }
 
 [build-dependencies]
 cc = "1.2"
+
+[[example]]
+name = "attention_benchmark"
+required-features = ["native"]
+
+[[example]]
+name = "benchmark"
+required-features = ["native"]
+
+[[example]]
+name = "convolution_benchmark"
+required-features = ["native"]
+
+[[example]]
+name = "export_operator_cases"
+required-features = ["native"]
+
+[[example]]
+name = "linear_benchmark"
+required-features = ["native"]
+
+[[example]]
+name = "quantization_benchmark"
+required-features = ["native"]
+
+[[test]]
+name = "attention"
+required-features = ["native"]
+
+[[test]]
+name = "convolution"
+required-features = ["native"]
+
+[[test]]
+name = "linear"
+required-features = ["native"]
+
+[[test]]
+name = "memory"
+required-features = ["native"]
+
+[[test]]
+name = "native_migration"
+required-features = ["native"]
+
+[[test]]
+name = "operators"
+required-features = ["native"]
+
+[[test]]
+name = "quantization"
+required-features = ["native"]
+
+[[test]]
+name = "residual_shared"
+required-features = ["native"]
+
+[[test]]
+name = "tensor_io"
+required-features = ["native"]

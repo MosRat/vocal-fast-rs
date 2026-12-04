@@ -20,7 +20,7 @@ pub struct DirectMlAdapter {
 /// Returns DXGI's high-performance order, including unsupported adapters so
 /// controllers can explain why a listed device cannot be selected.
 pub fn enumerate_adapters() -> Result<Vec<DirectMlAdapter>, DirectMlError> {
-    #[cfg(windows)]
+    #[cfg(directml_native)]
     {
         use crate::{ffi, runtime::check};
         use std::{
@@ -62,11 +62,13 @@ pub fn enumerate_adapters() -> Result<Vec<DirectMlAdapter>, DirectMlError> {
         }
         Ok(result)
     }
-    #[cfg(not(windows))]
-    Err(DirectMlError::Runtime("DirectML requires Windows".into()))
+    #[cfg(not(directml_native))]
+    Err(DirectMlError::Runtime(
+        "DirectML execution requires Windows and the native feature".into(),
+    ))
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, directml_native))]
 mod tests {
     use super::*;
     use crate::DirectMlDevice;

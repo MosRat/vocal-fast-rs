@@ -1,10 +1,16 @@
 use std::{env, path::PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-check-cfg=cfg(directml_native)");
+    if env::var_os("CARGO_FEATURE_NATIVE").is_none() {
+        return;
+    }
     println!("cargo:rerun-if-env-changed=DIRECTML_ROOT");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    println!("cargo:rustc-cfg=directml_native");
     assert_eq!(
         env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
         Ok("x86_64"),
@@ -20,6 +26,9 @@ fn main() {
         root.join("include/DirectMLX.h").is_file(),
         "DirectML SDK missing: run scripts/setup-directml.ps1 or set DIRECTML_ROOT"
     );
+    for input in ["include", "bin/x64-win"] {
+        println!("cargo:rerun-if-changed={}", root.join(input).display());
+    }
     let files = [
         "native/device.cpp",
         "native/bindings.cpp",
@@ -52,7 +61,11 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib={lib}");
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let profile = out.ancestors().nth(3).expect("cargo profile directory");
+    let profile = out
+        .ancestors()
+        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "build"))
+        .and_then(std::path::Path::parent)
+        .expect("OUT_DIR should be under the Cargo profile's build directory");
     for dest in [
         profile.to_owned(),
         profile.join("deps"),

@@ -1,6 +1,10 @@
 use std::{env, path::PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    if env::var_os("CARGO_FEATURE_NATIVE").is_none() {
+        return;
+    }
     for name in ["VOCAL_CPU_ONEDNN_ROOT", "ONEDNN_ROOT", "LOCALAPPDATA"] {
         println!("cargo:rerun-if-env-changed={name}");
     }
@@ -20,13 +24,9 @@ fn main() {
     );
     // An SDK can be rebuilt in place. Refresh the ABI build and deployed DLL
     // when its configuration or library changes, even at the same SDK path.
-    for relative in [
-        "include/oneapi/dnnl/dnnl_config.h",
-        "lib/dnnl.lib",
-        "bin/dnnl.dll",
-    ] {
+    for relative in ["include", "lib", "lib/dnnl.lib", "bin/dnnl.dll"] {
         let path = root.join(relative);
-        if path.is_file() {
+        if path.exists() {
             println!("cargo:rerun-if-changed={}", path.display());
         }
     }
@@ -109,7 +109,11 @@ fn main() {
             source.display()
         );
         let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-        let profile = out.ancestors().nth(3).unwrap();
+        let profile = out
+            .ancestors()
+            .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "build"))
+            .and_then(std::path::Path::parent)
+            .expect("OUT_DIR should be under the Cargo profile's build directory");
         for dir in [
             profile.to_owned(),
             profile.join("deps"),
@@ -126,9 +130,7 @@ fn main() {
             if dest.exists() {
                 std::fs::remove_file(&dest).unwrap();
             }
-            std::fs::hard_link(&source, &dest)
-                .or_else(|_| std::fs::copy(&source, &dest).map(|_| ()))
-                .unwrap();
+            std::fs::copy(&source, &dest).unwrap();
             if let Ok(modified) = source_meta.modified() {
                 std::fs::File::options()
                     .write(true)

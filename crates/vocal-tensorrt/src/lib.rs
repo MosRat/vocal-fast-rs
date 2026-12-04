@@ -1,3 +1,4 @@
+#![cfg(feature = "native")]
 //! TensorRT-RTX integration for the VFRM RVC graph.
 //!
 //! Public modules are organized by responsibility:

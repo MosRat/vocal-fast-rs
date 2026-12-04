@@ -29,7 +29,7 @@ tauri = { version = "2", features = ["tray-icon", "devtools"] }
 vocal-engine = { path = "../../../crates/vocal-engine" }
 vocal-model = { path = "../../../crates/vocal-model" }
 vocal-runtime = { path = "../../../crates/vocal-runtime" }
-vocal-tensorrt = { path = "../../../crates/vocal-tensorrt", optional = true }
+vocal-tensorrt = { path = "../../../crates/vocal-tensorrt", optional = true, features = ["native"] }
 vocal-audio = { path = "../../../crates/vocal-audio", features = ["cpal-backend", "wasapi-backend"] }
 vocal-routing = { path = "../../../crates/vocal-routing" }
 cpal = "0.18"

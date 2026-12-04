@@ -101,6 +101,53 @@ pub struct Node {
     pub data: Vec<u8>,
     pub name: String,
 }
+/// Descriptor shared by the CPU and DirectML native bridges.
+/// The source node owns all pointed-to buffers through the compile call.
+#[repr(C)]
+pub struct NativeNode {
+    pub op: u32,
+    pub dtype: u32,
+    pub rank: u32,
+    pub shape: [u32; 8],
+    pub inputs: *const u32,
+    pub input_count: usize,
+    pub attrs: *const i32,
+    pub attr_count: usize,
+    pub values: [f32; 4],
+    pub data: *const u8,
+    pub data_bytes: usize,
+}
+impl TryFrom<&Node> for NativeNode {
+    type Error = crate::GraphError;
+
+    fn try_from(node: &Node) -> Result<Self, Self::Error> {
+        let dims = &node.tensor.shape;
+        let mut shape = [1; 8];
+        if dims.len() > shape.len() {
+            return Err(crate::GraphError::Graph(
+                "tensor rank exceeds native descriptor capacity".into(),
+            ));
+        }
+        for (dst, &src) in shape.iter_mut().zip(dims) {
+            *dst = u32::try_from(src)
+                .map_err(|_| crate::GraphError::Graph("tensor dimension exceeds u32".into()))?;
+        }
+        Ok(Self {
+            op: node.op as u32,
+            dtype: node.tensor.dtype as u32,
+            rank: dims.len() as u32,
+            shape,
+            inputs: node.inputs.as_ptr(),
+            input_count: node.inputs.len(),
+            attrs: node.attrs.as_ptr(),
+            attr_count: node.attrs.len(),
+            values: node.values,
+            data: node.data.as_ptr(),
+            data_bytes: node.data.len(),
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct GraphBuilder {
     pub nodes: RefCell<Vec<Node>>,
@@ -559,18 +606,24 @@ pub fn weight_f32(package: &ModelPackage, name: &str) -> Result<Vec<f32>, GraphE
     match t.dtype {
         TensorDType::F32 => Ok(t
             .data
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect()),
         TensorDType::F16 => Ok(t
             .data
-            .chunks_exact(2)
-            .map(|b| half::f16::from_bits(u16::from_le_bytes(b.try_into().unwrap())).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| half::f16::from_bits(u16::from_le_bytes(*b)).to_f32())
             .collect()),
         TensorDType::BF16 => Ok(t
             .data
-            .chunks_exact(2)
-            .map(|b| half::bf16::from_bits(u16::from_le_bytes(b.try_into().unwrap())).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| half::bf16::from_bits(u16::from_le_bytes(*b)).to_f32())
             .collect()),
         _ => Err(GraphError::Graph(format!("non-floating weight {name}"))),
     }

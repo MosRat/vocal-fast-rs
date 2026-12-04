@@ -40,7 +40,7 @@ try {
     } elseif ($Cpu) {
         $workspaceArgs += @("--features", "vocal-fast/cpu-graph")
     }
-    Invoke-Checked cargo (@("clippy", "--all-targets") + $workspaceArgs + @("--locked"))
+    Invoke-Checked cargo (@("clippy", "--all-targets") + $workspaceArgs + @("--locked", "--", "-D", "warnings"))
     Invoke-Checked cargo (@("check") + $workspaceArgs + @("--locked"))
     Invoke-Checked cargo (@("test") + $workspaceArgs + @("--locked"))
 
@@ -59,6 +59,7 @@ try {
             Invoke-Checked npm.cmd @("ci")
         }
         Invoke-Checked cargo @("fmt", "--manifest-path", "src-tauri/Cargo.toml", "--", "--check")
+        Invoke-Checked cargo @("clippy", "--manifest-path", "src-tauri/Cargo.toml", "--all-targets", "--no-default-features", "--locked", "--", "-D", "warnings")
         Invoke-Checked npm.cmd @("run", "lint")
         Invoke-Checked npm.cmd @("test")
         Invoke-Checked npm.cmd @("run", "build")

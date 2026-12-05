@@ -56,7 +56,7 @@ pub(crate) fn create(
     })?;
     let (sources, manifest) = DirectMlSources::prepare_bundle(
         path,
-        DirectMlSources::default_cache_root(),
+        crate::DataPaths::resolve().directml_cache_dir(),
         DirectMlConfig {
             adapter_id: Some(adapter.id.clone()),
             ..DirectMlConfig::realtime_44960()

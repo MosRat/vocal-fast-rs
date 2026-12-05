@@ -18,6 +18,7 @@ mod directml;
 mod error;
 mod memory;
 pub mod model_library;
+pub mod paths;
 mod state;
 
 pub use capabilities::{
@@ -29,6 +30,7 @@ pub use config::{
     RuntimeBackend, RuntimeConfig, TensorRtPipelineConfig, classify_config_change,
 };
 pub use error::{RuntimeError, RuntimeResult};
+pub use paths::{DataPaths, VOCAL_DATA_DIR_ENV};
 pub use state::{
     ModelCatalog, ModelCatalogEntry, ModelCatalogIssue, ModelSummary, RuntimeContext,
     RuntimeEngineStatus, RuntimeErrorInfo, RuntimeMetrics, RuntimeSnapshot,

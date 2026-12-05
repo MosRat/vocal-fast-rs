@@ -11,7 +11,7 @@ pub(crate) fn create(
     })?;
     let sources = vocal_engine::offline::OfflineModelSources::from_bundle(
         model_path,
-        vocal_engine::offline::OfflineModelSources::default_cache_root(),
+        crate::DataPaths::resolve().cpu_cache_dir(),
     )?;
     tracing::info!(
         threads = config.cpu.resolved_threads(),

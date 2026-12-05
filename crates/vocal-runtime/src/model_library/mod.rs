@@ -137,11 +137,7 @@ pub struct ModelImportStatus {
 }
 
 pub fn default_library_directory() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".local/share")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("vocal-fast/model-library")
+    crate::DataPaths::resolve().model_library_dir()
 }
 
 pub(crate) fn validate_relative(path: &str) -> LibraryResult<()> {

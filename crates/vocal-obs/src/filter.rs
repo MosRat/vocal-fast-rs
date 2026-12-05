@@ -5,12 +5,13 @@
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::core_loader::with_core;
+use crate::core_loader::{LoadedCore, acquire_core, with_core};
 use crate::obs_ffi::{
     LOG_WARNING, MAX_AV_PLANES, OBS_COMBO_FORMAT_STRING, OBS_COMBO_TYPE_LIST, OBS_PATH_FILE,
     OBS_SOURCE_AUDIO, OBS_SOURCE_TYPE_FILTER, OBS_TEXT_INFO, ObsAudioData, ObsSourceInfo,
@@ -22,9 +23,7 @@ use crate::obs_ffi::{
     obs_properties_add_text, obs_properties_create, obs_property_list_add_string,
     obs_property_set_long_description, obs_register_source_s, read_cstr,
 };
-use crate::vf_abi::{
-    VfConversionControls, VfCoreApi, VfProcessReport, VfSession, VfSessionStatus, VfStatus,
-};
+use crate::vf_abi::{VfConversionControls, VfProcessReport, VfSession, VfSessionStatus, VfStatus};
 
 const MODEL_CUSTOM_SENTINEL: &str = "__custom__";
 
@@ -73,7 +72,10 @@ struct StatusJsonLite {
 }
 
 struct FilterInstance {
-    api: Option<VfCoreApi>,
+    // Field order: keep `_core` alive until after `filter_destroy` calls
+    // `session_destroy` (OBS may invoke `obs_module_unload` before destroying
+    // lingering private/active sources during `obs_shutdown`).
+    core: Option<Arc<LoadedCore>>,
     session: *mut VfSession,
     sample_rate: u32,
     channels: u16,
@@ -362,12 +364,12 @@ unsafe extern "C" fn filter_create(settings: *mut c_void, _source: *mut c_void) 
             }
         };
 
-        let (api, session) = with_core(|res| match res {
-            Ok((api, core)) => {
+        let (core, session) = match acquire_core() {
+            Ok(loaded) => {
                 let mut session: *mut VfSession = ptr::null_mut();
-                let rc = (api.session_create)(core, &mut session);
+                let rc = (loaded.api.session_create)(loaded.core, &mut session);
                 if rc == VfStatus::Ok && !session.is_null() {
-                    (Some(*api), session)
+                    (Some(loaded), session)
                 } else {
                     obs_log(
                         LOG_WARNING,
@@ -377,10 +379,10 @@ unsafe extern "C" fn filter_create(settings: *mut c_void, _source: *mut c_void) 
                 }
             }
             Err(_) => (None, ptr::null_mut()),
-        });
+        };
 
         let instance = Box::new(FilterInstance {
-            api,
+            core,
             session,
             sample_rate,
             channels,
@@ -402,13 +404,15 @@ unsafe extern "C" fn filter_destroy(data: *mut c_void) {
             return;
         }
         let instance = unsafe { Box::from_raw(data.cast::<FilterInstance>()) };
-        if let Some(api) = instance.api
+        if let Some(core) = instance.core.as_ref()
             && !instance.session.is_null()
         {
             unsafe {
-                (api.session_destroy)(instance.session);
+                (core.api.session_destroy)(instance.session);
             }
         }
+        // `instance` drops here, releasing its `Arc<LoadedCore>` AFTER
+        // `session_destroy` has returned.
     });
 }
 
@@ -430,9 +434,10 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
         .compensate_timestamp
         .store(compensate_ts, Ordering::Release);
 
-    let Some(api) = instance.api else {
+    let Some(core) = instance.core.as_ref() else {
         return;
     };
+    let api = core.api;
     if instance.session.is_null() {
         return;
     }
@@ -512,9 +517,10 @@ unsafe extern "C" fn filter_audio(
             return audio;
         }
         let instance = &*(data.cast::<FilterInstance>());
-        let Some(api) = instance.api else {
+        let Some(core) = instance.core.as_ref() else {
             return audio;
         };
+        let api = core.api;
         if instance.session.is_null() {
             return audio;
         }
@@ -567,12 +573,13 @@ fn format_status_banner(data: *mut c_void) -> String {
         });
     }
     let instance = unsafe { &*(data.cast::<FilterInstance>()) };
-    let Some(api) = instance.api else {
+    let Some(core) = instance.core.as_ref() else {
         return with_core(|res| match res {
             Ok(_) => "Session not initialized.".to_owned(),
             Err(err) => format!("Runtime unavailable: {err}"),
         });
     };
+    let api = core.api;
     if instance.session.is_null() {
         return "Session not initialized.".to_owned();
     }

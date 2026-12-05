@@ -8,7 +8,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 
@@ -55,8 +55,28 @@ pub struct LoadedCore {
 unsafe impl Send for LoadedCore {}
 unsafe impl Sync for LoadedCore {}
 
+impl Drop for LoadedCore {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.core.is_null() {
+                (self.api.core_destroy)(self.core);
+                self.core = ptr::null_mut();
+            }
+            if !self.module_handle.is_null() {
+                FreeLibrary(self.module_handle);
+                self.module_handle = ptr::null_mut();
+            }
+            if !self.dll_dir_cookie.is_null() {
+                RemoveDllDirectory(self.dll_dir_cookie);
+                self.dll_dir_cookie = ptr::null_mut();
+            }
+        }
+        obs_log(LOG_INFO, "unloaded vocal_fast_core.dll");
+    }
+}
+
 struct CoreState {
-    loaded: Option<LoadedCore>,
+    loaded: Option<Arc<LoadedCore>>,
     last_error: Option<String>,
 }
 
@@ -99,7 +119,7 @@ pub fn init_core() {
                 ),
             );
             guard.last_error = None;
-            guard.loaded = Some(loaded);
+            guard.loaded = Some(Arc::new(loaded));
         }
         Err(message) => {
             obs_log(LOG_WARNING, &message);
@@ -112,17 +132,23 @@ pub fn shutdown_core() {
     let mut guard = CORE_STATE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(loaded) = guard.loaded.take() {
-        unsafe {
-            (loaded.api.core_destroy)(loaded.core);
-            if !loaded.module_handle.is_null() {
-                FreeLibrary(loaded.module_handle);
-            }
-            if !loaded.dll_dir_cookie.is_null() {
-                RemoveDllDirectory(loaded.dll_dir_cookie);
-            }
-        }
-        obs_log(LOG_INFO, "unloaded vocal_fast_core.dll");
+    // Dropping the module's Arc releases `vocal_fast_core.dll` immediately if
+    // no filters remain, or defers unload until the last filter's `destroy`
+    // callback finishes during OBS shutdown.
+    let _ = guard.loaded.take();
+}
+
+pub fn acquire_core() -> Result<Arc<LoadedCore>, String> {
+    let guard = CORE_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(loaded) = guard.loaded.as_ref() {
+        Ok(Arc::clone(loaded))
+    } else {
+        Err(guard
+            .last_error
+            .clone()
+            .unwrap_or_else(|| "Vocal Fast runtime is not loaded".to_owned()))
     }
 }
 

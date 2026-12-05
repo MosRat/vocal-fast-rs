@@ -11,6 +11,7 @@ members = [
     "crates/vocal-ffi",
     "crates/vocal-obs",
     "crates/vocal-obs-testhost",
+    "crates/vocal-obs-install",
     "crates/vocal-tensorrt",
     "crates/vocal-directml",
     "crates/vocal-graph",

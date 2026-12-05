@@ -9,7 +9,7 @@ import { validateCpuConfig } from './cpu-policy';
 import { validateSpeakerId } from './speaker-policy';
 import { observePreparation } from './preparation-progress';
 import type { AppState } from './app-state';
-import { configLocked, dependencyActive } from './workspace-selectors';
+import { configLocked, conversionLocked, dependencyActive } from './workspace-selectors';
 
 const AUTO_SAVE_DELAY_MS = 350;
 const MIN_ACTION_GAP_MS = 240;
@@ -38,6 +38,11 @@ export function createAppActions(state: AppState, render: () => void, scheduleRe
     state.automaticSaveTimer = undefined;
   }
 
+  function canAutoSaveNow(): boolean {
+    const running = state.snapshot?.lifecycle === 'running' || !!state.snapshot?.audio.active;
+    return running ? !conversionLocked(state) : !configLocked(state);
+  }
+
   function queueAutomaticSave(): void {
     window.clearTimeout(state.automaticSaveTimer);
     state.automaticSaveTimer = undefined;
@@ -45,14 +50,15 @@ export function createAppActions(state: AppState, render: () => void, scheduleRe
       if (!state.automaticSaveRequest && state.automaticSaveState !== 'idle') state.automaticSaveState = 'saved';
       return;
     }
-    if (!runningInTauri() || state.automaticSaveRequest || state.automaticSaveState === 'failed' || state.draftConflict || configLocked(state)) return;
+    if (!runningInTauri() || state.automaticSaveRequest || state.automaticSaveState === 'failed' || state.draftConflict || !canAutoSaveNow()) return;
     state.automaticSaveState = 'pending';
     state.automaticSaveTimer = window.setTimeout(() => { void saveAutomaticConfig(); }, AUTO_SAVE_DELAY_MS);
   }
 
   async function saveAutomaticConfig(): Promise<void> {
     state.automaticSaveTimer = undefined;
-    if (!state.snapshot || !state.draftConfig || state.automaticSaveRequest || state.draftConflict || configLocked(state) || !state.automaticConfigIsDirty()) return;
+    if (!state.snapshot || !state.draftConfig || state.automaticSaveRequest || state.draftConflict || !canAutoSaveNow() || !state.automaticConfigIsDirty()) return;
+    const running = state.snapshot.lifecycle === 'running' || !!state.snapshot.audio.active;
     const config = automaticConfig(state.draftConfig, state.snapshot.config);
     const validation = validateConfig(config);
     if (validation) {
@@ -65,7 +71,10 @@ export function createAppActions(state: AppState, render: () => void, scheduleRe
     state.automaticSaveState = 'saving';
     render();
     try {
-      acceptSnapshot(await call<Snapshot>('update_config', { config, expectedRevision: state.automaticSaveRequest.revision }));
+      const updated = running
+        ? await call<Snapshot>('update_live_conversion', { conversion: config.conversion, expectedRevision: state.automaticSaveRequest.revision })
+        : await call<Snapshot>('update_config', { config, expectedRevision: state.automaticSaveRequest.revision });
+      acceptSnapshot(updated);
       state.automaticSaveState = 'saved';
       state.automaticSaveError = null;
       state.savedFeedbackUntil = performance.now() + 2600;

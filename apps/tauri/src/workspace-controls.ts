@@ -6,7 +6,7 @@ import { backendAvailable, renderProcessingBackend as renderBackendView } from '
 import { renderComponentDetails } from './model-components';
 import { preparationActive, renderPreparationProgress } from './preparation-progress';
 import type { AppState } from './app-state';
-import { configLocked, modelSelectionLabel } from './workspace-selectors';
+import { configLocked, conversionLocked, modelSelectionLabel } from './workspace-selectors';
 
 export function button(
   state: AppState,
@@ -43,7 +43,7 @@ export function slider(
   max: number,
   step: number,
 ): string {
-  return `<label class="slider-field"><span><span>${label}</span><output id="${id}Value">${value}</output></span><input id="${id}" ${configLocked(state) ? 'disabled' : ''} type="range" min="${min}" max="${max}" step="${step}" value="${number}"/></label>`;
+  return `<label class="slider-field"><span><span>${label}</span><output id="${id}Value">${value}</output></span><input id="${id}" ${conversionLocked(state) ? 'disabled' : ''} type="range" min="${min}" max="${max}" step="${step}" value="${number}"/></label>`;
 }
 
 export function deviceOptions(state: AppState, kind: 'input' | 'output', selected: string | null): string {

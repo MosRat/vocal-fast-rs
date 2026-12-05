@@ -12,6 +12,11 @@ export function configLocked(state: AppState): boolean {
     || state.snapshot?.lifecycle === 'loading' || state.snapshot?.lifecycle === 'stopping';
 }
 
+export function conversionLocked(state: AppState): boolean {
+  return state.busy || pipelineBusy(state)
+    || state.snapshot?.lifecycle === 'loading' || state.snapshot?.lifecycle === 'stopping';
+}
+
 export function modelSelectionLabel(state: AppState): string {
   const path = state.modelSelectionPath().trim();
   if (!path) return 'Choose a model to load';

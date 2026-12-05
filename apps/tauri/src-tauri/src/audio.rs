@@ -106,8 +106,8 @@ impl AudioSession {
         let started = Instant::now();
         let stream_config = StreamConfig {
             format: config.input_format,
-            block_frames: config.block_frames,
-            queue_blocks: config.queue_blocks,
+            block_frames: config.device.block_frames,
+            queue_blocks: config.device.queue_blocks,
         };
         let batch_frames = runtime
             .processing_batch_frames()
@@ -130,7 +130,7 @@ impl AudioSession {
         )
         .map_err(|error| error.to_string())?;
         route.conversion_delay_micros = adapter.conversion_delay_micros();
-        route.processing_batch_frames = buffering.batch_frames.max(config.block_frames);
+        route.processing_batch_frames = buffering.batch_frames.max(config.device.block_frames);
         route.playback_prefill_micros = worker.output.config().block_duration().as_micros() as u64
             * queues.render_prefill_blocks as u64;
         // Once the device graph is ready, transfer the mutable engine to the

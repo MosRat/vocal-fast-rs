@@ -17,6 +17,7 @@ mod cpu;
 mod directml;
 mod error;
 mod memory;
+#[cfg(feature = "model-import")]
 pub mod model_library;
 pub mod paths;
 pub mod pipeline_prep;
@@ -27,8 +28,9 @@ pub use capabilities::{
     ProcessingDeviceKind, detect_processing_backends, detect_tensor_rt_backend,
 };
 pub use config::{
-    ConfigStore, ConfigUpdateKind, ModelBackendSelection, RUNTIME_CONFIG_SCHEMA_VERSION,
-    RuntimeBackend, RuntimeConfig, TensorRtPipelineConfig, classify_config_change,
+    ConfigStore, ConfigUpdateKind, DeviceConfig, ModelBackendSelection,
+    RUNTIME_CONFIG_SCHEMA_VERSION, RuntimeBackend, RuntimeConfig, TensorRtPipelineConfig,
+    classify_config_change,
 };
 pub use error::{RuntimeError, RuntimeResult};
 pub use paths::{DataPaths, VOCAL_DATA_DIR_ENV};

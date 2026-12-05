@@ -11,7 +11,7 @@ use vocal_types::{AudioFormat, AudioProcessingConfig, ConversionConfig, TypesErr
 
 use crate::error::{RuntimeError, RuntimeResult, io_at};
 
-pub const RUNTIME_CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const RUNTIME_CONFIG_SCHEMA_VERSION: u32 = 2;
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// GUI-owned TensorRT pipeline policy. Paths are kept as strings at the
@@ -121,6 +121,45 @@ impl RuntimeBackend {
     }
 }
 
+/// System audio endpoint settings used only by desktop device-backed
+/// frontends. Host-callback frontends (such as the OBS audio filter plugin)
+/// ignore this group and inherit formats from their host callback.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DeviceConfig {
+    pub input_device: Option<String>,
+    pub output_device: Option<String>,
+    pub block_frames: usize,
+    pub queue_blocks: usize,
+}
+
+impl Default for DeviceConfig {
+    fn default() -> Self {
+        Self {
+            input_device: None,
+            output_device: None,
+            block_frames: 480,
+            queue_blocks: 3,
+        }
+    }
+}
+
+impl DeviceConfig {
+    pub fn validate(&self) -> RuntimeResult<()> {
+        if self.block_frames == 0 || self.queue_blocks == 0 {
+            return Err(RuntimeError::Config(
+                "block_frames and queue_blocks must be non-zero".into(),
+            ));
+        }
+        if self.block_frames > 8192 || self.queue_blocks > 64 {
+            return Err(RuntimeError::Config(
+                "block_frames must be <= 8192 and queue_blocks must be <= 64".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
@@ -154,10 +193,10 @@ pub struct RuntimeConfig {
     /// None chooses the first compatible GPU in DXGI high-performance order.
     pub directml_device_id: Option<String>,
     pub speaker_id: i32,
-    pub input_device: Option<String>,
-    pub output_device: Option<String>,
-    pub block_frames: usize,
-    pub queue_blocks: usize,
+    /// System audio device selection and buffering knobs. Flattened in JSON
+    /// so schema v1/v2 desktop configs keep the exact same top-level keys.
+    #[serde(flatten)]
+    pub device: DeviceConfig,
 }
 
 impl Default for RuntimeConfig {
@@ -178,10 +217,7 @@ impl Default for RuntimeConfig {
             directml_sources_path: None,
             directml_device_id: None,
             speaker_id: 0,
-            input_device: None,
-            output_device: None,
-            block_frames: 480,
-            queue_blocks: 3,
+            device: DeviceConfig::default(),
         }
     }
 }
@@ -226,16 +262,7 @@ impl RuntimeConfig {
         }
         .validate()
         .map_err(|error: TypesError| RuntimeError::Config(error.to_string()))?;
-        if self.block_frames == 0 || self.queue_blocks == 0 {
-            return Err(RuntimeError::Config(
-                "block_frames and queue_blocks must be non-zero".into(),
-            ));
-        }
-        if self.block_frames > 8192 || self.queue_blocks > 64 {
-            return Err(RuntimeError::Config(
-                "block_frames must be <= 8192 and queue_blocks must be <= 64".into(),
-            ));
-        }
+        self.device.validate()?;
         // Selecting a GPU backend before preparing plans is valid idle state.
         // An engine is constructed only once its artifact manifest exists.
         if self
@@ -348,10 +375,7 @@ pub fn classify_config_change(
         || old.conversion.index_ratio != next.conversion.index_ratio
         || old.conversion.protect != next.conversion.protect
         || old.conversion.rms_mix_rate != next.conversion.rms_mix_rate
-        || old.input_device != next.input_device
-        || old.output_device != next.output_device
-        || old.block_frames != next.block_frames
-        || old.queue_blocks != next.queue_blocks
+        || old.device != next.device
         || old.model_directory != next.model_directory
     {
         return ConfigUpdateKind::HotReload;
@@ -392,7 +416,7 @@ impl ConfigStore {
         }
         let bytes = fs::read(&self.path).map_err(|error| io_at(&self.path, error))?;
         let mut config: RuntimeConfig = serde_json::from_slice(&bytes)?;
-        if config.schema_version == 0 {
+        if config.schema_version < RUNTIME_CONFIG_SCHEMA_VERSION {
             config.schema_version = RUNTIME_CONFIG_SCHEMA_VERSION;
         }
         config.validate()?;
@@ -657,23 +681,50 @@ mod tests {
     }
 
     #[test]
-    fn config_store_round_trips_and_migrates_unversioned_data() {
+    fn config_store_round_trips_and_migrates_legacy_schemas() {
         let path = std::env::temp_dir().join(format!(
             "vocal-runtime-config-{}-{}.json",
             std::process::id(),
             NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
         ));
         let store = ConfigStore::new(&path);
-        let config = RuntimeConfig::default();
+        let config = RuntimeConfig {
+            device: DeviceConfig {
+                input_device: Some("mic-1".into()),
+                output_device: Some("out-1".into()),
+                block_frames: 240,
+                queue_blocks: 4,
+            },
+            ..Default::default()
+        };
         store.save(&config).expect("save config");
-        assert_eq!(
-            store.load().expect("load config").unwrap().schema_version,
-            1
-        );
-        let mut legacy = serde_json::to_value(config).expect("serialize config");
-        legacy.as_object_mut().unwrap().remove("schemaVersion");
-        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).expect("write legacy config");
-        assert_eq!(store.load().unwrap().unwrap().schema_version, 1);
+        let loaded = store.load().expect("load config").unwrap();
+        assert_eq!(loaded.schema_version, RUNTIME_CONFIG_SCHEMA_VERSION);
+        assert_eq!(loaded.device, config.device);
+
+        // Verify JSON keeps flat top-level device keys for v1/v2 compatibility.
+        let serialized = serde_json::to_value(&config).expect("serialize config");
+        assert_eq!(serialized["inputDevice"], "mic-1");
+        assert_eq!(serialized["outputDevice"], "out-1");
+        assert_eq!(serialized["blockFrames"], 240);
+        assert_eq!(serialized["queueBlocks"], 4);
+
+        // Schema 0 (unversioned) migrates to current schema version.
+        let mut legacy0 = serialized.clone();
+        legacy0.as_object_mut().unwrap().remove("schemaVersion");
+        fs::write(&path, serde_json::to_vec(&legacy0).unwrap()).expect("write legacy v0 config");
+        let loaded0 = store.load().unwrap().unwrap();
+        assert_eq!(loaded0.schema_version, RUNTIME_CONFIG_SCHEMA_VERSION);
+        assert_eq!(loaded0.device, config.device);
+
+        // Schema 1 migrates to current schema version while preserving device settings.
+        let mut legacy1 = serialized;
+        legacy1["schemaVersion"] = serde_json::json!(1);
+        fs::write(&path, serde_json::to_vec(&legacy1).unwrap()).expect("write legacy v1 config");
+        let loaded1 = store.load().unwrap().unwrap();
+        assert_eq!(loaded1.schema_version, RUNTIME_CONFIG_SCHEMA_VERSION);
+        assert_eq!(loaded1.device, config.device);
+
         fs::remove_file(path).expect("remove config");
     }
 }

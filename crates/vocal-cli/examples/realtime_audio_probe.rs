@@ -47,8 +47,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     runtime.start_processing()?;
     let nominal = StreamConfig {
         format: config.input_format,
-        block_frames: config.block_frames,
-        queue_blocks: config.queue_blocks,
+        block_frames: config.device.block_frames,
+        queue_blocks: config.device.queue_blocks,
     };
     let buffering = RealtimeBufferConfig::for_batch(nominal, runtime.processing_batch_frames()?)?;
     let capture = nominal.for_endpoint(AudioFormat {

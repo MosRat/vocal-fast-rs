@@ -20,16 +20,19 @@ use vocal_runtime::RuntimeConfig;
 fn run(config: &RuntimeConfig, times: Vec<f64>, seconds: f64) -> Result<Value, Box<dyn Error>> {
     let stream = StreamConfig {
         format: config.input_format,
-        block_frames: config.block_frames,
-        queue_blocks: config.queue_blocks,
+        block_frames: config.device.block_frames,
+        queue_blocks: config.device.queue_blocks,
     };
     let (mut device, mut worker) = StreamIo::new_with_queue_config(
         stream,
-        StreamQueueConfig::new(config.queue_blocks, config.queue_blocks.clamp(1, 2)),
+        StreamQueueConfig::new(
+            config.device.queue_blocks,
+            config.device.queue_blocks.clamp(1, 2),
+        ),
     )?
     .split();
     let silence = vec![0.; stream.block_samples()];
-    for _ in 0..config.queue_blocks.clamp(1, 2) {
+    for _ in 0..config.device.queue_blocks.clamp(1, 2) {
         worker.output.try_push(&silence)?;
     }
     let mut adapter =
@@ -59,7 +62,7 @@ fn run(config: &RuntimeConfig, times: Vec<f64>, seconds: f64) -> Result<Value, B
         Ok(processed)
     });
     let period = Duration::from_secs_f64(
-        config.block_frames as f64 / config.input_format.sample_rate as f64,
+        config.device.block_frames as f64 / config.input_format.sample_rate as f64,
     );
     let count = (seconds / period.as_secs_f64()).round() as usize;
     let input = vec![0.25; stream.block_samples()];
@@ -123,7 +126,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let measured_timing = run(&config, times, seconds)?;
     let result = json!({"mode":"real_spsc_queues_with_recorded_processing_sleep",
         "physical_devices":false,"neural_inference":false,"runtime_config":config,
-        "output_prefill_blocks":config.queue_blocks.clamp(1, 2),
+        "output_prefill_blocks":config.device.queue_blocks.clamp(1, 2),
         "baseline":baseline,"recorded_timing":measured_timing});
     std::fs::write(&args[1], serde_json::to_vec_pretty(&result)?)?;
     println!(

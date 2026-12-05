@@ -336,7 +336,7 @@ export interface PreparationStatus {
 
 export function defaultConfig(): GuiConfig {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     inputFormat: { sampleRate: 48000, channels: 1 },
     outputFormat: { sampleRate: 48000, channels: 1 },
     conversion: {

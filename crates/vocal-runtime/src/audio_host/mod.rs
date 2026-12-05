@@ -165,24 +165,25 @@ pub fn open_audio_stream(
                 stream_config,
                 queues,
                 AudioClock::new(),
-                endpoint_id(config.input_device.as_deref())?,
-                endpoint_id(config.output_device.as_deref())?,
+                endpoint_id(config.device.input_device.as_deref())?,
+                endpoint_id(config.device.output_device.as_deref())?,
             )
             .map_err(AudioStartError::native)
         })();
         match native {
             Ok((stream, worker_io)) => {
                 let host = recommended_host();
-                let input_name = select_device(&host, config.input_device.as_deref(), true)
+                let input_name = select_device(&host, config.device.input_device.as_deref(), true)
                     .ok()
                     .and_then(|device| device.description().ok())
                     .map(|description| description.name().to_owned())
                     .unwrap_or_else(|| "Default input".into());
-                let output_name = select_device(&host, config.output_device.as_deref(), false)
-                    .ok()
-                    .and_then(|device| device.description().ok())
-                    .map(|description| description.name().to_owned())
-                    .unwrap_or_else(|| "Default output".into());
+                let output_name =
+                    select_device(&host, config.device.output_device.as_deref(), false)
+                        .ok()
+                        .and_then(|device| device.description().ok())
+                        .map(|description| description.name().to_owned())
+                        .unwrap_or_else(|| "Default output".into());
                 let route = AudioRouteInfo {
                     backend: "nativeWasapi",
                     fallback_reason: None,
@@ -247,9 +248,9 @@ fn describe_audio_error(config: &RuntimeConfig, error: &mut AudioStartError) {
         _ => return,
     };
     let selected = if capture {
-        config.input_device.as_deref()
+        config.device.input_device.as_deref()
     } else {
-        config.output_device.as_deref()
+        config.device.output_device.as_deref()
     };
     if error.context.device_id.is_none() {
         error.context.device_id = selected.map(str::to_owned);
@@ -271,12 +272,13 @@ fn open_cpal_stream(
     fallback_reason: Option<String>,
 ) -> Result<OpenedAudioGraph, AudioStartError> {
     let host = recommended_host();
-    let input = select_device(&host, config.input_device.as_deref(), true).map_err(|detail| {
-        AudioStartError::unavailable("capture", config.input_device.as_deref(), detail)
-    })?;
+    let input =
+        select_device(&host, config.device.input_device.as_deref(), true).map_err(|detail| {
+            AudioStartError::unavailable("capture", config.device.input_device.as_deref(), detail)
+        })?;
     let output =
-        select_device(&host, config.output_device.as_deref(), false).map_err(|detail| {
-            AudioStartError::unavailable("render", config.output_device.as_deref(), detail)
+        select_device(&host, config.device.output_device.as_deref(), false).map_err(|detail| {
+            AudioStartError::unavailable("render", config.device.output_device.as_deref(), detail)
         })?;
     let input_name = input
         .description()
@@ -322,8 +324,8 @@ fn open_cpal_stream(
     .map_err(|error| {
         let mut error = AudioStartError::cpal(error);
         let device = match error.context.direction.as_deref() {
-            Some("capture") => Some((&input_name, &config.input_device)),
-            Some("render") => Some((&output_name, &config.output_device)),
+            Some("capture") => Some((&input_name, &config.device.input_device)),
+            Some("render") => Some((&output_name, &config.device.output_device)),
             _ => None,
         };
         if let Some((name, id)) = device {

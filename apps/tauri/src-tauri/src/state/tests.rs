@@ -90,8 +90,8 @@ fn routing_endpoint_update_cancels_saved_model_restore() {
     state.finish_startup(startup_resources()).unwrap();
     state
         .with_idle_routing(0, "routing_apply", |runtime, mut config| {
-            config.input_device = Some("microphone".into());
-            config.output_device = Some("banana-aux".into());
+            config.device.input_device = Some("microphone".into());
+            config.device.output_device = Some("banana-aux".into());
             runtime.update_config(config, 0)?;
             Ok(())
         })
@@ -99,7 +99,10 @@ fn routing_endpoint_update_cancels_saved_model_restore() {
     let snapshot = state.snapshot().unwrap();
     assert!(!snapshot.model_restore_pending);
     assert_eq!(snapshot.config_revision, 1);
-    assert_eq!(snapshot.config.output_device.as_deref(), Some("banana-aux"));
+    assert_eq!(
+        snapshot.config.device.output_device.as_deref(),
+        Some("banana-aux")
+    );
 }
 
 #[test]
@@ -285,7 +288,10 @@ fn failed_model_load_reports_the_cause_and_allows_a_new_operation() {
 fn configuration_revision_is_optimistic_and_monotonic() {
     let state = AppState::new(GuiConfig::default());
     let config = GuiConfig {
-        input_device: Some("revision-test-input".into()),
+        device: vocal_runtime::DeviceConfig {
+            input_device: Some("revision-test-input".into()),
+            ..Default::default()
+        },
         ..GuiConfig::default()
     };
     let snapshot = state.update_config(config, 0).expect("update config");

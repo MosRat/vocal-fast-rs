@@ -53,7 +53,10 @@ mod tests {
         let store = ConfigStore::new(path.clone());
         let config = GuiConfig::default();
         store.save(&config).expect("save");
-        assert_eq!(store.load().expect("load").unwrap().schema_version, 1);
+        assert_eq!(
+            store.load().expect("load").unwrap().schema_version,
+            vocal_runtime::RUNTIME_CONFIG_SCHEMA_VERSION
+        );
         std::fs::remove_file(path).expect("remove");
     }
 }

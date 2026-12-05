@@ -121,8 +121,8 @@ pub async fn routing_apply(
                 let devices = state.list_audio_devices()?;
                 validate_endpoints(&devices, &request)?;
                 let before = RouteSelection {
-                    capture_id: config.input_device.clone(),
-                    render_id: config.output_device.clone(),
+                    capture_id: config.device.input_device.clone(),
+                    render_id: config.device.output_device.clone(),
                     b2_id: None,
                 };
                 let after = RouteSelection {
@@ -131,8 +131,8 @@ pub async fn routing_apply(
                     b2_id: Some(request.b2_id.clone()),
                 };
                 let mut next = config.clone();
-                next.input_device = after.capture_id.clone();
-                next.output_device = after.render_id.clone();
+                next.device.input_device = after.capture_id.clone();
+                next.device.output_device = after.render_id.clone();
                 // Journal and apply the mixer before saving app endpoints: a
                 // crash between these steps leaves a complete recovery record.
                 manager.apply(
@@ -182,8 +182,8 @@ pub async fn routing_restore(
                 .selection
                 .ok_or_else(|| routing_error(vocal_routing::RoutingError::NoBackup))?;
             let current = RouteSelection {
-                capture_id: config.input_device.clone(),
-                render_id: config.output_device.clone(),
+                capture_id: config.device.input_device.clone(),
+                render_id: config.device.output_device.clone(),
                 // B2 is a target-app endpoint, outside GuiConfig. Only compare
                 // the app's capture/render choices when guarding restoration.
                 b2_id: None,
@@ -196,8 +196,8 @@ pub async fn routing_restore(
                 return Err(routing_error(vocal_routing::RoutingError::Conflict));
             }
             let mut next = config.clone();
-            next.input_device = selection.before.capture_id;
-            next.output_device = selection.before.render_id;
+            next.device.input_device = selection.before.capture_id;
+            next.device.output_device = selection.before.render_id;
             runtime.update_config(next, expected_revision)?;
             if let Err(error) = manager.restore() {
                 rollback_config(runtime, config, error.to_string())?;

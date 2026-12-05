@@ -244,7 +244,10 @@ fn aborted_worker_lease_cannot_replace_a_rebuilt_engine() {
 fn stale_config_revision_is_rejected_without_mutation() {
     let context = RuntimeContext::new(RuntimeConfig::default()).expect("context");
     let config = RuntimeConfig {
-        queue_blocks: 2,
+        device: crate::DeviceConfig {
+            queue_blocks: 2,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let snapshot = context.update_config(config, 0).expect("update");
@@ -253,7 +256,7 @@ fn stale_config_revision_is_rejected_without_mutation() {
         .update_config(RuntimeConfig::default(), 0)
         .expect_err("stale update");
     assert!(matches!(error, RuntimeError::ConfigConflict { .. }));
-    assert_eq!(context.config().unwrap().queue_blocks, 2);
+    assert_eq!(context.config().unwrap().device.queue_blocks, 2);
 }
 
 #[test]
@@ -449,7 +452,7 @@ fn prepared_model_config_commit_is_atomic_and_revision_checked() {
     let context = RuntimeContext::new(RuntimeConfig::default()).unwrap();
     let original = context.load_model_descriptor(descriptor()).unwrap();
     let mut candidate = original.config.clone();
-    candidate.queue_blocks = 2;
+    candidate.device.queue_blocks = 2;
     assert!(
         context
             .load_model_with_config(
@@ -470,7 +473,10 @@ fn prepared_model_config_commit_is_atomic_and_revision_checked() {
     );
     let failed = context.snapshot().unwrap();
     assert_eq!(failed.config_revision, original.config_revision);
-    assert_eq!(failed.config.queue_blocks, original.config.queue_blocks);
+    assert_eq!(
+        failed.config.device.queue_blocks,
+        original.config.device.queue_blocks
+    );
     assert_eq!(failed.model.unwrap().id, original.model.unwrap().id);
     assert!(failed.engine.is_some());
     context.clear_error().unwrap();
@@ -510,7 +516,7 @@ fn prepared_model_config_commit_is_atomic_and_revision_checked() {
         )
         .unwrap();
     assert_eq!(loaded.config_revision, original.config_revision + 1);
-    assert_eq!(loaded.config.queue_blocks, 2);
+    assert_eq!(loaded.config.device.queue_blocks, 2);
     assert_eq!(loaded.model.unwrap().id, "prepared");
     assert_eq!(loaded.lifecycle, LifecycleState::Ready);
     context.start_processing().unwrap();

@@ -39,8 +39,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (generation, mut engine) = runtime.take_engine_for_worker()?;
     runtime.activate_worker(generation)?;
     let preparation_ms = load_started.elapsed().as_secs_f64() * 1000.;
-    let block_samples = config.block_frames * usize::from(input.channels);
-    let callback_ms = config.block_frames as f64 * 1000. / input.sample_rate as f64;
+    let block_samples = config.device.block_frames * usize::from(input.channels);
+    let callback_ms = config.device.block_frames as f64 * 1000. / input.sample_rate as f64;
     let mut output = Vec::with_capacity(input.samples.len());
     let mut callbacks = Vec::new();
     let started = Instant::now();
@@ -94,7 +94,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "over_period_processing_ms": (!bursts.is_empty()).then(|| json!({
             "p50": percentile(&bursts, 0.5), "p95": percentile(&bursts, 0.95),
             "p99": percentile(&bursts, 0.99), "max": bursts.last()})),
-        "nominal_output_ring_ms": callback_ms * config.queue_blocks.clamp(1, 2) as f64,
+        "nominal_output_ring_ms": callback_ms * config.device.queue_blocks.clamp(1, 2) as f64,
         "callback_trace": callbacks,
     });
     if let Some(parent) = args[3].parent() {

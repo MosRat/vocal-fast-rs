@@ -7,7 +7,8 @@ license.workspace = true
 [features]
 audio-host = ["dep:cpal", "dep:vocal-audio"]
 cpu-graph = ["vocal-engine/cpu-graph"]
-default = []
+default = ["model-import"]
+model-import = ["dep:reqwest", "dep:zip"]
 tensorrt-rtx = ["vocal-engine/tensorrt-rtx", "dep:vocal-tensorrt"]
 directml = ["vocal-engine/directml", "dep:vocal-directml"]
 
@@ -21,13 +22,17 @@ tracing.workspace = true
 vocal-engine.workspace = true
 vocal-model.workspace = true
 vocal-types.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"], optional = true }
 sha2 = "0.10"
 fs2 = "0.4"
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "8", default-features = false, features = ["deflate"], optional = true }
 vocal-tensorrt = { path = "../vocal-tensorrt", optional = true, features = ["native"] }
 vocal-directml = { path = "../vocal-directml", optional = true, features = ["native"] }
 
 [target.'cfg(windows)'.dependencies]
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }
+
+[[example]]
+name = "model-library-smoke"
+required-features = ["model-import"]

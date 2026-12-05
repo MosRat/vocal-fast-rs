@@ -1,0 +1,371 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use vocal_engine::{EngineError, InferenceEngine};
+use vocal_runtime::{RuntimeBackend, RuntimeConfig, RuntimeContext};
+use vocal_session::{BufferPolicy, ProcessingSession, SessionControls, SessionSpec};
+use vocal_types::{
+    AudioChunk, AudioFormat, ConversionConfig, LatencyMetrics, LifecycleState, ModelDescriptor,
+};
+
+#[derive(Clone, Copy)]
+enum FaultMode {
+    None,
+    ReturnErrorAfter(usize),
+    EmitNanAfter(usize),
+    PanicAfter(usize),
+}
+
+struct MockEngine {
+    batch_frames: usize,
+    resets: Arc<AtomicUsize>,
+    calls: Arc<AtomicUsize>,
+    fault: FaultMode,
+}
+
+impl MockEngine {
+    fn new(batch_frames: usize, fault: FaultMode) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let resets = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                batch_frames,
+                resets: Arc::clone(&resets),
+                calls: Arc::clone(&calls),
+                fault,
+            },
+            resets,
+            calls,
+        )
+    }
+}
+
+impl InferenceEngine for MockEngine {
+    fn preferred_batch_frames(&self, _format: AudioFormat) -> usize {
+        self.batch_frames
+    }
+
+    fn reset_stream(&mut self) -> Result<(), EngineError> {
+        self.resets.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn process(
+        &mut self,
+        input: &AudioChunk,
+        config: ConversionConfig,
+    ) -> Result<AudioChunk, EngineError> {
+        let call = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+        match self.fault {
+            FaultMode::None => {}
+            FaultMode::ReturnErrorAfter(limit) if call >= limit => {
+                return Err(EngineError::BackendUnavailable(
+                    "injected engine error".into(),
+                ));
+            }
+            FaultMode::EmitNanAfter(limit) if call >= limit => {
+                let mut samples = input.samples.clone();
+                if let Some(first) = samples.first_mut() {
+                    *first = f32::NAN;
+                }
+                return Ok(AudioChunk {
+                    format: input.format,
+                    samples,
+                    sequence: input.sequence,
+                });
+            }
+            FaultMode::PanicAfter(limit) if call >= limit => {
+                panic!("injected worker panic");
+            }
+            _ => {}
+        }
+        let gain = 1.0 + config.pitch_semitones * 0.1;
+        let samples = input.samples.iter().map(|s| *s * gain).collect();
+        Ok(AudioChunk {
+            format: input.format,
+            samples,
+            sequence: input.sequence,
+        })
+    }
+
+    fn metrics(&self) -> LatencyMetrics {
+        LatencyMetrics::default()
+    }
+}
+
+fn test_descriptor() -> ModelDescriptor {
+    ModelDescriptor {
+        id: "test-passthrough".into(),
+        display_name: "Test Passthrough".into(),
+        architecture: "rvc-v2".into(),
+        sample_rate: 48_000,
+        version: "v2".into(),
+    }
+}
+
+fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    condition()
+}
+
+#[test]
+fn variable_host_callback_sizes_and_sample_rates_stream_continuously_and_return_engine() {
+    for (sample_rate, channels, sizes) in [
+        (48_000_u32, 2_u16, &[480_usize, 1024, 480, 2048][..]),
+        (44_100_u32, 1_u16, &[441_usize, 1024, 441, 2048][..]),
+    ] {
+        let host_format = AudioFormat {
+            sample_rate,
+            channels,
+        };
+        let config = RuntimeConfig {
+            backend: RuntimeBackend::Passthrough,
+            input_format: AudioFormat::MONO_48K,
+            output_format: AudioFormat::MONO_48K,
+            ..RuntimeConfig::default()
+        };
+        let runtime = RuntimeContext::new(config).unwrap();
+        runtime.load_model_descriptor(test_descriptor()).unwrap();
+        runtime.start_processing().unwrap();
+
+        let controls = SessionControls::default();
+        let spec =
+            SessionSpec::host_callback(host_format, AudioFormat::MONO_48K, AudioFormat::MONO_48K);
+        let (mut session, mut port) =
+            ProcessingSession::start_with_host_port(runtime.clone(), spec, controls, None).unwrap();
+
+        let mut received_signal = false;
+        let mut left = vec![0.0_f32; 2048];
+        let mut right = vec![0.0_f32; 2048];
+        for step in 0..80 {
+            let frames = sizes[step % sizes.len()];
+            left[..frames].fill(0.5);
+            right[..frames].fill(0.5);
+            let report = if channels == 1 {
+                let mut planes: [&mut [f32]; 1] = [&mut left[..frames]];
+                port.process_planar(&mut planes, frames).unwrap()
+            } else {
+                let mut planes: [&mut [f32]; 2] = [&mut left[..frames], &mut right[..frames]];
+                port.process_planar(&mut planes, frames).unwrap()
+            };
+            assert_eq!(report.frames_processed, frames);
+            assert!(!report.passthrough);
+            if !report.priming
+                && left[..frames]
+                    .iter()
+                    .all(|sample| (*sample - 0.5).abs() < 0.02)
+            {
+                received_signal = true;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            received_signal,
+            "expected continuous non-zero signal at {sample_rate}Hz/{channels}ch"
+        );
+        assert!(session.is_alive());
+        assert!(session.failure().is_none());
+
+        runtime.stop_processing().unwrap();
+        session.stop();
+        let snapshot = runtime.snapshot().unwrap();
+        assert_eq!(snapshot.lifecycle, LifecycleState::Stopped);
+        assert!(snapshot.engine.is_some());
+    }
+}
+
+#[test]
+fn live_controls_update_and_bypass_resume_without_restarting_session() {
+    let host_format = AudioFormat::MONO_48K;
+    let (engine, resets, _) = MockEngine::new(960, FaultMode::None);
+    let controls = SessionControls::default();
+    let mut spec = SessionSpec::host_callback(host_format, host_format, host_format);
+    spec.buffer_policy = BufferPolicy::HostCallback {
+        compute_margin_frames: 480,
+    };
+
+    let (mut session, mut port) = ProcessingSession::start_with_host_port_for_engine(
+        Box::new(engine),
+        spec,
+        controls.clone(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Drive until steady state at gain = 1.0 (pitch = 0.0).
+    let mut buf = vec![0.25_f32; 480];
+    let mut saw_initial = false;
+    for _ in 0..80 {
+        buf.fill(0.25);
+        let report = port.process_interleaved(&mut buf).unwrap();
+        if !report.priming && buf.iter().all(|s| (*s - 0.25).abs() < 1e-4) {
+            saw_initial = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert!(saw_initial, "expected initial 1.0x output");
+
+    // Update pitch live (+10 semitones => gain = 2.0 => output = 0.50).
+    controls
+        .set(ConversionConfig {
+            pitch_semitones: 10.0,
+            ..ConversionConfig::default()
+        })
+        .unwrap();
+    let mut saw_updated = false;
+    for _ in 0..100 {
+        buf.fill(0.25);
+        let report = port.process_interleaved(&mut buf).unwrap();
+        if !report.priming && buf.iter().all(|s| (*s - 0.50).abs() < 1e-4) {
+            saw_updated = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert!(
+        saw_updated,
+        "expected live SessionControls update to take effect mid-session"
+    );
+
+    // Enable bypass: audio must pass through untouched (0.25, not 0.50).
+    let resets_before_bypass = resets.load(Ordering::Acquire);
+    controls.set_bypass(true);
+    buf.fill(0.25);
+    let bypass_report = port.process_interleaved(&mut buf).unwrap();
+    assert!(bypass_report.passthrough);
+    assert!(buf.iter().all(|s| *s == 0.25));
+
+    // Disable bypass: discontinuity triggers engine reset_stream and resumes 0.50 output.
+    controls.set_bypass(false);
+    let mut resumed = false;
+    for _ in 0..100 {
+        buf.fill(0.25);
+        let report = port.process_interleaved(&mut buf).unwrap();
+        if !report.priming
+            && resets.load(Ordering::Acquire) > resets_before_bypass
+            && buf.iter().all(|s| (*s - 0.50).abs() < 1e-4)
+        {
+            resumed = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert!(resumed, "expected session to recover cleanly after bypass");
+
+    session.stop();
+}
+
+#[test]
+fn explicit_discontinuity_resets_engine_and_recovers() {
+    let host_format = AudioFormat::MONO_48K;
+    let (engine, resets, _) = MockEngine::new(960, FaultMode::None);
+    let spec = SessionSpec::host_callback(host_format, host_format, host_format);
+    let (mut session, mut port) = ProcessingSession::start_with_host_port_for_engine(
+        Box::new(engine),
+        spec,
+        SessionControls::default(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    let mut buf = vec![0.4_f32; 480];
+    for _ in 0..20 {
+        buf.fill(0.4);
+        port.process_interleaved(&mut buf).unwrap();
+        thread::sleep(Duration::from_millis(2));
+    }
+    let resets_before = resets.load(Ordering::Acquire);
+    port.mark_discontinuity();
+
+    let mut recovered = false;
+    for _ in 0..100 {
+        buf.fill(0.6);
+        let report = port.process_interleaved(&mut buf).unwrap();
+        if !report.priming
+            && resets.load(Ordering::Acquire) > resets_before
+            && buf.iter().all(|s| (*s - 0.6).abs() < 1e-4)
+        {
+            recovered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert!(recovered, "expected recovery after explicit discontinuity");
+    assert!(port.latency_snapshot().discontinuities >= 1);
+    session.stop();
+}
+
+#[test]
+fn engine_error_nan_and_panic_all_passthrough_and_complete_worker() {
+    for (label, fault) in [
+        ("engine_error", FaultMode::ReturnErrorAfter(1)),
+        ("non_finite_nan", FaultMode::EmitNanAfter(1)),
+        ("worker_panic", FaultMode::PanicAfter(1)),
+    ] {
+        let host_format = AudioFormat::MONO_48K;
+        let (engine, _, _) = MockEngine::new(480, fault);
+        let completed = Arc::new(AtomicBool::new(false));
+        let completion_failure = Arc::new(Mutex::new(None::<(String, String)>));
+        let failure_cb = Arc::new(Mutex::new(None::<String>));
+
+        let completed_flag = Arc::clone(&completed);
+        let completion_failure_slot = Arc::clone(&completion_failure);
+        let failure_cb_slot = Arc::clone(&failure_cb);
+
+        let spec = SessionSpec::host_callback(host_format, host_format, host_format);
+        let (mut session, mut port) = ProcessingSession::start_with_host_port_for_engine(
+            Box::new(engine),
+            spec,
+            SessionControls::default(),
+            Some(Arc::new(move |msg| {
+                *failure_cb_slot.lock().unwrap() = Some(msg);
+            })),
+            Some(Box::new(move |_engine, failure| {
+                *completion_failure_slot.lock().unwrap() = failure;
+                completed_flag.store(true, Ordering::Release);
+            })),
+        )
+        .unwrap();
+
+        // Feed input to trigger the fault on the first batch.
+        let mut buf = vec![0.3_f32; 480];
+        let _ = port.process_interleaved(&mut buf).unwrap();
+
+        assert!(
+            wait_until(Duration::from_secs(2), || completed.load(Ordering::Acquire)),
+            "{label}: expected complete_worker hook to run"
+        );
+        assert!(!session.is_alive(), "{label}: worker should be dead");
+        assert!(session.failure().is_some(), "{label}: expected failure");
+        assert!(
+            failure_cb.lock().unwrap().is_some(),
+            "{label}: expected failure callback"
+        );
+        assert!(
+            completion_failure.lock().unwrap().is_some(),
+            "{label}: expected failure info passed to completion hook"
+        );
+
+        // HostPort must now pass audio through untouched (never NaN, never silence).
+        let mut passthrough_buf = vec![0.75_f32; 480];
+        let report = port.process_interleaved(&mut passthrough_buf).unwrap();
+        assert!(report.passthrough, "{label}: expected passthrough mode");
+        assert!(
+            passthrough_buf.iter().all(|s| *s == 0.75),
+            "{label}: passthrough must preserve exact input samples"
+        );
+
+        session.stop();
+    }
+}

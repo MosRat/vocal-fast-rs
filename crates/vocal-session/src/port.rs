@@ -156,11 +156,13 @@ impl HostPort {
         self.processing_batch_frames
     }
 
-    /// Reset partial assembler/drainer buffers and signal a discontinuity to
-    /// the worker so stale history is flushed before the next batch.
+    /// Reset partial assembler/drainer buffers, discard stale queued render
+    /// blocks, and signal a discontinuity to the worker so stale history is
+    /// flushed before the next batch.
     pub fn mark_discontinuity(&mut self) {
         self.assembler.reset();
         self.drainer.reset();
+        while self.device.output.try_acquire().is_ok() {}
         self.device.input.mark_discontinuity();
         self.latency.record_discontinuity();
     }

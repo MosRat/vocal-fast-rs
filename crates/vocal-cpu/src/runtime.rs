@@ -41,8 +41,11 @@ impl CpuOutput {
             .get(name)
             .ok_or_else(|| CpuError::Runtime(format!("missing output {name}")))?;
         Ok(data
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
             .collect())
     }
 }

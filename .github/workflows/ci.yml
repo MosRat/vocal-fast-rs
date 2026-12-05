@@ -46,7 +46,7 @@ jobs:
       - name: Check core workspace
         run: cargo check --workspace --locked
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test core workspace
         run: cargo test --workspace --locked
 
@@ -79,12 +79,14 @@ jobs:
         run: ./scripts/setup-directml.ps1
       - name: Install oneDNN SDK
         run: ./scripts/setup-cpu.ps1 -Jobs 2
+      - name: Lint native backends and Windows audio
+        run: cargo clippy --workspace --all-targets --locked --features "vocal-fast/cpu-graph,vocal-fast/directml,vocal-runtime/audio-host" -- -D warnings
       - name: Test native backends and Windows audio
-        run: cargo test --workspace --locked --features "vocal-cpu/native,vocal-directml/native,vocal-runtime/audio-host"
+        run: cargo test --workspace --locked --features "vocal-fast/cpu-graph,vocal-fast/directml,vocal-runtime/audio-host"
       - name: Check Tauri formatting
         run: cargo fmt --manifest-path apps/tauri/src-tauri/Cargo.toml -- --check
       - name: Check Tauri with Clippy
-        run: cargo clippy --manifest-path apps/tauri/src-tauri/Cargo.toml --all-targets --locked
+        run: cargo clippy --manifest-path apps/tauri/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
       - name: Check Tauri production configuration
         run: cargo check --release --manifest-path apps/tauri/src-tauri/Cargo.toml --features tauri/custom-protocol --locked
       - name: Test Tauri

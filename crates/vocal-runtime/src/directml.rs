@@ -86,8 +86,11 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let input = std::fs::read(root.join("target/dml-chinese-stream.f32")).unwrap();
         let wave = input
-            .chunks_exact(4)
-            .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
             .collect::<Vec<_>>();
         let config = RuntimeConfig {
             backend: crate::RuntimeBackend::DirectMl,

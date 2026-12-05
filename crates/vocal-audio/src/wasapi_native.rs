@@ -164,30 +164,17 @@ impl NativeWasapiStream {
             output: output_consumer,
         } = device;
 
-        let capture = spawn_capture(
-            config,
-            input_producer,
-            Arc::clone(&stop),
-            stop_event.0.0 as usize,
-            Arc::clone(&errors),
-            ready_tx.clone(),
-            clock.clone(),
-            latency.clone(),
-            Arc::clone(&clock_state),
-            capture_id,
-        )?;
-        let render = match spawn_render(
-            render_config,
-            output_consumer,
-            Arc::clone(&stop),
-            stop_event.0.0 as usize,
-            Arc::clone(&errors),
-            ready_tx,
+        let endpoint = EndpointThread {
+            stop: Arc::clone(&stop),
+            stop_event: stop_event.0.0 as usize,
+            errors: Arc::clone(&errors),
+            ready: ready_tx,
             clock,
-            latency.clone(),
-            Arc::clone(&clock_state),
-            render_id,
-        ) {
+            latency: latency.clone(),
+            clock_state: Arc::clone(&clock_state),
+        };
+        let capture = spawn_capture(config, input_producer, endpoint.clone(), capture_id)?;
+        let render = match spawn_render(render_config, output_consumer, endpoint, render_id) {
             Ok(render) => render,
             Err(error) => {
                 signal_stop(&stop, stop_event.0);
@@ -283,9 +270,8 @@ impl Drop for NativeWasapiStream {
     }
 }
 
-fn spawn_capture(
-    config: StreamConfig,
-    input: crate::AudioProducer,
+#[derive(Clone)]
+struct EndpointThread {
     stop: Arc<AtomicBool>,
     stop_event: usize,
     errors: Arc<BackendErrorState>,
@@ -293,55 +279,29 @@ fn spawn_capture(
     clock: Option<AudioClock>,
     latency: Option<Arc<AudioLatencyStats>>,
     clock_state: Arc<ClockDriftState>,
+}
+
+fn spawn_capture(
+    config: StreamConfig,
+    input: crate::AudioProducer,
+    endpoint: EndpointThread,
     device_id: Option<String>,
 ) -> Result<JoinHandle<()>, NativeWasapiError> {
     thread::Builder::new()
         .name("vocal-wasapi3-capture".into())
-        .spawn(move || {
-            run_capture(
-                config,
-                input,
-                stop,
-                handle_from_raw(stop_event),
-                errors,
-                ready,
-                clock,
-                latency,
-                clock_state,
-                device_id,
-            )
-        })
+        .spawn(move || run_capture(config, input, endpoint, device_id))
         .map_err(NativeWasapiError::Spawn)
 }
 
 fn spawn_render(
     config: StreamConfig,
     output: crate::AudioConsumer,
-    stop: Arc<AtomicBool>,
-    stop_event: usize,
-    errors: Arc<BackendErrorState>,
-    ready: mpsc::SyncSender<Result<(), WasapiInitError>>,
-    clock: Option<AudioClock>,
-    latency: Option<Arc<AudioLatencyStats>>,
-    clock_state: Arc<ClockDriftState>,
+    endpoint: EndpointThread,
     device_id: Option<String>,
 ) -> Result<JoinHandle<()>, NativeWasapiError> {
     thread::Builder::new()
         .name("vocal-wasapi3-render".into())
-        .spawn(move || {
-            run_render(
-                config,
-                output,
-                stop,
-                handle_from_raw(stop_event),
-                errors,
-                ready,
-                clock,
-                latency,
-                clock_state,
-                device_id,
-            )
-        })
+        .spawn(move || run_render(config, output, endpoint, device_id))
         .map_err(NativeWasapiError::Spawn)
 }
 
@@ -579,15 +539,19 @@ fn setup_render(
 fn run_capture(
     config: StreamConfig,
     mut input: crate::AudioProducer,
-    stop: Arc<AtomicBool>,
-    stop_event: HANDLE,
-    errors: Arc<BackendErrorState>,
-    ready: mpsc::SyncSender<Result<(), WasapiInitError>>,
-    clock: Option<AudioClock>,
-    latency: Option<Arc<AudioLatencyStats>>,
-    clock_state: Arc<ClockDriftState>,
+    endpoint: EndpointThread,
     device_id: Option<String>,
 ) {
+    let EndpointThread {
+        stop,
+        stop_event,
+        errors,
+        ready,
+        clock,
+        latency,
+        clock_state,
+    } = endpoint;
+    let stop_event = handle_from_raw(stop_event);
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if let Err(error) = com.ok() {
         let message = format!("failed to initialize COM MTA: {error}");
@@ -787,11 +751,11 @@ fn run_capture(
                 record_error(&errors, error.to_string());
                 break 'capture_loop;
             }
-            if let Err(error) = read_result {
-                if !matches!(error, AudioError::QueueFull) {
-                    record_error(&errors, error.to_string());
-                    break 'capture_loop;
-                }
+            if let Err(error) = read_result
+                && !matches!(error, AudioError::QueueFull)
+            {
+                record_error(&errors, error.to_string());
+                break 'capture_loop;
             }
             if let Some(latency) = latency.as_ref() {
                 latency.record_block_path(AudioDirection::Capture, false);
@@ -818,15 +782,19 @@ fn run_capture(
 fn run_render(
     config: StreamConfig,
     mut output: crate::AudioConsumer,
-    stop: Arc<AtomicBool>,
-    stop_event: HANDLE,
-    errors: Arc<BackendErrorState>,
-    ready: mpsc::SyncSender<Result<(), WasapiInitError>>,
-    clock: Option<AudioClock>,
-    latency: Option<Arc<AudioLatencyStats>>,
-    clock_state: Arc<ClockDriftState>,
+    endpoint: EndpointThread,
     device_id: Option<String>,
 ) {
+    let EndpointThread {
+        stop,
+        stop_event,
+        errors,
+        ready,
+        clock,
+        latency,
+        clock_state,
+    } = endpoint;
+    let stop_event = handle_from_raw(stop_event);
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if let Err(error) = com.ok() {
         let message = format!("failed to initialize COM MTA: {error}");

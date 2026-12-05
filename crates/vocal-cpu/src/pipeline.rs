@@ -291,17 +291,17 @@ impl CpuPipeline {
             pitch_bytes,
         } = &mut self.buffers;
         features.copy_from_slice(raw);
-        if let Some(index) = &self.index {
-            if conversion.index_ratio > 0. {
-                for row in features.chunks_exact_mut(self.feature_width) {
-                    crate::retrieval::blend(index, row, conversion.index_ratio, self.config.avx2)?;
-                }
+        if let Some(index) = &self.index
+            && conversion.index_ratio > 0.
+        {
+            for row in features.chunks_exact_mut(self.feature_width) {
+                crate::retrieval::blend(index, row, conversion.index_ratio, self.config.avx2)?;
             }
         }
         let retrieval_ms = stage.elapsed().as_secs_f64() * 1000.;
         let stage = Instant::now();
         let semitones = self.matcher.resolve(
-            &f0,
+            f0,
             conversion.auto_pitch,
             conversion.pitch_semitones,
             self.config.append_hubert_frame,
@@ -326,9 +326,9 @@ impl CpuPipeline {
         let p_len = (self.frames as i32).to_le_bytes();
         let sid = (speaker as i32).to_le_bytes();
         let bindings = [
-            ("feats", bytes(&feats)),
+            ("feats", bytes(feats)),
             ("pitch", pitch_bytes.as_slice()),
-            ("pitchf", bytes(&pitchf)),
+            ("pitchf", bytes(pitchf)),
             ("p_len", &p_len),
             ("sid", &sid),
             ("rnd", bytes(random)),
@@ -392,7 +392,7 @@ impl CpuPipeline {
 fn coarse_pitch_into(f0: &[f32], destination: &mut [u8]) {
     let min = 1127. * (50f32 / 700.).ln_1p();
     let max = 1127. * (1100f32 / 700.).ln_1p();
-    for (hz, bytes) in f0.iter().zip(destination.chunks_exact_mut(4)) {
+    for (hz, bytes) in f0.iter().zip(destination.as_chunks_mut::<4>().0) {
         let pitch = ((1127. * (1. + hz / 700.).ln() - min) * (254. / (max - min)) + 1.)
             .clamp(1., 255.)
             .round_ties_even() as i32;

@@ -550,8 +550,10 @@ mod tests {
 
     #[test]
     fn gpu_selection_can_be_persisted_before_preparing_plans() {
-        let mut config = RuntimeConfig::default();
-        config.backend = RuntimeBackend::TensorRtRtx;
+        let config = RuntimeConfig {
+            backend: RuntimeBackend::TensorRtRtx,
+            ..Default::default()
+        };
         config.validate().expect("valid idle selection");
     }
 
@@ -625,8 +627,10 @@ mod tests {
 
     #[test]
     fn classifies_tensorrt_plan_and_runtime_changes() {
-        let mut old = RuntimeConfig::default();
-        old.backend = RuntimeBackend::TensorRtRtx;
+        let mut old = RuntimeConfig {
+            backend: RuntimeBackend::TensorRtRtx,
+            ..Default::default()
+        };
         old.tensorrt.artifacts_path = Some("old/pipeline.json".into());
         let mut plan = old.clone();
         plan.tensorrt.profile = "realtime_44960".into();

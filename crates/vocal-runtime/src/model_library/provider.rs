@@ -198,15 +198,15 @@ pub(crate) fn list_cached_with_client(
         .map_err(|e| LibraryError::new("repository", e.to_string()))?;
     let key = format!("{:x}", Sha256::digest(identity));
     let cache_path = cache_root.join(format!("{key}.json"));
-    if let Ok(bytes) = fs::read(&cache_path) {
-        if let Ok(cached) = serde_json::from_slice::<CatalogCache>(&bytes) {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if now.saturating_sub(cached.fetched_at) <= ttl.as_secs() {
-                return Ok(cached.catalog);
-            }
+    if let Ok(bytes) = fs::read(&cache_path)
+        && let Ok(cached) = serde_json::from_slice::<CatalogCache>(&bytes)
+    {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now.saturating_sub(cached.fetched_at) <= ttl.as_secs() {
+            return Ok(cached.catalog);
         }
     }
     let catalog = public_collection_catalog(client, repository.clone())

@@ -4,8 +4,11 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf};
 
 fn decode(data: &[u8]) -> Vec<f32> {
-    data.chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+    data.as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
         .collect()
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -84,8 +87,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let out = p.process(&wave, controls, 0, true)?;
             pitch = out.debug["pitch"]
-                .chunks_exact(4)
-                .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(i32::from_le_bytes)
                 .collect();
             tensors.extend(
                 out.debug
@@ -134,8 +140,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok_or("missing pitch")?
                 .1;
             pitch = pitch_bytes
-                .chunks_exact(4)
-                .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(i32::from_le_bytes)
                 .collect();
             tensors.extend(
                 out.debug

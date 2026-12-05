@@ -134,8 +134,11 @@ pub(crate) fn fold_deconv_batchnorm(nodes: &mut [Node], outputs: &[u32], recipe:
         }
         let factors = scale
             .data
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
             .collect::<Vec<_>>();
         let groups = conv.attrs[8] as usize;
         let co = channels / groups;
@@ -152,9 +155,9 @@ pub(crate) fn fold_deconv_batchnorm(nodes: &mut [Node], outputs: &[u32], recipe:
         };
         replacement.inputs.push(shift_id as u32);
         let mut folded = weight.data.clone();
-        for (i, b) in folded.chunks_exact_mut(4).enumerate() {
+        for (i, b) in folded.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let channel = (i / kernel) % co + ((i / (kernel * co)) / ci) * co;
-            let value = f32::from_le_bytes(b[..].try_into().unwrap()) * factors[channel];
+            let value = f32::from_le_bytes(*b) * factors[channel];
             b.copy_from_slice(&value.to_le_bytes());
         }
         nodes[weight_id].data = folded;

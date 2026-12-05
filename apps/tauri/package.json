@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420",
-    "lint": "biome lint src tests vite.config.ts --diagnostic-level=error",
+    "lint": "biome lint src tests vite.config.ts --error-on-warnings",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "build": "tsc --noEmit && vite build",
     "build:windows": "pwsh -NoProfile -File ../../scripts/build-windows.ps1",

@@ -147,8 +147,11 @@ fn main() -> Result<(), Error> {
     let mut wave = std::fs::read(&args[3])?;
     wave.resize(samples * 4, 0);
     let wave_f32 = wave
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
         .collect::<Vec<_>>();
     let conversion = ConversionConfig {
         index_ratio: 0.,

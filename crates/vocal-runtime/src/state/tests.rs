@@ -243,8 +243,10 @@ fn aborted_worker_lease_cannot_replace_a_rebuilt_engine() {
 #[test]
 fn stale_config_revision_is_rejected_without_mutation() {
     let context = RuntimeContext::new(RuntimeConfig::default()).expect("context");
-    let mut config = RuntimeConfig::default();
-    config.queue_blocks = 2;
+    let config = RuntimeConfig {
+        queue_blocks: 2,
+        ..Default::default()
+    };
     let snapshot = context.update_config(config, 0).expect("update");
     assert_eq!(snapshot.config_revision, 1);
     let error = context

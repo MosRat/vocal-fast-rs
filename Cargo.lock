@@ -1947,6 +1947,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vocal-obs-testhost"
+version = "0.2.0"
+dependencies = [
+ "libloading",
+ "serde_json",
+]
+
+[[package]]
 name = "vocal-routing"
 version = "0.2.0"
 dependencies = [

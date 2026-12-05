@@ -1,0 +1,13 @@
+[package]
+name = "vocal-obs-testhost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "obs"
+crate-type = ["cdylib", "rlib"]
+
+[dev-dependencies]
+libloading = "0.8"
+serde_json.workspace = true

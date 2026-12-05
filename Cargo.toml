@@ -10,6 +10,7 @@ members = [
     "crates/vocal-session",
     "crates/vocal-ffi",
     "crates/vocal-obs",
+    "crates/vocal-obs-testhost",
     "crates/vocal-tensorrt",
     "crates/vocal-directml",
     "crates/vocal-graph",

@@ -112,4 +112,36 @@ impl AppState {
             .publish(BackendEvent::snapshot(snapshot.clone()));
         Ok(snapshot)
     }
+
+    /// Update voice conversion parameters while an audio session is running or
+    /// idle. Active workers pick up the new controls lock-free before their
+    /// next inference batch.
+    pub fn update_live_conversion(
+        &self,
+        conversion: vocal_types::ConversionConfig,
+        expected_revision: u64,
+    ) -> GuiResult<UiSnapshot> {
+        let _operation = self.operation()?;
+        let (runtime, controls) = {
+            let state = self.lock()?;
+            (
+                state.runtime.clone(),
+                state.audio.as_ref().map(|audio| audio.controls().clone()),
+            )
+        };
+        if let Err(error) = runtime.update_live_conversion(conversion, expected_revision) {
+            return Err(GuiError::idle_update(error));
+        }
+        if let Some(controls) = controls {
+            let _ = controls.set(conversion);
+        }
+        {
+            let mut state = self.lock()?;
+            state.last_error = None;
+        }
+        let snapshot = self.snapshot()?;
+        self.events
+            .publish(BackendEvent::snapshot(snapshot.clone()));
+        Ok(snapshot)
+    }
 }

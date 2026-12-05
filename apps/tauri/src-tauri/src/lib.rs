@@ -1,5 +1,4 @@
 mod audio;
-mod audio_telemetry;
 mod commands;
 mod config;
 mod error;
@@ -95,6 +94,7 @@ pub fn run() {
             commands::inspect_model_artifact,
             commands::pick_model_directory,
             commands::update_config,
+            commands::update_live_conversion,
             commands::prepare_tensorrt_pipeline,
             commands::load_model,
             commands::unload_model,

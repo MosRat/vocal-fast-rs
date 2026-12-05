@@ -337,3 +337,19 @@ fn stop_is_idempotent_when_no_audio_session_exists() {
     assert_eq!(snapshot.lifecycle, LifecycleState::Created);
     assert_eq!(snapshot.boot.phase, BootPhase::Starting);
 }
+
+#[test]
+fn live_conversion_updates_revision_and_rejects_stale_revision() {
+    let state = AppState::new(GuiConfig::default());
+    let mut conversion = state.snapshot().unwrap().config.conversion;
+    conversion.pitch_semitones = 3.5;
+    conversion.rms_mix_rate = 0.75;
+    let updated = state.update_live_conversion(conversion, 0).unwrap();
+    assert_eq!(updated.config_revision, 1);
+    assert_eq!(updated.config.conversion.pitch_semitones, 3.5);
+    assert_eq!(updated.config.conversion.rms_mix_rate, 0.75);
+    let err = state
+        .update_live_conversion(conversion, 0)
+        .expect_err("stale revision must conflict");
+    assert!(matches!(err, GuiError::ConfigConflict { actual: 1, .. }));
+}

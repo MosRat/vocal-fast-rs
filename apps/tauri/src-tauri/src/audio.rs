@@ -1,21 +1,16 @@
-use crate::audio_telemetry::{AudioSample, AudioSampler, WorkerCounters};
 use serde::Serialize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
-use vocal_audio::{
-    AudioError, DuplexWorkerAdapter, RealtimeBufferConfig, StreamConfig, StreamLifecycle,
-    WorkerInputPolicy, WorkerSchedule,
-};
+use vocal_audio::{RealtimeBufferConfig, StreamConfig, StreamLifecycle};
 use vocal_runtime::audio_host::{
     AudioRouteInfo, AudioStartError, AudioStream, OpenedAudioGraph, open_audio_stream,
 };
 use vocal_runtime::{RuntimeConfig, RuntimeContext};
+use vocal_session::{AudioSample, ProcessingSession, SessionControls, WorkerThreadSetup};
 use vocal_types::LifecycleState;
-
-const WORKER_WAIT: Duration = Duration::from_millis(20);
-static SESSION_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,27 +35,15 @@ impl AudioTelemetry {
     }
 }
 
-#[derive(Debug, Default)]
-struct WorkerTelemetry {
-    input_frames: AtomicU64,
-    output_frames: AtomicU64,
-    processing_micros: AtomicU64,
-    processed_blocks: AtomicU64,
-    processed_audio_micros: AtomicU64,
-    failures: AtomicU64,
-}
-
 pub struct AudioSession {
     stream: Option<AudioStream>,
-    stop: Arc<AtomicBool>,
-    worker_alive: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
-    telemetry: Arc<WorkerTelemetry>,
+    session: Option<ProcessingSession>,
+    controls: SessionControls,
     input_device: String,
     output_device: String,
     route: AudioRouteInfo,
-    session_id: String,
-    sampler: AudioSampler,
+    #[cfg(test)]
+    failed_test_worker: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
 }
 
 impl AudioSession {
@@ -77,14 +60,10 @@ impl AudioSession {
         let format = vocal_types::AudioFormat::MONO_48K;
         Self {
             stream: None,
-            stop,
-            worker_alive: Arc::new(AtomicBool::new(false)),
-            join: Some(join),
-            telemetry: Arc::default(),
+            session: None,
+            controls: SessionControls::default(),
             input_device: String::new(),
             output_device: String::new(),
-            session_id: String::new(),
-            sampler: AudioSampler::new(Instant::now()),
             route: AudioRouteInfo {
                 backend: "test",
                 fallback_reason: None,
@@ -95,6 +74,7 @@ impl AudioSession {
                 processing_batch_frames: 0,
                 playback_prefill_micros: 0,
             },
+            failed_test_worker: Some((stop, join)),
         }
     }
 
@@ -103,7 +83,6 @@ impl AudioSession {
         runtime: RuntimeContext,
         report: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<Self, AudioStartError> {
-        let started = Instant::now();
         let stream_config = StreamConfig {
             format: config.input_format,
             block_frames: config.device.block_frames,
@@ -117,217 +96,71 @@ impl AudioSession {
         let queues = buffering.queues;
         let OpenedAudioGraph {
             stream,
-            mut worker,
+            worker,
             input_name,
             output_name,
             mut route,
         } = open_audio_stream(config, stream_config, queues, Arc::clone(&report))?;
-        let mut adapter = DuplexWorkerAdapter::with_batch_frames(
-            &worker,
+
+        let controls = SessionControls::new(config.conversion)
+            .map_err(|error| AudioStartError::from(error.to_string()))?;
+
+        #[cfg(windows)]
+        let worker_setup: Option<WorkerThreadSetup> = Some(Box::new(|worker| {
+            Box::new(worker.register_mmcss("Pro Audio"))
+        }));
+        #[cfg(not(windows))]
+        let worker_setup: Option<WorkerThreadSetup> = None;
+
+        let session = ProcessingSession::start_with_worker_io(
+            runtime,
+            worker,
             config.input_format,
             config.output_format,
-            buffering.batch_frames,
+            buffering,
+            controls.clone(),
+            "vocal-gui-model-worker".into(),
+            Some(report),
+            worker_setup,
         )
-        .map_err(|error| error.to_string())?;
-        route.conversion_delay_micros = adapter.conversion_delay_micros();
-        route.processing_batch_frames = buffering.batch_frames.max(config.device.block_frames);
-        route.playback_prefill_micros = worker.output.config().block_duration().as_micros() as u64
-            * queues.render_prefill_blocks as u64;
-        // Once the device graph is ready, transfer the mutable engine to the
-        // dedicated model worker. The control actor keeps only metadata and
-        // receives the engine back after this worker exits.
-        // Spawn first. A failed OS thread creation must leave the idle engine
-        // in the runtime, rather than dropping an already transferred lease.
-        let (engine_tx, engine_rx) =
-            std::sync::mpsc::sync_channel::<(u64, Box<dyn vocal_engine::InferenceEngine>)>(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
-        let worker_alive = Arc::new(AtomicBool::new(true));
-        let worker_alive_flag = Arc::clone(&worker_alive);
-        let telemetry = Arc::new(WorkerTelemetry::default());
-        let worker_telemetry = Arc::clone(&telemetry);
-        let conversion = config.conversion;
-        let worker_report = Arc::clone(&report);
-        let worker_runtime = runtime.clone();
-        let join = thread::Builder::new()
-            .name("vocal-gui-model-worker".into())
-            .spawn(move || {
-                let Ok((worker_generation, engine)) = engine_rx.recv() else {
-                    worker_alive_flag.store(false, Ordering::Release);
-                    return;
-                };
-                #[cfg(windows)]
-                let _mmcss = worker.register_mmcss("Pro Audio");
-                let mut engine = Some(engine);
-                let mut failure: Option<(String, String)> = None;
-                let mut report_message: Option<String> = None;
-                if let Err(error) = worker_runtime.activate_worker(worker_generation) {
-                    worker_telemetry.failures.fetch_add(1, Ordering::Relaxed);
-                    report_message = Some(error.to_string());
-                    failure = Some((error.code().into(), error.to_string()));
-                    worker_alive_flag.store(false, Ordering::Release);
-                    worker_stop.store(true, Ordering::Release);
-                }
-                let schedule = WorkerSchedule {
-                    // The model context must advance through continuous audio.
-                    // Bounded queues absorb inference bursts without silently
-                    // compressing captured time by discarding stale blocks.
-                    input_policy: WorkerInputPolicy::Fifo,
-                    timeout: Some(WORKER_WAIT),
-                };
-                let mut sequence = 0_u64;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if failure.is_some() {
-                        return;
-                    }
-                    if let Some(worker_engine) = engine.as_mut()
-                        && let Err(error) = worker_engine.reset_stream()
-                    {
-                        failure = Some((error.code().into(), error.to_string()));
-                        report_message = Some(error.to_string());
-                        worker_telemetry.failures.fetch_add(1, Ordering::Relaxed);
-                        worker_stop.store(true, Ordering::Release);
-                        return;
-                    }
-                    while !worker_stop.load(Ordering::Acquire) {
-                        let result = adapter.process_batch_once(
-                            &mut worker,
-                            schedule,
-                            |format, input, discontinuity| {
-                                let started = Instant::now();
-                                let Some(worker_engine) = engine.as_mut() else {
-                                    return Err(AudioError::Processing(
-                                        "model worker lost its engine ownership".into(),
-                                    ));
-                                };
-                                let converted = match (|| {
-                                    if discontinuity {
-                                        worker_engine.reset_stream()?;
-                                    }
-                                    worker_engine
-                                        .process_samples(format, input, sequence, conversion)
-                                })() {
-                                    Ok(converted) => converted,
-                                    Err(error) => {
-                                        failure = Some((error.code().into(), error.to_string()));
-                                        return Err(AudioError::Processing(error.to_string()));
-                                    }
-                                };
-                                worker_telemetry.processing_micros.fetch_add(
-                                    started.elapsed().as_micros() as u64,
-                                    Ordering::Relaxed,
-                                );
-                                worker_telemetry.processed_audio_micros.fetch_add(
-                                    (input.len() / usize::from(format.channels)) as u64 * 1_000_000
-                                        / u64::from(format.sample_rate),
-                                    Ordering::Relaxed,
-                                );
-                                worker_telemetry
-                                    .processed_blocks
-                                    .fetch_add(1, Ordering::Relaxed);
-                                sequence = sequence.wrapping_add(1);
-                                Ok(converted.samples)
-                            },
-                        );
-                        match result {
-                            Ok((input_frames, output_frames)) => {
-                                worker_telemetry
-                                    .input_frames
-                                    .fetch_add(input_frames as u64, Ordering::Relaxed);
-                                worker_telemetry
-                                    .output_frames
-                                    .fetch_add(output_frames as u64, Ordering::Relaxed);
-                            }
-                            Err(
-                                AudioError::Timeout
-                                | AudioError::QueueEmpty
-                                | AudioError::QueueFull,
-                            ) => {}
-                            Err(error) => {
-                                worker_telemetry.failures.fetch_add(1, Ordering::Relaxed);
-                                if failure.is_none() {
-                                    failure = Some(("audio.worker".into(), error.to_string()));
-                                }
-                                worker_alive_flag.store(false, Ordering::Release);
-                                report_message = Some(error.to_string());
-                                worker_stop.store(true, Ordering::Release);
-                                break;
-                            }
-                        }
-                    }
-                }));
-                if result.is_err() {
-                    worker_telemetry.failures.fetch_add(1, Ordering::Relaxed);
-                    failure = Some((
-                        "audio.worker_panic".into(),
-                        "audio model worker panicked".into(),
-                    ));
-                    worker_alive_flag.store(false, Ordering::Release);
-                    report_message = Some("audio worker panicked".into());
-                    worker_stop.store(true, Ordering::Release);
-                }
-                worker_alive_flag.store(false, Ordering::Release);
-                if let Some(engine) = engine.take() {
-                    let _ = worker_runtime.complete_worker(worker_generation, engine, failure);
-                }
-                if let Some(message) = report_message {
-                    worker_report(message);
-                }
-            })
-            .map_err(|error| error.to_string())?;
+        .map_err(|error| AudioStartError::from(error.to_string()))?;
 
-        let lease = match runtime.take_engine_for_worker() {
-            Ok(lease) => lease,
-            Err(error) => {
-                drop(engine_tx);
-                let _ = join.join();
-                return Err(error.to_string().into());
-            }
-        };
-        if let Err(error) = engine_tx.send(lease) {
-            let (generation, engine) = error.0;
-            let _ = runtime.complete_worker(generation, engine, None);
-            let _ = join.join();
-            return Err("model worker exited before receiving its engine"
-                .to_owned()
-                .into());
-        }
+        let metadata = session.metadata();
+        route.conversion_delay_micros = metadata.conversion_delay_micros;
+        route.processing_batch_frames = metadata.processing_batch_frames;
+        route.playback_prefill_micros = metadata.playback_prefill_micros;
 
         Ok(Self {
             stream: Some(stream),
-            stop,
-            worker_alive,
-            join: Some(join),
-            telemetry,
+            session: Some(session),
+            controls,
             input_device: input_name,
             output_device: output_name,
             route,
-            session_id: SESSION_ID.fetch_add(1, Ordering::Relaxed).to_string(),
-            sampler: AudioSampler::new(started),
+            #[cfg(test)]
+            failed_test_worker: None,
         })
     }
 
+    pub fn controls(&self) -> &SessionControls {
+        &self.controls
+    }
+
     pub fn snapshot(&mut self) -> AudioTelemetry {
-        let stats = &self.telemetry;
-        let sample = self.sampler.sample(
-            Instant::now(),
-            WorkerCounters {
-                input_frames: stats.input_frames.load(Ordering::Relaxed),
-                output_frames: stats.output_frames.load(Ordering::Relaxed),
-                processing_micros: stats.processing_micros.load(Ordering::Relaxed),
-                processed_blocks: stats.processed_blocks.load(Ordering::Relaxed),
-                processed_audio_micros: stats.processed_audio_micros.load(Ordering::Relaxed),
-                failures: stats.failures.load(Ordering::Relaxed),
-            },
-            self.stream.as_ref().and_then(AudioStream::latency),
-            self.route.render_format,
-        );
+        let latency = self.stream.as_ref().and_then(AudioStream::latency);
+        let sample = self
+            .session
+            .as_mut()
+            .and_then(|session| session.sample_telemetry(latency));
         let stream_state = self
             .stream
             .as_ref()
             .map(|stream| format!("{:?}", stream.status().lifecycle))
             .unwrap_or_else(|| "Stopped".into());
-        let worker_alive = self.worker_alive.load(Ordering::Acquire);
+        let worker_alive = self
+            .session
+            .as_ref()
+            .is_some_and(ProcessingSession::is_alive);
         let stream_running = self
             .stream
             .as_ref()
@@ -340,12 +173,17 @@ impl AudioSession {
                 .map(|stream| map_stream_state(stream.status().lifecycle))
                 .unwrap_or(LifecycleState::Stopped)
         };
+        let session_id = self
+            .session
+            .as_ref()
+            .map(|session| session.metadata().session_id.clone())
+            .unwrap_or_default();
         AudioTelemetry {
             active: self.stream.is_some() && worker_alive && stream_running,
             state,
             input_device: Some(self.input_device.clone()),
             output_device: Some(self.output_device.clone()),
-            session_id: Some(self.session_id.clone()),
+            session_id: Some(session_id),
             sample,
             stream_state,
             route: Some(self.route.clone()),
@@ -354,7 +192,10 @@ impl AudioSession {
 
     /// Inspect health without stopping device callbacks or joining a thread.
     pub fn failure(&self) -> Option<String> {
-        let worker_dead = !self.worker_alive.load(Ordering::Acquire);
+        let worker_dead = self
+            .session
+            .as_ref()
+            .is_none_or(|session| !session.is_alive());
         let stream_status = self.stream.as_ref().map(AudioStream::status);
         let stream_dead = stream_status
             .is_some_and(|status| !matches!(status.lifecycle, StreamLifecycle::Running));
@@ -362,7 +203,10 @@ impl AudioSession {
             return None;
         }
         let message = if worker_dead {
-            "audio model worker exited unexpectedly".to_owned()
+            self.session
+                .as_ref()
+                .and_then(ProcessingSession::failure)
+                .unwrap_or_else(|| "audio model worker exited unexpectedly".to_owned())
         } else {
             let detail = self
                 .stream
@@ -395,14 +239,18 @@ fn map_stream_state(state: vocal_audio::StreamLifecycle) -> LifecycleState {
 
 impl Drop for AudioSession {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        if let Some(session) = self.session.as_ref() {
+            session.signal_stop();
+        }
         // Stop device callbacks before waiting for the model worker. This
         // prevents a final callback burst from filling the SPSC rings while
         // the worker is unwinding and bounds shutdown work to the already
         // queued audio.
         self.stream.take();
-        if let Some(join) = self.join.take() {
-            // Joining is only valid from a different thread.
+        self.session.take();
+        #[cfg(test)]
+        if let Some((stop, join)) = self.failed_test_worker.take() {
+            stop.store(true, Ordering::Release);
             if join.thread().id() != thread::current().id() {
                 let _ = join.join();
             }

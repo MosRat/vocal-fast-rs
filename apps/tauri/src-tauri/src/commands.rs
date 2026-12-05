@@ -148,6 +148,18 @@ pub async fn update_config(
 }
 
 #[tauri::command]
+pub async fn update_live_conversion(
+    state: State<'_, AppState>,
+    conversion: vocal_types::ConversionConfig,
+    expected_revision: u64,
+) -> GuiResult<UiSnapshot> {
+    run_blocking(state.inner().clone(), move |state| {
+        state.update_live_conversion(conversion, expected_revision)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn prepare_tensorrt_pipeline(
     state: State<'_, AppState>,
     request: PrepareTensorRtRequest,

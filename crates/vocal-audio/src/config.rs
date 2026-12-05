@@ -164,6 +164,65 @@ impl RealtimeBufferConfig {
             queues,
         })
     }
+
+    /// Single-clock host callback buffer policy (for example, an in-process
+    /// DAW or OBS filter that pushes capture and drains render from the same
+    /// callback clock). Without dual-device clock drift, render prefill only
+    /// needs one model batch plus a bounded compute margin.
+    pub fn for_host_callback(
+        stream: StreamConfig,
+        batch_frames: usize,
+        compute_margin_frames: usize,
+    ) -> Result<Self, AudioError> {
+        stream.validate()?;
+        let margin_blocks = compute_margin_frames.div_ceil(stream.block_frames).max(1);
+        if batch_frames == 0 {
+            let input = margin_blocks.checked_add(2).ok_or_else(|| {
+                AudioError::InvalidConfig("host input queue overflows usize".into())
+            })?;
+            let output = margin_blocks.checked_add(2).ok_or_else(|| {
+                AudioError::InvalidConfig("host output queue overflows usize".into())
+            })?;
+            let queues = StreamQueueConfig::new(
+                input.max(stream.queue_blocks),
+                output.max(stream.queue_blocks),
+            )
+            .with_render_prefill(margin_blocks)
+            .validate()?;
+            return Ok(Self {
+                batch_frames: 0,
+                queues,
+            });
+        }
+        let batch_frames = batch_frames.max(stream.block_frames);
+        batch_frames
+            .checked_mul(usize::from(stream.format.channels))
+            .and_then(|samples| samples.checked_mul(std::mem::size_of::<f32>()))
+            .ok_or_else(|| {
+                AudioError::InvalidConfig("host callback batch size overflows usize".into())
+            })?;
+        let batch_blocks = batch_frames.div_ceil(stream.block_frames);
+        let prefill = batch_blocks.checked_add(margin_blocks);
+        let input = batch_blocks.checked_mul(2).and_then(|v| v.checked_add(2));
+        let output = prefill
+            .and_then(|p| p.checked_add(batch_blocks))
+            .and_then(|v| v.checked_add(2));
+        let (Some(prefill), Some(input), Some(output)) = (prefill, input, output) else {
+            return Err(AudioError::InvalidConfig(
+                "host callback queue capacity overflows usize".into(),
+            ));
+        };
+        let queues = StreamQueueConfig::new(
+            input.max(stream.queue_blocks),
+            output.max(stream.queue_blocks),
+        )
+        .with_render_prefill(prefill)
+        .validate()?;
+        Ok(Self {
+            batch_frames,
+            queues,
+        })
+    }
 }
 
 impl Default for StreamConfig {

@@ -221,6 +221,28 @@ mod tests {
     }
 
     #[test]
+    fn host_callback_policy_trims_prefill_without_clock_drift_margin() {
+        let stream = StreamConfig::default();
+        let dual_clock = RealtimeBufferConfig::for_batch(stream, 12_000).unwrap();
+        let host = RealtimeBufferConfig::for_host_callback(stream, 12_000, 960).unwrap();
+        assert_eq!(host.batch_frames, 12_000);
+        assert_eq!(host.queues.render_prefill_blocks, 27);
+        assert!(host.queues.render_prefill_blocks < dual_clock.queues.render_prefill_blocks);
+        assert_eq!(host.queues.input_blocks, 52);
+        assert_eq!(host.queues.output_blocks, 54);
+
+        let passthrough = RealtimeBufferConfig::for_host_callback(stream, 0, 0).unwrap();
+        assert_eq!(passthrough.batch_frames, 0);
+        assert_eq!(passthrough.queues.render_prefill_blocks, 1);
+        assert!(passthrough.queues.output_blocks >= 3);
+
+        assert!(matches!(
+            RealtimeBufferConfig::for_host_callback(stream, usize::MAX, 480),
+            Err(AudioError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
     fn capture_assembler_accounts_for_every_lost_block_in_large_callback() {
         let config = config().with_queue_blocks(1);
         let (mut producer, mut consumer) = AudioRing::new(config).unwrap().split();

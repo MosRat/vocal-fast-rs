@@ -1896,6 +1896,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "vocal-ffi"
+version = "0.2.0"
+dependencies = [
+ "libloading",
+ "serde",
+ "serde_json",
+ "tracing",
+ "vocal-audio",
+ "vocal-engine",
+ "vocal-runtime",
+ "vocal-session",
+ "vocal-types",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "vocal-graph"
 version = "0.2.0"
 dependencies = [

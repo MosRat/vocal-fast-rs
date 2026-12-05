@@ -1,0 +1,34 @@
+[package]
+name = "vocal-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "vocal_fast_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+cpu-graph = ["vocal-engine/cpu-graph", "vocal-runtime/cpu-graph"]
+directml = ["vocal-engine/directml", "vocal-runtime/directml"]
+tensorrt-rtx = ["vocal-engine/tensorrt-rtx", "vocal-runtime/tensorrt-rtx"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+vocal-audio = { workspace = true, default-features = false }
+vocal-engine = { workspace = true, default-features = false }
+vocal-runtime = { workspace = true, default-features = false }
+vocal-session.workspace = true
+vocal-types.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }
+
+[dev-dependencies]
+libloading = "0.8"

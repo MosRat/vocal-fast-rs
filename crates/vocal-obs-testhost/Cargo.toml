@@ -8,6 +8,6 @@ license.workspace = true
 name = "obs"
 crate-type = ["cdylib", "rlib"]
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 libloading = "0.8"
 serde_json.workspace = true

@@ -8,6 +8,6 @@ license.workspace = true
 name = "vocal_fast_obs"
 crate-type = ["cdylib"]
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 serde.workspace = true
 serde_json.workspace = true

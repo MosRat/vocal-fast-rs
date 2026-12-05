@@ -314,6 +314,17 @@ impl RuntimeContext {
         self.request(move |state| state.update_config(config, expected_revision))
     }
 
+    /// Update conversion parameters (`pitch_semitones`, `auto_pitch`,
+    /// `index_ratio`, `protect`, `rms_mix_rate`) while a session is running or
+    /// idle without rebuilding or reclaiming the active worker engine.
+    pub fn update_live_conversion(
+        &self,
+        conversion: vocal_types::ConversionConfig,
+        expected_revision: u64,
+    ) -> RuntimeResult<RuntimeSnapshot> {
+        self.request(move |state| state.update_live_conversion(conversion, expected_revision))
+    }
+
     /// Update display metadata while preserving the resident engine and tensor ownership.
     pub fn edit_model_metadata(
         &self,
@@ -533,6 +544,38 @@ impl RuntimeInner {
         expected_revision: u64,
     ) -> RuntimeResult<RuntimeSnapshot> {
         self.update_config_inner(config, expected_revision, false)
+    }
+
+    fn update_live_conversion(
+        &mut self,
+        conversion: vocal_types::ConversionConfig,
+        expected_revision: u64,
+    ) -> RuntimeResult<RuntimeSnapshot> {
+        self.check_revision(expected_revision)?;
+        if matches!(
+            self.lifecycle,
+            LifecycleState::Loading | LifecycleState::Stopping
+        ) {
+            return Err(RuntimeError::State {
+                state: format!("{:?}", self.lifecycle),
+                action: "update_live_conversion".into(),
+            });
+        }
+        conversion
+            .validate()
+            .map_err(|error| RuntimeError::Config(error.to_string()))?;
+        let mut next = self.config.clone();
+        next.conversion = conversion;
+        if let Some(store) = &self.config_store {
+            store.save(&next)?;
+        }
+        if let Some(engine_config) = self.engine_config.as_mut() {
+            engine_config.conversion = conversion;
+        }
+        self.config = next;
+        self.config_revision = self.config_revision.saturating_add(1);
+        self.last_config_update = ConfigUpdateKind::HotReload;
+        Ok(self.snapshot())
     }
 
     fn update_config_inner(

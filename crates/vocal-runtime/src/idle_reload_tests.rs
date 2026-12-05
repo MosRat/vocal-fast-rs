@@ -378,6 +378,30 @@ fn worker_ownership_blocks_idle_updates_until_the_engine_returns() {
 }
 
 #[test]
+fn live_conversion_updates_while_worker_owns_engine_and_rejects_stopping() {
+    let runtime = RuntimeContext::new(RuntimeConfig::default()).unwrap();
+    runtime.load_model_descriptor(descriptor()).unwrap();
+    runtime.start_processing().unwrap();
+    let (generation, engine) = runtime.take_engine_for_worker().unwrap();
+    runtime.activate_worker(generation).unwrap();
+
+    let mut conversion = runtime.config().unwrap().conversion;
+    conversion.pitch_semitones = 4.5;
+    conversion.protect = 0.25;
+    let updated = runtime.update_live_conversion(conversion, 1).unwrap();
+    assert_eq!(updated.config_revision, 2);
+    assert_eq!(updated.last_config_update, ConfigUpdateKind::HotReload);
+    assert_eq!(updated.config.conversion.pitch_semitones, 4.5);
+    assert_eq!(updated.config.conversion.protect, 0.25);
+
+    runtime.stop_processing().unwrap();
+    assert!(runtime.update_live_conversion(conversion, 2).is_err());
+
+    runtime.complete_worker(generation, engine, None).unwrap();
+    assert_eq!(runtime.config().unwrap().conversion.pitch_semitones, 4.5);
+}
+
+#[test]
 fn duplicate_start_or_error_clear_cannot_reset_an_active_actor_engine() {
     let runtime = RuntimeContext::new(RuntimeConfig::default()).unwrap();
     runtime.load_model_descriptor(descriptor()).unwrap();

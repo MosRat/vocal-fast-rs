@@ -58,11 +58,7 @@ pub fn run() {
                 .join("config.json");
             let state = app.state::<AppState>().inner().clone();
             let handle = app.handle().clone();
-            let cache_path = app
-                .path()
-                .app_cache_dir()
-                .ok()
-                .map(|path| path.join("vocal-fast").join("tensorrt"));
+            let cache_path = Some(vocal_runtime::DataPaths::resolve().tensorrt_pipelines_dir());
             startup::launch(handle, state, path, cache_path);
             Ok(())
         })

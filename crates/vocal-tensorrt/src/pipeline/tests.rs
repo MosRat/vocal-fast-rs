@@ -1,6 +1,7 @@
 use super::{
     GraphReplayMode, RvcCudaGraphStats, RvcRealtimeConfig, RvcTrtProfile, SYNTH_RANDOM_SEED,
-    fill_standard_normal, profile::frame_shape, realtime_crop_for_samples,
+    buffers::fill_standard_normal,
+    profile::{frame_shape, realtime_crop_for_samples},
 };
 
 #[test]
@@ -204,10 +205,10 @@ fn audio_download_rejects_unwritten_static_tail_capacity() {
     // 44960 input samples produce 281 context frames, but a realtime
     // plan writes just 31 after skip_head=250. The larger allocation is
     // not an output length, even if its stale contents happen to be finite.
-    assert!(super::validate_audio_binding(&[1, 1, 31 * 400], 281 * 400).is_err());
-    assert!(super::validate_audio_binding(&[1, 1, 31 * 400], 31 * 400).is_ok());
-    assert!(super::validate_audio_binding(&[1, 1, 281 * 400], 280 * 400).is_ok());
-    assert!(super::validate_audio_binding(&[1, 1, -1], 400).is_err());
+    assert!(super::output::validate_audio_binding(&[1, 1, 31 * 400], 281 * 400).is_err());
+    assert!(super::output::validate_audio_binding(&[1, 1, 31 * 400], 31 * 400).is_ok());
+    assert!(super::output::validate_audio_binding(&[1, 1, 281 * 400], 280 * 400).is_ok());
+    assert!(super::output::validate_audio_binding(&[1, 1, -1], 400).is_err());
 }
 
 #[test]

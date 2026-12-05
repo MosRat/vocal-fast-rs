@@ -4,6 +4,7 @@ mod config;
 mod error;
 mod events;
 mod model_commands;
+mod obs;
 mod preparation;
 mod routing;
 mod snapshot;
@@ -89,6 +90,10 @@ pub fn run() {
             routing::routing_apply,
             routing::routing_restore,
             routing::routing_open_help,
+            obs::obs_plugin_status,
+            obs::obs_plugin_install,
+            obs::obs_plugin_uninstall,
+            obs::obs_pick_directory,
             commands::list_processing_backends,
             commands::list_models,
             commands::inspect_model_artifact,

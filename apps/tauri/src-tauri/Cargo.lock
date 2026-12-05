@@ -4348,6 +4348,7 @@ dependencies = [
  "vocal-audio",
  "vocal-engine",
  "vocal-model",
+ "vocal-obs-install",
  "vocal-routing",
  "vocal-runtime",
  "vocal-session",
@@ -4383,6 +4384,17 @@ dependencies = [
  "tracing",
  "vocal-types",
  "zip",
+]
+
+[[package]]
+name = "vocal-obs-install"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

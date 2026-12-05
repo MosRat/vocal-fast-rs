@@ -14,6 +14,7 @@ import { renderComponentBadges } from './model-components';
 import { preparationActive, renderPreparationProgress } from './preparation-progress';
 import { routeCopy } from './router';
 import type { ModelManagement } from './model-management';
+import type { ObsIntegration } from './obs-integration';
 import type { RoutingWizard } from './routing-wizard';
 import type { AppState } from './app-state';
 import { pipelineBusy, configLocked, conversionLocked, modelSelectionLabel } from './workspace-selectors';
@@ -107,7 +108,7 @@ function renderModelCatalog(state: AppState, locked: boolean): string {
 }
 
 export function renderWorkspace(state: AppState, appRoot: HTMLElement, routingWizard: RoutingWizard,
-  modelManagement: ModelManagement, wireHandlers: () => void, splash: boolean): void {
+  modelManagement: ModelManagement, obsIntegration: ObsIntegration, wireHandlers: () => void, splash: boolean): void {
   const view = appRoot.cloneNode(false) as HTMLElement;
   if (splash) {
     document.documentElement.classList.add('splash-window');
@@ -174,9 +175,14 @@ export function renderWorkspace(state: AppState, appRoot: HTMLElement, routingWi
     const workspace = content.querySelector<HTMLElement>('.workspace-grid');
     workspace?.classList.add(`route-${state.activeSection}`);
     workspace?.insertAdjacentHTML('beforeend',modelManagement.render(state.modelCatalog,modelLocked));
+    content.querySelector('.audio-panel')?.insertAdjacentHTML('beforeend', obsIntegration.render('obs-audio'));
     content.querySelector('.audio-panel')?.insertAdjacentHTML('beforeend', routingWizard.render('routing-audio', configLocked(state) || !!state.automaticSaveRequest || state.automaticConfigIsDirty() || state.draftConflict));
     const settingsAudio = content.querySelector('#settings-inputDevice')?.closest('.settings-card');
+    settingsAudio?.insertAdjacentHTML('beforeend', obsIntegration.render('obs-settings'));
     settingsAudio?.insertAdjacentHTML('beforeend', routingWizard.render('routing-settings', configLocked(state) || !!state.automaticSaveRequest || state.automaticConfigIsDirty() || state.draftConflict));
+    if (state.activeSection === 'audio' || state.activeSection === 'settings') {
+      obsIntegration.ensureLoaded();
+    }
     const seenTargets = new Set<string>();
     content.querySelectorAll<HTMLElement>('[data-section-target]').forEach((panel) => {
       const target = panel.dataset.sectionTarget;

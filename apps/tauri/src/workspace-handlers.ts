@@ -3,6 +3,7 @@ import { defaultConfig, type GuiConfig, type ModelCatalog, isWorkspaceRoute } fr
 import { on } from './view';
 import type { ViewRoute } from './router';
 import type { ModelManagement } from './model-management';
+import type { ObsIntegration } from './obs-integration';
 import type { RoutingWizard } from './routing-wizard';
 import { call, type AppActions } from './app-actions';
 import type { WindowActions } from './window-actions';
@@ -56,10 +57,12 @@ interface WorkspaceBindings {
   windowActions: WindowActions;
   routingWizard: RoutingWizard;
   modelManagement: ModelManagement;
+  obsIntegration: ObsIntegration;
   render: () => void;
 }
 
-export function wireHandlers({ state, actions, commands, windowActions, routingWizard, modelManagement, render }: WorkspaceBindings): void {
+export function wireHandlers({ state, actions, commands, windowActions, routingWizard, modelManagement, obsIntegration, render }: WorkspaceBindings): void {
+  obsIntegration.wire();
   routingWizard.wire(configLocked(state) || !!state.automaticSaveRequest || state.automaticConfigIsDirty() || state.draftConflict);
   modelManagement.wire(state.busy || pipelineBusy(state) || !!state.snapshot?.audio.active || state.snapshot?.lifecycle==='running' || state.snapshot?.lifecycle==='loading' || state.snapshot?.lifecycle==='stopping');
   const byId = <T extends HTMLElement>(id: string) => document.querySelector<T>(`#${id}`);

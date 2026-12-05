@@ -11,6 +11,7 @@ import './directml-settings.css';
 import './cpu-settings.css';
 import './model-management.css';
 import './routing-wizard.css';
+import './obs-integration.css';
 import { installNativeInteractionGuards, openAuxiliaryWindow, runningInTauri } from './native-window';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
@@ -32,13 +33,13 @@ const appRoot = root;
 const state = new AppState(routeFromLocation(), readStoredTheme());
 const actions = createAppActions(state, render, scheduleRender);
 const windowActions = createWindowActions(state, actions, render);
-const { routingWizard, modelManagement } = createWorkspaceTools(state, actions, windowActions, render, scheduleRender);
+const { routingWizard, modelManagement, obsIntegration } = createWorkspaceTools(state, actions, windowActions, render, scheduleRender);
 const commands = createSessionCommands(state, actions, render);
-const bindings = { state, actions, commands, windowActions, routingWizard, modelManagement, render };
+const bindings = { state, actions, commands, windowActions, routingWizard, modelManagement, obsIntegration, render };
 const { connect, resyncSnapshot } = createBackendConnection(state, actions, modelManagement, render, scheduleRender, isSplashWindow);
 
 function render(): void {
-  renderWorkspace(state, appRoot, routingWizard, modelManagement,
+  renderWorkspace(state, appRoot, routingWizard, modelManagement, obsIntegration,
     () => wireHandlers(bindings), isSplashWindow());
 }
 

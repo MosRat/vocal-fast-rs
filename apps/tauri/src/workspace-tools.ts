@@ -2,6 +2,7 @@ import { runningInTauri } from './native-window';
 import { defaultConfig, type ModelCatalog, type Snapshot } from './types';
 import { navigate as commitRoute } from './router';
 import { ModelManagement } from './model-management';
+import { ObsIntegration } from './obs-integration';
 import { RoutingWizard } from './routing-wizard';
 import { call, type AppActions } from './app-actions';
 import type { WindowActions } from './window-actions';
@@ -56,5 +57,10 @@ export function createWorkspaceTools(state: AppState, actions: AppActions, windo
       scheduleRender();
     },
   });
-  return { routingWizard, modelManagement };
+  const obsIntegration = new ObsIntegration({
+    invoke: call,
+    native: runningInTauri,
+    changed: scheduleRender,
+  });
+  return { routingWizard, modelManagement, obsIntegration };
 }

@@ -1,0 +1,13 @@
+[package]
+name = "vocal-obs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "vocal_fast_obs"
+crate-type = ["cdylib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

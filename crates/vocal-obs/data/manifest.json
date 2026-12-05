@@ -1,0 +1,14 @@
+{
+  "display_name": "Vocal Fast Voice Changer",
+  "id": "vocal-fast-obs",
+  "version": "0.2.0",
+  "os_arch": "windows-x64",
+  "name": "Vocal Fast Voice Changer",
+  "description": "Real-time AI voice conversion audio filter powered by vocal-fast-rs without virtual audio cables.",
+  "long_description": "Adds a native in-process OBS Studio audio filter that runs Vocal Fast voice conversion models directly on any OBS audio source (such as your microphone) using TensorRT RTX, DirectML, or CPU.",
+  "urls": {
+    "homepage": "https://github.com/MosRat/vocal-fast-rs",
+    "repository": "https://github.com/MosRat/vocal-fast-rs",
+    "issues": "https://github.com/MosRat/vocal-fast-rs/issues"
+  }
+}

@@ -4273,7 +4273,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vocal-audio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "thiserror 2.0.21",
@@ -4286,7 +4286,7 @@ dependencies = [
 
 [[package]]
 name = "vocal-cpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cc",
  "rustfft",
@@ -4301,7 +4301,7 @@ dependencies = [
 
 [[package]]
 name = "vocal-directml"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cc",
  "half",
@@ -4317,7 +4317,7 @@ dependencies = [
 
 [[package]]
 name = "vocal-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "half",
  "prost",
@@ -4335,7 +4335,7 @@ dependencies = [
 
 [[package]]
 name = "vocal-fast-tauri"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "mimalloc",
  "rfd",
@@ -4361,7 +4361,7 @@ dependencies = [
 
 [[package]]
 name = "vocal-graph"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "half",
  "serde",
@@ -4373,7 +4373,7 @@ dependencies = [
 
 [[package]]
 name = "vocal-model"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "half",
  "prost",
@@ -4388,7 +4388,7 @@ dependencies = [
 
 [[package]]
 name = "vocal-obs-install"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4399,7 +4399,7 @@ dependencies = [
 
 [[package]]
 name = "vocal-routing"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libloading 0.8.9",
  "serde",
@@ -4412,7 +4412,7 @@ dependencies = [
 
 [[package]]
 name = "vocal-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "fs2",
@@ -4435,7 +4435,7 @@ dependencies = [
 
 [[package]]
 name = "vocal-session"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -4448,7 +4448,7 @@ dependencies = [
 
 [[package]]
 name = "vocal-tensorrt"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cc",
  "half",
@@ -4464,7 +4464,7 @@ dependencies = [
 
 [[package]]
 name = "vocal-types"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",

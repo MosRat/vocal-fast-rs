@@ -176,6 +176,41 @@ try {
         Write-Host "DirectML SDK: $DirectMlRoot"
     }
 
+    # Build the shared C ABI core DLL (`vocal_fast_core.dll`), thin OBS shim
+    # (`vocal-fast-obs.dll`), and CLI installer helper (`vocal-fast.exe`).
+    # Plugin DLLs always use `release-plugin` (`panic = "unwind"`) in Release
+    # so panics cannot terminate obs64.exe.
+    $pluginProfile = if ($Profile -eq "Release") { "release-plugin" } else { "dev" }
+    $pluginOutSubdir = if ($Profile -eq "Release") { "release-plugin" } else { "debug" }
+    $cliProfile = if ($Profile -eq "Release") { "release" } else { "dev" }
+    $cliOutSubdir = if ($Profile -eq "Release") { "release" } else { "debug" }
+    $workspaceManifest = Join-Path $repoRoot "Cargo.toml"
+    $ffiBuildArgs = @(
+        "build", "--manifest-path", $workspaceManifest,
+        "-p", "vocal-ffi", "--profile", $pluginProfile, "--locked"
+    )
+    if ($features) { $ffiBuildArgs += @("--features", ($features -join ",")) }
+    Invoke-Checked cargo $ffiBuildArgs
+    Invoke-Checked cargo @(
+        "build", "--manifest-path", $workspaceManifest,
+        "-p", "vocal-obs", "--profile", $pluginProfile, "--locked"
+    )
+    Invoke-Checked cargo @(
+        "build", "--manifest-path", $workspaceManifest,
+        "-p", "vocal-fast", "--profile", $cliProfile, "--locked"
+    )
+
+    $coreDllPath = Join-Path $cargoTarget "$pluginOutSubdir/vocal_fast_core.dll"
+    $obsDllPath = Join-Path $cargoTarget "$pluginOutSubdir/vocal_fast_obs.dll"
+    $cliExePath = Join-Path $cargoTarget "$cliOutSubdir/vocal-fast.exe"
+    foreach ($built in @($coreDllPath, $obsDllPath, $cliExePath)) {
+        if (-not (Test-Path -LiteralPath $built)) {
+            throw "Expected plugin/helper artifact missing: $built"
+        }
+    }
+    $runtimeFiles += Get-Item -LiteralPath $coreDllPath
+    $runtimeFiles += Get-Item -LiteralPath $cliExePath
+
     # Keep an explicit resource allowlist; old target DLLs must not leak into
     # installers. System D3D12/DXGI and GPU drivers are supplied by Windows.
     $stageDir = Join-Path $cargoTarget "windows-runtime/$Profile-$Backend"
@@ -226,9 +261,29 @@ try {
         $resources["$stageResourcePath/$relative"] = $relative
     }
 
+    # Stage OBS plugin bundle under obs-plugin/ for one-click install and NSIS hooks.
+    $obsRelativeDll = "obs-plugin/bin/64bit/vocal-fast-obs.dll"
+    Copy-RuntimeFile $obsDllPath (Join-Path $stageDir $obsRelativeDll)
+    $resources["$stageResourcePath/$obsRelativeDll"] = $obsRelativeDll
+    $obsDataRoot = Join-Path $repoRoot "crates/vocal-obs/data"
+    foreach ($dataFile in @(Get-ChildItem -LiteralPath $obsDataRoot -Recurse -File)) {
+        $relData = [IO.Path]::GetRelativePath($obsDataRoot, $dataFile.FullName).Replace('\', '/')
+        $relative = "obs-plugin/data/$relData"
+        Copy-RuntimeFile $dataFile.FullName (Join-Path $stageDir $relative)
+        $resources["$stageResourcePath/$relative"] = $relative
+    }
+
     $overridePath = Join-Path $reportDir "tauri.runtime.conf.json"
-    @{ bundle = @{ resources = $resources } } |
-        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $overridePath -Encoding utf8NoBOM
+    @{
+        bundle = @{
+            resources = $resources
+            windows = @{
+                nsis = @{
+                    installerHooks = "nsis/hooks.nsh"
+                }
+            }
+        }
+    } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $overridePath -Encoding utf8NoBOM
     Set-Location -LiteralPath $appRoot
     if (-not (Test-Path "node_modules/@tauri-apps/cli/tauri.js")) {
         Invoke-Checked npm.cmd @("ci")
@@ -259,6 +314,11 @@ try {
     }
     foreach ($file in $cudaNoticeFiles) {
         Copy-RuntimeFile $file.FullName (Join-Path $outputDir "licenses/cuda/$($file.Name)")
+    }
+    Copy-RuntimeFile $obsDllPath (Join-Path $outputDir $obsRelativeDll)
+    foreach ($dataFile in @(Get-ChildItem -LiteralPath $obsDataRoot -Recurse -File)) {
+        $relData = [IO.Path]::GetRelativePath($obsDataRoot, $dataFile.FullName).Replace('\', '/')
+        Copy-RuntimeFile $dataFile.FullName (Join-Path $outputDir "obs-plugin/data/$relData")
     }
     $artifacts = @((Get-Item -LiteralPath $binaryPath))
     if (-not $NoBundle) {

@@ -28,6 +28,7 @@ def normalize(raw: str) -> str:
 def files(root: Path) -> dict[str, Path]:
     return {
         "workspace": root / "Cargo.toml",
+        "obs_manifest": root / "crates/vocal-obs/data/manifest.json",
         "tauri_package": root / "apps/tauri/package.json",
         "tauri_package_lock": root / "apps/tauri/package-lock.json",
         "tauri_cargo": root / "apps/tauri/src-tauri/Cargo.toml",
@@ -71,8 +72,14 @@ def read_versions(root: Path) -> dict[str, str]:
     if config_match is None:
         raise ValueError("tauri.conf.json version is missing")
 
+    obs_manifest = paths["obs_manifest"].read_text(encoding="utf-8")
+    obs_match = re.search(r'(?m)^\s*"version"\s*:\s*"([^"]+)"', obs_manifest)
+    if obs_match is None:
+        raise ValueError("crates/vocal-obs/data/manifest.json version is missing")
+
     result = {
         "workspace": normalize(workspace_match.group(1)),
+        "obs_manifest": normalize(obs_match.group(1)),
         "tauri_package": normalize(package_match.group(1)),
         "tauri_package_lock": next(iter(package_lock_versions)),
         "tauri_cargo": normalize(cargo_match.group(1)),
@@ -145,6 +152,15 @@ def set_version(root: Path, version: str) -> None:
         "Tauri configuration version",
     )
     paths["tauri_config"].write_text(config, encoding="utf-8", newline="\n")
+
+    obs_manifest = paths["obs_manifest"].read_text(encoding="utf-8")
+    obs_manifest = replace_once(
+        obs_manifest,
+        r'(?m)^(\s*"version"\s*:\s*)"[^"]+"',
+        version,
+        "OBS plugin manifest version",
+    )
+    paths["obs_manifest"].write_text(obs_manifest, encoding="utf-8", newline="\n")
 
 
 def bump(base: str, kind: str) -> str:

@@ -8,8 +8,8 @@ core workspace.
 
 ```powershell
 cargo fmt --all -- --check
-cargo check --workspace --exclude vocal-cpu --exclude vocal-tensorrt
-cargo test --workspace --exclude vocal-cpu --exclude vocal-tensorrt
+cargo check --workspace
+cargo test --workspace
 git diff --check
 ```
 

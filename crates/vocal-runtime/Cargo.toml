@@ -5,12 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+audio-host = ["dep:cpal", "dep:vocal-audio"]
 cpu-graph = ["vocal-engine/cpu-graph"]
 default = []
 tensorrt-rtx = ["vocal-engine/tensorrt-rtx", "dep:vocal-tensorrt"]
 directml = ["vocal-engine/directml", "dep:vocal-directml"]
 
 [dependencies]
+cpal = { version = "0.18", optional = true }
+vocal-audio = { workspace = true, optional = true, features = ["cpal-backend", "wasapi-backend"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -22,8 +25,8 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 sha2 = "0.10"
 fs2 = "0.4"
 zip = { version = "8", default-features = false, features = ["deflate"] }
-vocal-tensorrt = { path = "../vocal-tensorrt", optional = true }
-vocal-directml = { path = "../vocal-directml", optional = true }
+vocal-tensorrt = { path = "../vocal-tensorrt", optional = true, features = ["native"] }
+vocal-directml = { path = "../vocal-directml", optional = true, features = ["native"] }
 
 [target.'cfg(windows)'.dependencies]
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }

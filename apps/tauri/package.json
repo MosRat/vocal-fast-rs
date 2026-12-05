@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420",
+    "lint": "biome lint src tests vite.config.ts --diagnostic-level=error",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
     "build": "tsc --noEmit && vite build",
     "build:windows": "pwsh -NoProfile -File ../../scripts/build-windows.ps1",
@@ -16,8 +17,9 @@
     "morphdom": "^2.7.8"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.10",
     "@tauri-apps/cli": "^2.9.0",
-    "typescript": "latest",
-    "vite": "latest"
+    "typescript": "7.0.2",
+    "vite": "8.3.8"
   }
 }

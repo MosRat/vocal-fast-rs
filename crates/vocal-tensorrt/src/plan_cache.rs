@@ -1,13 +1,12 @@
 //! Per-stage immutable plans. Runtime controls and retrieval indices are not
 //! graph inputs; unchanged acoustic plans can be reused across voice models.
 use std::{
-    collections::hash_map::DefaultHasher,
     fs,
-    hash::{Hash, Hasher},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use vocal_model::ModelPackage;
 
 use crate::{NativeBuildError, NativeBuildOptions, cache_io};
@@ -78,25 +77,39 @@ fn effective_options(stage: &str, options: &NativeBuildOptions) -> serde_json::V
     value
 }
 
+// Keep the on-disk receipt width while using a reproducible digest of explicit bytes.
+fn digest_u64(digest: impl AsRef<[u8]>) -> u64 {
+    u64::from_le_bytes(digest.as_ref()[..8].try_into().expect("SHA256 digest"))
+}
+
+fn update_field(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
 pub(crate) fn synth_signature(package: &ModelPackage) -> Result<u64, NativeBuildError> {
-    let mut hash = DefaultHasher::new();
+    let mut hash = Sha256::new();
     let config = package
         .rvc_synth_config()
         .map_err(|e| NativeBuildError::Api(e.to_string()))?;
-    serde_json::to_vec(&config)
-        .map_err(|e| NativeBuildError::Api(e.to_string()))?
-        .hash(&mut hash);
+    update_field(
+        &mut hash,
+        &serde_json::to_vec(&config).map_err(|e| NativeBuildError::Api(e.to_string()))?,
+    );
     for tensor in package
         .tensors
         .iter()
         .filter(|t| !t.name.starts_with("aux."))
     {
-        tensor.name.hash(&mut hash);
-        (tensor.dtype as u8).hash(&mut hash);
-        tensor.shape.hash(&mut hash);
-        tensor.data.hash(&mut hash);
+        update_field(&mut hash, tensor.name.as_bytes());
+        hash.update([tensor.dtype as u8]);
+        hash.update((tensor.shape.len() as u64).to_le_bytes());
+        for dim in &tensor.shape {
+            hash.update(dim.to_le_bytes());
+        }
+        update_field(&mut hash, &tensor.data);
     }
-    Ok(hash.finish())
+    Ok(digest_u64(hash.finalize()))
 }
 
 /// Memoize the content signature by immutable file identity. Complete voice
@@ -105,12 +118,16 @@ pub(crate) fn synth_signature(package: &ModelPackage) -> Result<u64, NativeBuild
 pub(crate) fn source_signature(root: &Path, source: &Path) -> Result<u64, NativeBuildError> {
     let path = fs::canonicalize(source)?;
     let metadata = fs::metadata(&path)?;
-    let mut identity = DefaultHasher::new();
-    "vocal-trt-source-signature-v1".hash(&mut identity);
-    path.hash(&mut identity);
-    metadata.len().hash(&mut identity);
-    metadata.modified()?.hash(&mut identity);
-    let key = identity.finish();
+    let modified_ns = match metadata.modified()?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_nanos() as i128,
+        Err(before_epoch) => -(before_epoch.duration().as_nanos() as i128),
+    };
+    let mut identity = Sha256::new();
+    identity.update(b"vocal-trt-source-signature-v2");
+    update_field(&mut identity, path.as_os_str().as_encoded_bytes());
+    identity.update(metadata.len().to_le_bytes());
+    identity.update(modified_ns.to_le_bytes());
+    let key = digest_u64(identity.finalize());
     let receipt_path = root.join("sources").join(format!("{key:016x}.json"));
     if fs::metadata(&receipt_path).is_ok_and(|m| m.len() <= 4096)
         && let Ok(bytes) = fs::read(&receipt_path)
@@ -121,9 +138,7 @@ pub(crate) fn source_signature(root: &Path, source: &Path) -> Result<u64, Native
         return Ok(receipt.hash);
     }
     let bytes = cache_io::map(&path)?;
-    let mut hash = DefaultHasher::new();
-    bytes[..].hash(&mut hash);
-    let hash = hash.finish();
+    let hash = digest_u64(Sha256::digest(&bytes[..]));
     let receipt = Receipt {
         key,
         bytes: bytes.len() as u64,
@@ -142,21 +157,22 @@ pub(crate) fn key(
     source: Option<u64>,
     synth_signature: Option<u64>,
 ) -> Result<u64, NativeBuildError> {
-    let mut hash = DefaultHasher::new();
-    "vocal-trt-stage-cache-v3".hash(&mut hash);
-    crate::BUILDER_FINGERPRINT.hash(&mut hash);
-    std::env::consts::OS.hash(&mut hash);
-    std::env::consts::ARCH.hash(&mut hash);
-    // RTX serializes this process policy into plans. A plan built with TF32
-    // allowed can deserialize but cannot create a context under override=0.
-    std::env::var_os("NVIDIA_TF32_OVERRIDE").hash(&mut hash);
-    stage.hash(&mut hash);
-    effective_options(stage, options)
-        .to_string()
-        .hash(&mut hash);
-    source.hash(&mut hash);
-    synth_signature.hash(&mut hash);
-    Ok(hash.finish())
+    // RTX serializes the TF32 process policy into plans.
+    let policy = std::env::var_os("NVIDIA_TF32_OVERRIDE");
+    let fields = (
+        "vocal-trt-stage-cache-v4",
+        crate::BUILDER_FINGERPRINT,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        policy.as_ref().map(|value| value.as_encoded_bytes()),
+        stage,
+        effective_options(stage, options),
+        source,
+        synth_signature,
+    );
+    let bytes =
+        serde_json::to_vec(&fields).map_err(|error| NativeBuildError::Api(error.to_string()))?;
+    Ok(digest_u64(Sha256::digest(bytes)))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -197,9 +213,7 @@ impl Entry {
                 return None;
             }
             let bytes = cache_io::map(&self.path).ok()?;
-            let mut hash = DefaultHasher::new();
-            bytes[..].hash(&mut hash);
-            (hash.finish() == receipt.hash).then_some(())
+            (digest_u64(Sha256::digest(&bytes[..])) == receipt.hash).then_some(())
         };
         check().is_some()
     }
@@ -209,12 +223,10 @@ impl Entry {
         if bytes.is_empty() {
             return Err(NativeBuildError::Argument("empty compiled plan".into()));
         }
-        let mut hash = DefaultHasher::new();
-        bytes[..].hash(&mut hash);
         let receipt = Receipt {
             key: self.key,
             bytes: bytes.len() as u64,
-            hash: hash.finish(),
+            hash: digest_u64(Sha256::digest(&bytes[..])),
         };
         cache_io::publish(
             &self.receipt_path(),

@@ -1,19 +1,54 @@
 mod build_support;
 
-use std::{
-    env, fs,
-    hash::{Hash, Hasher},
-    path::PathBuf,
-    process::Command,
-};
+use std::{env, fs, path::PathBuf, process::Command, time::UNIX_EPOCH};
+
+// Length-prefix each component so changes at input boundaries affect the cache key.
+fn fingerprint_part(state: &mut u64, bytes: &[u8]) {
+    for byte in (bytes.len() as u64).to_le_bytes().iter().chain(bytes) {
+        *state = (*state ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+    }
+}
+
+fn installed_sdk(directory: &str, marker: &str, variable: &str) -> PathBuf {
+    let directory =
+        PathBuf::from(env::var_os("ProgramFiles").expect("ProgramFiles is unset")).join(directory);
+    println!("cargo:rerun-if-changed={}", directory.display());
+    fs::read_dir(&directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.join(marker).is_file())
+        .max_by_key(|path| {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .trim_start_matches('v')
+                .split('.')
+                .map(|part| part.parse::<u32>().unwrap_or(0))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "compatible SDK missing under {}; set {variable}",
+                directory.display()
+            )
+        })
+}
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_support.rs");
+    if env::var_os("CARGO_FEATURE_NATIVE").is_none() {
+        return;
+    }
     for variable in [
         "TENSORRT_RTX_ROOT",
         "TRT_RTX_ROOT",
         "TENSORRT_ROOT",
         "TRT_ROOT",
         "CUDA_PATH",
+        "ProgramFiles",
     ] {
         println!("cargo:rerun-if-env-changed={variable}");
     }
@@ -23,16 +58,36 @@ fn main() {
         .or_else(|| env::var_os("TRT_ROOT"))
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(r"C:\Program Files\NVIDIA Corporation\TensorRT-RTX\1.6.1.120")
+            installed_sdk(
+                "NVIDIA Corporation/TensorRT-RTX",
+                "lib/tensorrt_rtx_1_6.lib",
+                "TENSORRT_RTX_ROOT",
+            )
         });
     let c = env::var_os("CUDA_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4")
+            installed_sdk(
+                "NVIDIA GPU Computing Toolkit/CUDA",
+                "bin/nvcc.exe",
+                "CUDA_PATH",
+            )
         });
+    for input in [
+        r.join("include"),
+        r.join("lib/tensorrt_rtx_1_6.lib"),
+        r.join("lib/tensorrt_onnxparser_rtx_1_6.lib"),
+        c.join("include"),
+        c.join("lib/x64/cudart.lib"),
+        c.join("lib/x64/cufft.lib"),
+        c.join("bin/nvcc.exe"),
+    ] {
+        println!("cargo:rerun-if-changed={}", input.display());
+    }
+    println!("cargo:rustc-env=VOCAL_TRT_SDK_ROOT={}", r.display());
     // Native graphs are statically linked: a nonexistent DLL's timestamp
     // cannot invalidate plans after graph fixes. Hash builder sources instead.
-    let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
+    let mut fingerprint = 0xcbf29ce484222325_u64;
     for file in [
         "native/bridge.h",
         "native/common.cpp",
@@ -54,10 +109,11 @@ fn main() {
         "src/graph.rs",
     ] {
         println!("cargo:rerun-if-changed={file}");
-        file.hash(&mut fingerprint);
-        fs::read(file)
-            .expect("builder source exists")
-            .hash(&mut fingerprint);
+        fingerprint_part(&mut fingerprint, file.as_bytes());
+        fingerprint_part(
+            &mut fingerprint,
+            &fs::read(file).expect("builder source exists"),
+        );
     }
     for file in [
         r.join("include/NvInferVersion.h"),
@@ -66,15 +122,21 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={}", file.display());
         if file.extension().is_some_and(|ext| ext == "h") {
-            fs::read(&file).ok().hash(&mut fingerprint);
+            fingerprint_part(&mut fingerprint, &fs::read(&file).unwrap_or_default());
         } else if let Ok(metadata) = fs::metadata(file) {
-            metadata.len().hash(&mut fingerprint);
-            metadata.modified().ok().hash(&mut fingerprint);
+            fingerprint_part(&mut fingerprint, &metadata.len().to_le_bytes());
+            if let Some(time) = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            {
+                fingerprint_part(&mut fingerprint, &time.as_nanos().to_le_bytes());
+            }
         }
     }
     println!(
         "cargo:rustc-env=VOCAL_TRT_BUILDER_FINGERPRINT={:016x}",
-        fingerprint.finish()
+        fingerprint
     );
     for file in [
         "native/bridge.h",

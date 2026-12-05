@@ -21,7 +21,7 @@ created with the default `GITHUB_TOKEN`.
 
 TensorRT-RTX is downloaded in an Ubuntu container job and passed to a
 GitHub-hosted Windows runner as a one-day artifact. The Windows job installs
-CUDA 13.4 with `scripts/setup-cuda-ci.ps1`, verifies the installer's NVIDIA
+CUDA 13.4 with `scripts/ci/setup-cuda-ci.ps1`, verifies the installer's NVIDIA
 Authenticode signature, installs nvcc/compiler dependencies, cudart/cuFFT
 development files and NVTX 3 headers, and builds the application. NVTX is
 header-only and adds no runtime DLL. The SDK artifact expires after
@@ -106,9 +106,9 @@ The workflow refuses to overwrite an existing tag. Once the tag push starts
 page. The version helper can be used locally as well:
 
 ```powershell
-python scripts/release-version.py read
-python scripts/release-version.py bump 0.1.0 patch
-python scripts/release-version.py verify --expected 0.1.0
+python scripts/ci/release-version.py read
+python scripts/ci/release-version.py bump 0.1.0 patch
+python scripts/ci/release-version.py verify --expected 0.1.0
 ```
 
 JavaScript actions use verified Node 24 releases: `checkout@v7.0.1`,

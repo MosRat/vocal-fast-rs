@@ -172,11 +172,11 @@ or a multi-model precision guarantee.
 ## Reproduction and reports
 
 ```powershell
-rtk cargo build --release -p vocal-directml --examples
+rtk cargo build --release -p vocal-directml --features native --examples
 rtk proxy target/release/examples/benchmark_execution.exe target/dml-sources.json target/chinese-input-44960.f32 target/compare/dml-execution/paired-final-44960.json 60
 rtk proxy target/release/examples/benchmark_execution.exe target/dml-sources-11200.json target/compare/dml-execution/voiced-11200.f32 target/compare/dml-execution/paired-final-11200.json 60
 rtk proxy target/release/examples/validate.exe pipeline target/dml-sources.json target/chinese-input-44960.f32 target/compare/dml-execution/reference-native-44960.json manifest 1 debug
-rtk .venv/Scripts/python.exe scripts/compare-directml-python.py pipeline target/compare/dml-execution/reference-native-44960.json target/chinese-input-44960.f32 target/compare/dml-execution/python-44960.json
+rtk .venv/Scripts/python.exe scripts/experiments/compare-directml-python.py pipeline target/compare/dml-execution/reference-native-44960.json target/chinese-input-44960.f32 target/compare/dml-execution/python-44960.json
 ```
 
 The voiced 11200 input is `target/dml-chinese-stream.f32[166400:177600]`, RMS

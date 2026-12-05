@@ -39,12 +39,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
     let mut gpu = Vec::new();
     let mut host = Vec::new();
-    let result;
+
     let mut config = Value::Null;
     let mut controls_report = Value::Null;
     let mut final_audio = None;
     let mut stream = Value::Null;
-    if args[0] == "pipeline" || args[0] == "streaming" {
+    let result = if args[0] == "pipeline" || args[0] == "streaming" {
         let mut sources = DirectMlSources::load(&args[1])?;
         if args.get(4).map(String::as_str) == Some("manifest") {
             precision = sources.config.precision.clone();
@@ -62,8 +62,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             started.elapsed().as_secs_f64()
         );
         let wave = std::fs::read(&args[2])?
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
             .collect::<Vec<_>>();
         let mut last = None;
         let is_stream = args[0] == "streaming";
@@ -140,7 +143,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if is_stream {
             stream = json!({"advance_samples": advance, "chunks": count});
         }
-        result = last.unwrap();
+        last.unwrap()
     } else {
         let model = vocal_model::load_cache_shared(&args[1])?;
         let device = DirectMlDevice::new(0)?;
@@ -222,8 +225,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             host.push(out.total_ms);
             last = Some(out);
         }
-        result = last.unwrap();
-    }
+        last.unwrap()
+    };
     let mut tensors = serde_json::Map::new();
     for (name, _) in &result.tensors {
         if name != "pitch" {
@@ -246,8 +249,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .iter()
         .find(|(n, _)| n == "pitch")
         .map(|(_, b)| {
-            b.chunks_exact(4)
-                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            b.as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(i32::from_le_bytes)
                 .collect::<Vec<_>>()
         });
     let report = json!({"precision": precision, "config": config, "pitch": pitch, "stream": stream, "controls": controls_report,

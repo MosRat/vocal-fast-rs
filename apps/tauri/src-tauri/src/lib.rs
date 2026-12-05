@@ -1,5 +1,4 @@
 mod audio;
-mod audio_error;
 mod audio_telemetry;
 mod commands;
 mod config;
@@ -7,6 +6,7 @@ mod error;
 mod events;
 mod model_commands;
 mod preparation;
+mod routing;
 mod snapshot;
 mod startup;
 mod state;
@@ -42,6 +42,9 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            app.manage(vocal_routing::RoutingManager::new(
+                app.path().app_local_data_dir()?.join("routing"),
+            )?);
             if let Err(error) = tray::install(app) {
                 // The tray is an optional shell affordance. A platform or
                 // shell integration failure must not prevent the audio UI
@@ -84,6 +87,13 @@ pub fn run() {
             commands::subscribe,
             commands::subscribe_preparation,
             commands::list_audio_devices,
+            routing::routing_status,
+            routing::routing_mixer_status,
+            routing::routing_start_banana,
+            routing::routing_preview,
+            routing::routing_apply,
+            routing::routing_restore,
+            routing::routing_open_help,
             commands::list_processing_backends,
             commands::list_models,
             commands::inspect_model_artifact,

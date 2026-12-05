@@ -1,11 +1,7 @@
 use crate::{ModelError, RvcModelManifest, RvcSynthConfig, Tensor, TensorDType, canonical};
 use prost::Message;
 use serde_json::{Value, json};
-use std::{
-    collections::{HashMap, HashSet},
-    fs,
-    path::Path,
-};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Message)]
 struct ModelProto {
@@ -125,10 +121,11 @@ struct StringStringEntryProto {
 }
 
 pub(crate) fn load_rvc_onnx(
-    path: &Path,
+    path: &std::path::Path,
+    limit: u64,
     manifest: &RvcModelManifest,
 ) -> Result<(Value, Vec<Tensor>), ModelError> {
-    let model = ModelProto::decode(fs::read(path)?.as_slice())
+    let model = ModelProto::decode(crate::read_bounded_file(path, limit)?.as_slice())
         .map_err(|e| ModelError::UnsupportedModel(format!("invalid ONNX protobuf: {e}")))?;
     if model.opsets.is_empty()
         || model
@@ -250,6 +247,11 @@ fn infer_onnx_config(
             .ok_or_else(|| {
                 ModelError::UnsupportedModel(format!("bad RVC upsample node {}", node.name))
             })?;
+        if index >= ups.len() {
+            return Err(ModelError::UnsupportedModel(format!(
+                "unsupported upsample index {index}"
+            )));
+        }
         ups[index] = attr(node, "strides")
             .and_then(|x| x.first().copied())
             .unwrap_or(0);
@@ -293,7 +295,13 @@ fn infer_onnx_config(
             let kernel = attr(node, "kernel_shape")
                 .and_then(|x| x.first().copied())
                 .unwrap_or(0);
-            if list.starts_with(prefix) && block < block_kernels.len() {
+            if list.starts_with(prefix) {
+                if block >= block_kernels.len() || index >= 3 {
+                    return Err(ModelError::UnsupportedModel(format!(
+                        "unsupported resblock node {}",
+                        node.name
+                    )));
+                }
                 block_kernels[block] = kernel;
                 let dilation = attr(node, "dilations")
                     .and_then(|x| x.first().copied())

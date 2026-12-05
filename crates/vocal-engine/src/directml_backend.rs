@@ -7,47 +7,15 @@ use vocal_types::{AudioChunk, AudioFormat, ConversionConfig, LatencyMetrics, Mod
 use crate::{
     BackendKind, DirectMlEngineSpec, EngineError, EngineReloadConfig, InferenceEngine,
     audio_adapter::{
-        RealtimeBufferState, StreamingOutputJoiner, StreamingWindow, interleave, to_mono,
+        RealtimeBufferState, StreamingBackendAdapter, StreamingOutputJoiner, StreamingWindow,
     },
     logging,
     state::{EngineLifecycle, EngineStatus},
     streaming_output::{apply_realtime_rms_mix, decoder_source_tail},
 };
 
-#[derive(Clone, Debug)]
-pub struct DirectMlStreamConfig {
-    pub chunk_samples_16k: usize,
-    pub crossfade_samples_16k: usize,
-    pub sola_search_samples_16k: usize,
-    /// Optional diagnostic muting; normal startup keeps the first utterance.
-    pub warmup: bool,
-}
-
-impl Default for DirectMlStreamConfig {
-    fn default() -> Self {
-        Self {
-            chunk_samples_16k: 4000,
-            crossfade_samples_16k: 800,
-            sola_search_samples_16k: 160,
-            warmup: false,
-        }
-    }
-}
-
+pub use crate::audio_adapter::GraphStreamConfig as DirectMlStreamConfig;
 impl DirectMlStreamConfig {
-    pub fn for_window(samples: usize) -> Self {
-        if samples == 11200 {
-            Self {
-                chunk_samples_16k: 8192,
-                crossfade_samples_16k: 1365,
-                sola_search_samples_16k: 192,
-                warmup: false,
-            }
-        } else {
-            Self::default()
-        }
-    }
-
     fn validate(&self, pipeline: &DirectMlPipeline) -> Result<(), EngineError> {
         let required = self
             .chunk_samples_16k
@@ -57,12 +25,11 @@ impl DirectMlStreamConfig {
         if let F0Config::Rolling {
             advance_samples, ..
         } = pipeline.config().f0
+            && advance_samples != self.chunk_samples_16k
         {
-            if advance_samples != self.chunk_samples_16k {
-                return Err(EngineError::InvalidConfig(
-                    "DML rolling F0 advance must equal the playback chunk".into(),
-                ));
-            }
+            return Err(EngineError::InvalidConfig(
+                "DML rolling F0 advance must equal the playback chunk".into(),
+            ));
         }
         if self.chunk_samples_16k == 0
             || self.chunk_samples_16k > pipeline.config().window_samples
@@ -84,8 +51,7 @@ pub struct DirectMlEngine {
     joiner: StreamingOutputJoiner,
     warmup_remaining: usize,
     speaker: usize,
-    format: Option<AudioFormat>,
-    input_resampler: Option<crate::streaming_resampler::ModelInputResampler>,
+    adapter: StreamingBackendAdapter,
     status: EngineStatus,
     metrics: LatencyMetrics,
     last_gpu_ms: Option<f64>,
@@ -160,8 +126,7 @@ impl DirectMlEngine {
             joiner,
             warmup_remaining,
             speaker,
-            format: None,
-            input_resampler: None,
+            adapter: StreamingBackendAdapter::default(),
             metrics: LatencyMetrics::default(),
             status: EngineStatus {
                 state: EngineLifecycle::Ready,
@@ -189,8 +154,8 @@ impl DirectMlEngine {
             0
         };
         self.last_gpu_ms = None;
-        self.format = None;
-        self.input_resampler = None;
+        self.adapter = StreamingBackendAdapter::default();
+
         self.status.ready();
         Ok(())
     }
@@ -252,28 +217,18 @@ impl DirectMlEngine {
         crate::validate_audio_samples(format, samples)?;
         self.validate_config(config)?;
         let started = Instant::now();
-        if self.format.is_some_and(|old| old != format) {
+        if self.adapter.format().is_some_and(|old| old != format) {
             self.reset()?;
         }
-        if self.format != Some(format) || self.joiner.sample_rate() != format.sample_rate {
+        if self.adapter.format() != Some(format) || self.joiner.sample_rate() != format.sample_rate
+        {
             self.joiner = StreamingOutputJoiner::new(
                 format.sample_rate,
                 self.stream.crossfade_samples_16k,
                 self.stream.sola_search_samples_16k,
             );
-            self.format = Some(format);
-            self.input_resampler = Some(crate::streaming_resampler::ModelInputResampler::new(
-                format.sample_rate,
-            )?);
         }
-        let mono = to_mono(format, samples);
-        let internal = self
-            .input_resampler
-            .as_mut()
-            .ok_or_else(|| {
-                EngineError::InvalidState("DML input converter was not prepared".into())
-            })?
-            .process(&mono)?;
+        let (mono, internal) = self.adapter.input(format, samples)?;
         self.buffers.append_input(&internal, &mono);
         let source_chunk = crate::pipeline::resampled_len(
             self.stream.chunk_samples_16k,
@@ -288,12 +243,13 @@ impl DirectMlEngine {
             self.buffers.append_output(&output);
         }
         let output = self.buffers.take_output(mono.len());
+        let samples = StreamingBackendAdapter::output(&output, format.channels)?;
         self.metrics.input_frames += mono.len() as u64;
         self.metrics.output_frames += output.len() as u64;
         self.metrics.processing_micros += started.elapsed().as_micros() as u64;
         Ok(AudioChunk {
             format,
-            samples: interleave(&output, format.channels),
+            samples,
             sequence,
         })
     }

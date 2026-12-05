@@ -126,7 +126,7 @@ fn parse_format(bytes: &[u8]) -> Result<WavFormat, WavError> {
 }
 
 fn decode_samples(format: WavFormat, data: &[u8]) -> Result<WavData, WavError> {
-    if data.len() % format.block_align as usize != 0 {
+    if !data.len().is_multiple_of(format.block_align as usize) {
         return Err(WavError::Invalid(
             "data chunk has an incomplete frame".into(),
         ));

@@ -164,26 +164,8 @@ impl CpuGraph {
         }
         let raw = nodes
             .iter()
-            .map(|n| {
-                let mut shape = [1; 8];
-                for (dst, src) in shape.iter_mut().zip(&n.tensor.shape) {
-                    *dst = *src as u32;
-                }
-                ffi::Node {
-                    op: n.op as u32,
-                    dtype: n.tensor.dtype as u32,
-                    rank: n.tensor.shape.len() as u32,
-                    shape,
-                    inputs: n.inputs.as_ptr(),
-                    input_count: n.inputs.len(),
-                    attrs: n.attrs.as_ptr(),
-                    attr_count: n.attrs.len(),
-                    values: n.values,
-                    data: n.data.as_ptr(),
-                    data_bytes: n.data.len(),
-                }
-            })
-            .collect::<Vec<_>>();
+            .map(ffi::Node::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
         #[cfg(target_arch = "x86_64")]
         let avx2 = config.avx2
             && std::arch::is_x86_feature_detected!("avx2")

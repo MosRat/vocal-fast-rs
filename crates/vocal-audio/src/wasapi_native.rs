@@ -7,7 +7,7 @@
 
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -16,13 +16,19 @@ use thiserror::Error;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
-    AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, IAudioCaptureClient, IAudioClient, IAudioClock,
-    IAudioRenderClient, eCapture, eRender,
+    AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
+    eCapture, eRender,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
+
+#[path = "wasapi_clock.rs"]
+mod clock;
+use clock::{
+    AudioDriftController, ClockDriftState, DeviceClock, DeviceClockEstimator, sample_device_clock,
+};
 
 #[path = "wasapi_init.rs"]
 mod init;
@@ -31,6 +37,7 @@ use init::{InitializedClient, setup_client};
 
 use crate::backend_error::BackendErrorState;
 use crate::logging;
+use crate::record_callback_tick;
 use crate::threading::MmcssGuard;
 use crate::{
     AudioClock, AudioDirection, AudioError, AudioFault, AudioIoConfig, AudioLatencySnapshot,
@@ -276,161 +283,6 @@ impl Drop for NativeWasapiStream {
     }
 }
 
-#[derive(Debug, Default)]
-struct ClockDriftState {
-    capture_ppm: AtomicI64,
-    render_ppm: AtomicI64,
-    capture_valid: AtomicBool,
-    render_valid: AtomicBool,
-}
-
-impl ClockDriftState {
-    fn store(&self, direction: AudioDirection, ppm: i64) {
-        match direction {
-            AudioDirection::Capture => {
-                self.capture_ppm.store(ppm, Ordering::Relaxed);
-                self.capture_valid.store(true, Ordering::Release);
-            }
-            AudioDirection::Render => {
-                self.render_ppm.store(ppm, Ordering::Relaxed);
-                self.render_valid.store(true, Ordering::Release);
-            }
-        }
-    }
-
-    fn differential_ppm(&self) -> Option<i64> {
-        if !self.capture_valid.load(Ordering::Acquire) || !self.render_valid.load(Ordering::Acquire)
-        {
-            return None;
-        }
-        Some(
-            self.capture_ppm
-                .load(Ordering::Relaxed)
-                .saturating_sub(self.render_ppm.load(Ordering::Relaxed)),
-        )
-    }
-}
-
-#[derive(Debug)]
-struct DeviceClockEstimator {
-    anchor_position: u64,
-    anchor_qpc: u64,
-    drift_ppm: Option<i64>,
-    last_sample: Instant,
-}
-
-impl Default for DeviceClockEstimator {
-    fn default() -> Self {
-        Self {
-            anchor_position: 0,
-            anchor_qpc: 0,
-            drift_ppm: None,
-            last_sample: Instant::now()
-                .checked_sub(Duration::from_secs(1))
-                .unwrap_or_else(Instant::now),
-        }
-    }
-}
-
-impl DeviceClockEstimator {
-    fn observe(&mut self, position: u64, qpc_100ns: u64, sample_rate: u32) -> Option<i64> {
-        if qpc_100ns == 0 || sample_rate == 0 {
-            return self.drift_ppm;
-        }
-        if self.anchor_qpc == 0 {
-            self.anchor_position = position;
-            self.anchor_qpc = qpc_100ns;
-            return self.drift_ppm;
-        }
-        if qpc_100ns > self.anchor_qpc
-            && qpc_100ns - self.anchor_qpc >= 10_000_000
-            && position >= self.anchor_position
-        {
-            let elapsed_100ns = u128::from(qpc_100ns - self.anchor_qpc);
-            let expected = elapsed_100ns
-                .saturating_mul(u128::from(sample_rate))
-                .checked_div(10_000_000)
-                .unwrap_or(0);
-            if expected > 0 {
-                let actual = u128::from(position - self.anchor_position);
-                self.drift_ppm = Some(
-                    (i128::try_from(actual).unwrap_or(i128::MAX)
-                        - i128::try_from(expected).unwrap_or(i128::MAX))
-                    .saturating_mul(1_000_000)
-                    .checked_div(i128::try_from(expected).unwrap_or(i128::MAX))
-                    .unwrap_or(0)
-                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
-                );
-            }
-            self.anchor_position = position;
-            self.anchor_qpc = qpc_100ns;
-        }
-        self.drift_ppm
-    }
-
-    fn should_sample(&mut self) -> bool {
-        if self.last_sample.elapsed() < Duration::from_millis(250) {
-            return false;
-        }
-        self.last_sample = Instant::now();
-        true
-    }
-}
-
-#[derive(Debug)]
-struct AudioDriftController {
-    sample_rate: u32,
-    target_queue_blocks: usize,
-    phase_frames: f64,
-    last_tick: Instant,
-}
-
-impl AudioDriftController {
-    fn new(config: StreamConfig) -> Self {
-        Self {
-            sample_rate: config.format.sample_rate,
-            target_queue_blocks: config.queue_blocks.saturating_div(2).max(1),
-            phase_frames: 0.0,
-            last_tick: Instant::now(),
-        }
-    }
-
-    fn next_slip(
-        &mut self,
-        queued_blocks: usize,
-        source_available: bool,
-        differential_ppm: Option<i64>,
-    ) -> FrameSlip {
-        let now = Instant::now();
-        let elapsed = now
-            .saturating_duration_since(self.last_tick)
-            .as_secs_f64()
-            .min(1.0);
-        self.last_tick = now;
-        if let Some(ppm) = differential_ppm {
-            self.phase_frames += (ppm as f64) * f64::from(self.sample_rate) * elapsed / 1_000_000.0;
-        } else if queued_blocks >= self.target_queue_blocks.saturating_add(1) {
-            // Driver clock services are optional. Queue residency is a safe
-            // coarse fallback when one endpoint does not expose IAudioClock.
-            self.phase_frames += f64::from(self.sample_rate) * elapsed * 0.0001;
-        } else if queued_blocks < self.target_queue_blocks && queued_blocks > 0 {
-            self.phase_frames -= f64::from(self.sample_rate) * elapsed * 0.0001;
-        }
-        if !source_available {
-            return FrameSlip::None;
-        }
-        if self.phase_frames >= 1.0 {
-            self.phase_frames -= 1.0;
-            FrameSlip::Drop
-        } else if self.phase_frames <= -1.0 {
-            self.phase_frames += 1.0;
-            FrameSlip::Duplicate
-        } else {
-            FrameSlip::None
-        }
-    }
-}
-
 fn spawn_capture(
     config: StreamConfig,
     input: crate::AudioProducer,
@@ -573,7 +425,7 @@ impl Drop for CoTaskMemFormat {
 struct CaptureSetup {
     client: IAudioClient,
     capture: IAudioCaptureClient,
-    clock: Option<IAudioClock>,
+    clock: Option<DeviceClock>,
     event: EventHandle,
     stream_latency_hns: Option<i64>,
     endpoint_frames: usize,
@@ -583,7 +435,7 @@ struct CaptureSetup {
 struct RenderSetup {
     client: IAudioClient,
     render: IAudioRenderClient,
-    clock: Option<IAudioClock>,
+    clock: Option<DeviceClock>,
     event: EventHandle,
     stream_latency_hns: Option<i64>,
     block_align: usize,
@@ -627,7 +479,7 @@ fn choose_period(target: usize, fundamental: u32, min: u32, max: u32) -> Option<
         let gcd = gcd_u64(target, candidate);
         let callbacks_to_boundary = target / gcd;
         let score = (alignment_class, callbacks_to_boundary, candidate);
-        if best.map_or(true, |current| score < current) {
+        if best.is_none_or(|current| score < current) {
             best = Some(score);
         }
     };
@@ -684,7 +536,7 @@ fn setup_capture(
     Ok(CaptureSetup {
         client,
         capture,
-        clock,
+        clock: clock.and_then(DeviceClock::new),
         event,
         stream_latency_hns,
         endpoint_frames,
@@ -715,7 +567,7 @@ fn setup_render(
     Ok(RenderSetup {
         client,
         render,
-        clock,
+        clock: clock.and_then(DeviceClock::new),
         event,
         stream_latency_hns,
         block_align,
@@ -1078,11 +930,11 @@ fn run_render(
         }
         let frames = available.min(samples.len() / config.format.channels as usize);
         let sample_count = frames * config.format.channels as usize;
-        let queue_stats = output.stats();
-        let source_available = output.ready_for_playback()
-            && (queue_stats.queued_blocks > 0 || drainer.pending_samples() > 0);
+        let queued_blocks = output.len();
+        let source_available =
+            output.ready_for_playback() && (queued_blocks > 0 || drainer.pending_samples() > 0);
         let slip = drift_controller.next_slip(
-            queue_stats.queued_blocks,
+            queued_blocks,
             source_available,
             clock_state.differential_ppm(),
         );
@@ -1221,32 +1073,6 @@ fn run_render(
     let _ = unsafe { client.Stop() };
 }
 
-fn sample_device_clock(
-    clock: Option<&IAudioClock>,
-    direction: AudioDirection,
-    latency: Option<&AudioLatencyStats>,
-    sample_rate: u32,
-    estimator: &mut DeviceClockEstimator,
-    state: &ClockDriftState,
-) {
-    let Some(clock) = clock else {
-        return;
-    };
-    if !estimator.should_sample() {
-        return;
-    }
-    let mut position = 0_u64;
-    let mut qpc = 0_u64;
-    if unsafe { clock.GetPosition(&mut position, Some(&mut qpc)) }.is_ok() {
-        if let Some(ppm) = estimator.observe(position, qpc, sample_rate) {
-            state.store(direction, ppm);
-        }
-        if let Some(latency) = latency {
-            latency.record_device_clock(direction, position, qpc, sample_rate);
-        }
-    }
-}
-
 fn packet_timestamp(
     clock: Option<&AudioClock>,
     latency: Option<&AudioLatencyStats>,
@@ -1269,25 +1095,6 @@ fn packet_timestamp(
             mapped.unwrap_or_else(|| clock.now())
         }
         None => AudioTimestamp::ZERO,
-    }
-}
-
-fn record_callback_tick(
-    latency: Option<&AudioLatencyStats>,
-    last_callback: &mut Option<Instant>,
-    expected: Duration,
-    direction: AudioDirection,
-) {
-    let Some(latency) = latency else {
-        return;
-    };
-    let now = Instant::now();
-    if let Some(previous) = last_callback.replace(now) {
-        latency.record_callback_period_for(
-            direction,
-            now.saturating_duration_since(previous),
-            expected,
-        );
     }
 }
 
@@ -1404,7 +1211,7 @@ mod tests {
             .clock
             .as_ref()
             .expect("clock service must be queried after initialization");
-        let frequency = unsafe { clock.GetFrequency() }.unwrap();
+        let frequency = clock.ticks_per_second.get();
         assert!(frequency > 0);
         unsafe { setup.client.Stop() }.unwrap();
         println!(
@@ -1414,48 +1221,5 @@ mod tests {
             setup.period_frames,
             setup.endpoint_frames
         );
-    }
-    use vocal_types::AudioFormat;
-
-    fn config() -> StreamConfig {
-        StreamConfig {
-            format: AudioFormat::MONO_48K,
-            block_frames: 480,
-            queue_blocks: 3,
-        }
-    }
-
-    #[test]
-    fn clock_estimator_reports_rate_error_over_a_long_window() {
-        let mut estimator = DeviceClockEstimator::default();
-        assert_eq!(estimator.observe(0, 1_000_000, 48_000), None);
-        // One second of QPC with five extra frames is approximately +104 ppm.
-        let ppm = estimator.observe(48_005, 11_000_000, 48_000).unwrap();
-        assert!((ppm - 104).abs() <= 1, "ppm={ppm}");
-    }
-
-    #[test]
-    fn capture_ahead_drops_and_render_ahead_duplicates() {
-        let mut controller = AudioDriftController::new(config());
-        controller.last_tick = Instant::now() - Duration::from_secs(1);
-        assert_eq!(controller.next_slip(1, true, Some(100)), FrameSlip::Drop);
-
-        let mut controller = AudioDriftController::new(config());
-        controller.last_tick = Instant::now() - Duration::from_secs(1);
-        assert_eq!(
-            controller.next_slip(1, true, Some(-100)),
-            FrameSlip::Duplicate
-        );
-    }
-
-    #[test]
-    fn queue_fallback_is_conservative_and_never_slips_without_source() {
-        let mut controller = AudioDriftController::new(config());
-        controller.last_tick = Instant::now() - Duration::from_secs(1);
-        assert_eq!(controller.next_slip(2, true, None), FrameSlip::Drop);
-
-        let mut controller = AudioDriftController::new(config());
-        controller.last_tick = Instant::now() - Duration::from_secs(1);
-        assert_eq!(controller.next_slip(0, false, None), FrameSlip::None);
     }
 }

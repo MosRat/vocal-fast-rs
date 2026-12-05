@@ -63,7 +63,7 @@ listening quality rating.
 
 ## Complete-stream numerical comparison
 
-`scripts/run-python-streaming-reference.py` loads original HF HuBERT,
+`scripts/experiments/run-python-streaming-reference.py` loads original HF HuBERT,
 Applio RMVPE PT and Synth PTH files, with TF32 disabled in PyTorch. Exact
 latent and NSF noise are recorded from each native stream in binary form.
 Python independently computes all acoustic and Synth stages and reproduces
@@ -167,7 +167,7 @@ rtk proxy target/debug/vocal-fast.exe model run-streaming-pipeline tensorrt `
   target/test-assets/mandarin-rvc/chinese-input-offline-augmented.wav `
   target/compare/offline-dml-trt-python/trt-cufft.wav `
   target/compare/offline-dml-trt-python/trt-cufft/pipeline.json
-rtk .venv/Scripts/python.exe scripts/run-applio-offline.py `
+rtk .venv/Scripts/python.exe scripts/experiments/run-applio-offline.py `
   --input target/test-assets/mandarin-rvc/chinese-input-offline-augmented.wav `
   --output target/compare/offline-dml-trt-python/applio-offline.wav `
   --checkpoint models/voices/default-v2/default.pth `
@@ -184,15 +184,15 @@ For independent full-file parity, first decode the PCM16 source into raw
 little-endian f32 (`/32768`), then record exact noise/stages:
 
 ```powershell
-rtk cargo run -p vocal-directml --example validate -- streaming `
+rtk cargo run -p vocal-directml --features native --example validate -- streaming `
   target/dml-sources-rolling-with-index.json target/dml-chinese-stream.f32 `
   target/compare/offline-dml-trt-python/dml-trace-final.json `
   manifest 107 debug 0.5 target/compare/offline-dml-trt-python/dml-trace
-rtk cargo run -p vocal-tensorrt --example trace_streaming -- `
+rtk cargo run -p vocal-tensorrt --features native --example trace_streaming -- `
   target/compare/offline-dml-trt-python/trt-cufft/pipeline.json `
   target/default-canonical-with-index.vfr target/dml-chinese-stream.f32 `
   target/compare/offline-dml-trt-python/trt-cufft-trace 0.5
-rtk .venv/Scripts/python.exe scripts/run-python-streaming-reference.py `
+rtk .venv/Scripts/python.exe scripts/experiments/run-python-streaming-reference.py `
   --input target/test-assets/mandarin-rvc/chinese-input-offline-augmented.wav `
   --trace target/compare/offline-dml-trt-python/trt-cufft-trace `
   --output target/compare/offline-dml-trt-python/python-trt-cufft-streaming.wav `

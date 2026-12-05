@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/vocal-types",
     "crates/vocal-audio",
+    "crates/vocal-routing",
     "crates/vocal-model",
     "crates/vocal-engine",
     "crates/vocal-runtime",
@@ -16,9 +17,7 @@ members = [
 [workspace.package]
 version = "0.1.7"
 edition = "2024"
-rust-version = "1.85"
 license = "MIT"
-readme = "README.md"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }

@@ -2,12 +2,13 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
+use vocal_runtime::audio_host::AudioDeviceCatalog;
 
 use vocal_runtime::{RuntimeBackend, RuntimeContext};
 use vocal_types::{AudioChunk, AudioFormat, LifecycleState};
 
 use crate::{
-    audio::{AudioDeviceCatalog, AudioSession, AudioTelemetry},
+    audio::{AudioSession, AudioTelemetry},
     config::{ConfigStore, GuiConfig},
     error::{GuiError, GuiResult},
     events::{BackendEvent, ErrorReport, EventSink},
@@ -27,6 +28,7 @@ pub use vocal_runtime::ModelCatalog;
 struct RuntimeState {
     runtime: RuntimeContext,
     audio: Option<AudioSession>,
+    reap_scheduled: bool,
     last_error: Option<ErrorReport>,
     startup: Arc<StartupTracker>,
     pending_restore: Option<PendingModelRestore>,
@@ -62,13 +64,15 @@ impl AppState {
             library_events.publish(BackendEvent::model_import(status))
         });
         let dependency_events = events.clone();
-        let model_dependencies = vocal_runtime::model_library::DependencyManager::new(move |status| {
-            dependency_events.publish(BackendEvent::model_dependency(status))
-        });
+        let model_dependencies =
+            vocal_runtime::model_library::DependencyManager::new(move |status| {
+                dependency_events.publish(BackendEvent::model_dependency(status))
+            });
         Self {
             inner: Arc::new(Mutex::new(RuntimeState {
                 runtime,
                 audio: None,
+                reap_scheduled: false,
                 last_error: None,
                 startup: startup.clone(),
                 pending_restore: None,
@@ -176,11 +180,70 @@ impl AppState {
 
     pub fn snapshot(&self) -> GuiResult<UiSnapshot> {
         let mut state = self.lock()?;
+        if !state.reap_scheduled
+            && let Some(message) = state.audio.as_ref().and_then(AudioSession::failure)
+        {
+            state.record_audio_failure(message)?;
+            state.reap_scheduled = true;
+            // Device and worker callbacks can call snapshot. Only the command
+            // executor may detach and join a session, outside the state lock.
+            let app = self.clone();
+            tauri::async_runtime::spawn_blocking(move || drop(app.operation()));
+        }
         state.snapshot()
     }
 
     pub fn list_audio_devices(&self) -> GuiResult<AudioDeviceCatalog> {
-        AudioSession::enumerate().map_err(GuiError::AudioDiscovery)
+        vocal_runtime::audio_host::enumerate_devices().map_err(GuiError::AudioDiscovery)
+    }
+
+    /// Serialize external routing mutations with session Start and config
+    /// autosave. The callback never runs in a device or inference callback.
+    pub(crate) fn with_idle_routing<T>(
+        &self,
+        expected_revision: u64,
+        action: &str,
+        work: impl FnOnce(&RuntimeContext, GuiConfig) -> GuiResult<T>,
+    ) -> GuiResult<T> {
+        let _operation = self.operation()?;
+        let runtime = {
+            let state = self.lock()?;
+            if state.audio.is_some() {
+                return Err(GuiError::InvalidState {
+                    state: "audio_session_active".into(),
+                    action: action.into(),
+                });
+            }
+            state.runtime.clone()
+        };
+        let snapshot = runtime.snapshot()?;
+        if matches!(
+            snapshot.lifecycle,
+            LifecycleState::Running | LifecycleState::Loading | LifecycleState::Stopping
+        ) {
+            return Err(GuiError::InvalidState {
+                state: format!("{:?}", snapshot.lifecycle),
+                action: action.into(),
+            });
+        }
+        if snapshot.config_revision != expected_revision {
+            return Err(GuiError::ConfigConflict {
+                expected: expected_revision,
+                actual: snapshot.config_revision,
+            });
+        }
+        let result = work(&runtime, snapshot.config);
+        if result.is_ok() {
+            let mut state = self.lock()?;
+            if state.runtime.snapshot()?.config_revision != expected_revision {
+                state.pending_restore = None;
+                state.last_error = None;
+            }
+        }
+        if let Ok(snapshot) = self.snapshot() {
+            self.events.publish(BackendEvent::snapshot(snapshot));
+        }
+        result
     }
 
     pub fn scan_model_directory(&self, path: String) -> GuiResult<ModelCatalog> {
@@ -529,11 +592,8 @@ impl AppState {
         })();
         match result {
             Ok(_) => {
-                let snapshot = {
-                    let mut state = self.lock()?;
-                    state.last_error = None;
-                    state.snapshot()?
-                };
+                self.lock()?.last_error = None;
+                let snapshot = self.snapshot()?;
                 self.events
                     .publish(BackendEvent::snapshot(snapshot.clone()));
                 Ok(snapshot)
@@ -591,12 +651,12 @@ impl AppState {
                 return Err(GuiError::AudioStartup(error));
             }
         };
-        let snapshot = {
+        {
             let mut state = self.lock()?;
             state.audio = Some(session);
             state.last_error = None;
-            state.snapshot()?
-        };
+        }
+        let snapshot = self.snapshot()?;
         self.events
             .publish(BackendEvent::snapshot(snapshot.clone()));
         Ok(snapshot)
@@ -677,12 +737,9 @@ impl AppState {
         };
         drop(session);
         let runtime = self.lock()?.runtime.clone();
-        let snapshot = {
-            runtime.clear_error()?;
-            let mut state = self.lock()?;
-            state.last_error = None;
-            state.snapshot()?
-        };
+        runtime.clear_error()?;
+        self.lock()?.last_error = None;
+        let snapshot = self.snapshot()?;
         self.events
             .publish(BackendEvent::snapshot(snapshot.clone()));
         Ok(snapshot)
@@ -714,19 +771,28 @@ impl AppState {
     }
 
     fn set_tensorrt_pipeline(&self, status: TensorRtPipelineStatus) -> GuiResult<()> {
-        let snapshot = {
-            let mut state = self.lock()?;
-            state.tensorrt_pipeline = status;
-            state.snapshot()?
-        };
+        self.lock()?.tensorrt_pipeline = status;
+        let snapshot = self.snapshot()?;
         self.events.publish(BackendEvent::snapshot(snapshot));
         Ok(())
     }
 
     fn operation(&self) -> GuiResult<std::sync::MutexGuard<'_, ()>> {
-        self.command_lock
+        let guard = self
+            .command_lock
             .lock()
-            .map_err(|_| GuiError::Internal("application command lock poisoned".into()))
+            .map_err(|_| GuiError::Internal("application command lock poisoned".into()))?;
+        let mut state = self.lock()?;
+        let session = if let Some(message) = state.audio.as_ref().and_then(AudioSession::failure) {
+            state.record_audio_failure(message)?;
+            state.audio.take()
+        } else {
+            None
+        };
+        state.reap_scheduled = false;
+        drop(state);
+        drop(session);
+        Ok(guard)
     }
 
     fn lock(&self) -> GuiResult<std::sync::MutexGuard<'_, RuntimeState>> {
@@ -737,29 +803,21 @@ impl AppState {
 }
 
 impl RuntimeState {
-    fn snapshot(&mut self) -> GuiResult<UiSnapshot> {
-        let audio_failure = self
-            .audio
-            .as_mut()
-            .and_then(AudioSession::reap_if_unhealthy);
-        if let Some(message) = audio_failure {
-            // Drop outside the audio callback and before changing the runtime
-            // state. AudioSession::Drop joins the worker after its engine lease
-            // has been returned, so a subsequent start can safely acquire a
-            // fresh lease instead of seeing a stale session handle.
-            self.audio.take();
-            let runtime = self.runtime.snapshot()?;
-            if runtime.lifecycle != LifecycleState::Failed {
-                self.runtime
-                    .report_failure("audio.session", message.clone())?;
-                self.last_error = Some(ErrorReport {
-                    code: "audio_session".into(),
-                    message,
-                    recoverable: true,
-                    details: None,
-                });
-            }
+    fn record_audio_failure(&mut self, message: String) -> GuiResult<()> {
+        if self.runtime.snapshot()?.lifecycle != LifecycleState::Failed {
+            self.runtime
+                .report_failure("audio.session", message.clone())?;
+            self.last_error = Some(ErrorReport {
+                code: "audio_session".into(),
+                message,
+                recoverable: true,
+                details: None,
+            });
         }
+        Ok(())
+    }
+
+    fn snapshot(&mut self) -> GuiResult<UiSnapshot> {
         let runtime = self.runtime.snapshot()?;
         let audio = self
             .audio
@@ -806,6 +864,100 @@ impl RuntimeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_releases_state_before_joining_failed_worker() {
+        let state = AppState::new(GuiConfig::default());
+        let reporter = state.clone();
+        let (reported, completed) = std::sync::mpsc::channel();
+        state.lock().unwrap().audio = Some(AudioSession::failed_worker(move || {
+            reporter.report(&GuiError::Audio("test worker exited".into()));
+            reported.send(()).unwrap();
+        }));
+        let (done, observed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(state.snapshot()).unwrap());
+        let snapshot = observed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("snapshot must complete")
+            .unwrap();
+        completed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker error report must complete");
+        assert!(!snapshot.audio.active);
+        assert_eq!(snapshot.lifecycle, LifecycleState::Failed);
+    }
+
+    #[test]
+    fn terminal_audio_report_reaps_session_without_polling() {
+        let state = AppState::new(GuiConfig::default());
+        let (done, observed) = std::sync::mpsc::channel();
+        state.lock().unwrap().audio = Some(AudioSession::failed_worker(move || {
+            done.send(()).unwrap();
+        }));
+        state.report(&GuiError::Audio("device stopped".into()));
+        observed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("terminal audio report must retire the failed session");
+        assert!(state.lock().unwrap().audio.is_none());
+    }
+
+    #[test]
+    fn failed_session_finishes_before_next_lifecycle_command() {
+        use std::{sync::mpsc, time::Duration};
+        let state = AppState::new(GuiConfig::default());
+        let (entered, joining) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        state.lock().unwrap().audio = Some(AudioSession::failed_worker(move || {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        state.report(&GuiError::Audio("device stopped".into()));
+        joining.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(state.command_lock.try_lock().is_err());
+        let (done, cleared) = mpsc::channel();
+        std::thread::spawn(move || done.send(state.clear_error()).unwrap());
+        release.send(()).unwrap();
+        let snapshot = cleared
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert!(snapshot.last_error.is_none());
+    }
+
+    #[test]
+    fn routing_revision_conflict_never_runs_the_external_action() {
+        let state = AppState::new(GuiConfig::default());
+        let error = state
+            .with_idle_routing(1, "routing_apply", |_, _| -> GuiResult<()> {
+                panic!("stale routing must not touch the external mixer");
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            GuiError::ConfigConflict {
+                expected: 1,
+                actual: 0
+            }
+        ));
+    }
+
+    #[test]
+    fn routing_endpoint_update_cancels_saved_model_restore() {
+        let state = AppState::new(GuiConfig::default());
+        state.finish_startup(startup_resources()).unwrap();
+        state
+            .with_idle_routing(0, "routing_apply", |runtime, mut config| {
+                config.input_device = Some("microphone".into());
+                config.output_device = Some("banana-aux".into());
+                runtime.update_config(config, 0)?;
+                Ok(())
+            })
+            .unwrap();
+        let snapshot = state.snapshot().unwrap();
+        assert!(!snapshot.model_restore_pending);
+        assert_eq!(snapshot.config_revision, 1);
+        assert_eq!(snapshot.config.output_device.as_deref(), Some("banana-aux"));
+    }
 
     #[test]
     fn failed_idle_pipeline_candidate_reports_without_poisoning_active_engine() {
@@ -989,8 +1141,10 @@ mod tests {
     #[test]
     fn configuration_revision_is_optimistic_and_monotonic() {
         let state = AppState::new(GuiConfig::default());
-        let mut config = GuiConfig::default();
-        config.backend = vocal_runtime::RuntimeBackend::RvcCpu;
+        let config = GuiConfig {
+            input_device: Some("revision-test-input".into()),
+            ..GuiConfig::default()
+        };
         let snapshot = state.update_config(config, 0).expect("update config");
         assert_eq!(snapshot.config_revision, 1);
         let error = state

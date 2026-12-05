@@ -1,5 +1,7 @@
 //! VFRM CPU graphs: Rust model lowering and ownership, standalone oneDNN operators,
 //! and runtime-dispatched AVX2 fused elementwise kernels. No Python execution.
+#![cfg(feature = "native")]
+
 mod attention;
 mod config;
 mod convolution;

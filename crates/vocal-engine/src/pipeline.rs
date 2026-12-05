@@ -275,16 +275,20 @@ impl RvcPipeline {
         timings.feature_micros = started.elapsed().as_micros() as u64;
 
         let started = Instant::now();
+        let uses_pitch = self.config.model_uses_f0 && self.config.f0_method != F0Method::Disabled;
+        let mut original_features = None;
         if conversion.index_ratio > 0.0
             && let Some(index) = self.index.as_mut()
         {
+            if uses_pitch && conversion.protect < 0.5 {
+                original_features = Some(features.clone());
+            }
             index.blend(&mut features, conversion.index_ratio)?;
         }
         timings.index_micros = started.elapsed().as_micros() as u64;
 
         let started = Instant::now();
-        let mut pitch = if self.config.model_uses_f0 && self.config.f0_method != F0Method::Disabled
-        {
+        let mut pitch = if uses_pitch {
             Some(self.pitch.extract(
                 &padded,
                 HUBERT_SAMPLE_RATE,
@@ -310,22 +314,16 @@ impl RvcPipeline {
         }
         timings.pitch_micros = started.elapsed().as_micros() as u64;
 
-        let features_before_interpolation = if pitch.is_some() && conversion.protect < 0.5 {
-            Some(features.clone())
-        } else {
-            None
-        };
         let mut features = features.interpolate_2x();
         if let Some(track) = pitch.as_mut() {
             track.coarse.truncate(features.frames);
             track.hz.truncate(features.frames);
         }
-        if let (Some(before), Some(pitch)) = (features_before_interpolation, pitch.as_ref()) {
+        if let (Some(before), Some(pitch)) = (original_features, pitch.as_ref()) {
             let before = before.interpolate_2x();
-            let limit = features.frames.min(pitch.hz.len());
             let protect = conversion.protect.clamp(0.0, 1.0);
-            for frame in 0..limit {
-                let voiced = if pitch.hz[frame] > 0.0 { 1.0 } else { protect };
+            for (frame, &hz) in pitch.hz.iter().take(features.frames).enumerate() {
+                let voiced = if hz > 0.0 { 1.0 } else { protect };
                 let start = frame * features.dims;
                 for dim in 0..features.dims {
                     features.data[start + dim] = features.data[start + dim] * voiced
@@ -692,6 +690,48 @@ mod tests {
             .extract(&audio, 16_000, 4, 0.0, F0Method::ZeroCrossing)
             .unwrap();
         assert!(pitch.hz.iter().any(|value| *value > 300.0));
+    }
+
+    #[test]
+    fn protect_preserves_unvoiced_features_before_retrieval() {
+        struct CheckFeature(f32);
+        impl Synthesizer for CheckFeature {
+            fn synthesize(&mut self, input: SynthesisInput<'_>) -> Result<Vec<f32>, EngineError> {
+                assert!(
+                    input
+                        .features
+                        .data
+                        .iter()
+                        .zip(&input.pitch.unwrap().hz)
+                        .all(|(&value, &hz)| hz == 0.0 && (value - self.0).abs() < 1e-6)
+                );
+                Ok(vec![0.; input.output_samples])
+            }
+        }
+        for (protect, expected) in [(0., 0.), (0.25, 0.25), (0.5, 1.)] {
+            let mut pipeline = RvcPipeline::new(
+                RvcPipelineConfig::default(),
+                Box::new(FrameEnergyEncoder::new(1, HUBERT_HOP_SAMPLES)),
+                Box::new(ZeroCrossingPitchExtractor),
+                Some(Box::new(InMemoryFeatureIndex::new(
+                    FeatureMatrix::new(1, 1, vec![1.]).unwrap(),
+                    1,
+                ))),
+                Box::new(CheckFeature(expected)),
+            )
+            .unwrap();
+            pipeline
+                .run(
+                    &[0.; 1600],
+                    16000,
+                    ConversionConfig {
+                        protect,
+                        index_ratio: 1.,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
     }
 
     struct MockTensorRt;

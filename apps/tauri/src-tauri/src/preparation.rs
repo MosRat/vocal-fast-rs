@@ -12,10 +12,15 @@ pub enum PreparationPhase {
     #[default]
     Idle,
     Inspecting,
+    #[cfg(feature = "tensorrt-rtx")]
     Extracting,
+    #[cfg(feature = "tensorrt-rtx")]
     LoadingWeights,
+    #[cfg(feature = "tensorrt-rtx")]
     CheckingCache,
+    #[cfg(any(test, feature = "tensorrt-rtx"))]
     Building,
+    #[cfg(feature = "tensorrt-rtx")]
     Publishing,
     LoadingEngine,
     Ready,
@@ -142,6 +147,7 @@ impl PreparationOperation {
             .publish(BackendEvent::preparation(status));
     }
 
+    #[cfg(any(test, feature = "tensorrt-rtx"))]
     pub fn cache_hit(&self, value: bool) {
         let mut state = self
             .tracker

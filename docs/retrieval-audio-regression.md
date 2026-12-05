@@ -41,7 +41,7 @@ Two older comparison assumptions were invalid:
   parity result.
 
 Native debug output now includes the exact random tensors, valid input length
-and output crop. `scripts/compare-retrieval-python.py` loads the **original
+and output crop. `scripts/experiments/compare-retrieval-python.py` loads the **original
 PTH** into the local Applio implementation with strict parameter validation.
 It executes its real encoder, flow, NSF source and decoder using the recorded
 inputs. For static tails it retains the WebUI 24-frame flow context and crops
@@ -104,7 +104,7 @@ rtk target/debug/vocal-fast.exe model run-pipeline tensorrt `
   target/test-assets/mandarin-rvc/chinese-input-offline-augmented.wav `
   target/offline-retrieval-fixed.wav target/trt-default-retrieval-44960/pipeline.json
 
-rtk .venv/Scripts/python.exe scripts/run-applio-offline.py `
+rtk .venv/Scripts/python.exe scripts/experiments/run-applio-offline.py `
   --input target/test-assets/mandarin-rvc/chinese-input-offline-augmented.wav `
   --output target/offline-retrieval-applio.wav `
   --checkpoint models/voices/default-v2/default.pth `
@@ -118,7 +118,7 @@ and one iteration. Save the generated `trt-debug.json` after each ratio-zero
 and ratio-0.5 run as `zero-debug.json` and `half-debug.json`, respectively.
 
 ```powershell
-rtk .venv/Scripts/python.exe scripts/compare-retrieval-python.py `
+rtk .venv/Scripts/python.exe scripts/experiments/compare-retrieval-python.py `
   --debug target/compare/retrieval-fixed/half-debug.json `
   --raw-debug target/compare/retrieval-fixed/zero-debug.json `
   --checkpoint models/voices/default-v2/default.pth `
@@ -134,7 +134,7 @@ when only testing Synth.
 ## Verification
 
 - `cargo fmt --all -- --check`
-- `cargo test -p vocal-tensorrt --lib`: 30 passed, including the oversized
+- `cargo test -p vocal-tensorrt --features native --lib`: 30 passed, including the oversized
   static-tail download regression
 - `cargo test -p vocal-fast --features tensorrt-rtx`
 - `cargo check --workspace --all-features`

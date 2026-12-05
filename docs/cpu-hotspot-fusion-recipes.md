@@ -129,9 +129,9 @@ Linear/GELU + INT8 尚未证明稳定的额外收益，保持独立开关。
 调用者绑定模型/图设置/校准语料；本轮用滚动图重新观察校准，未借用旧完整窗口地图。
 
 ```powershell
-rtk cargo build -p vocal-engine --features cpu-graph --example cpu_streaming_benchmark -p vocal-cpu --example quantization_benchmark
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-cpu-streaming-recipes.py --directory target/cpu-streaming-recipes --binary-dir target/debug/examples --recipes fp32_io hubert_mixed_io --profile --trace
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-cpu-recipes.py --directory target/cpu-fusion-shapes --recipes tensor_io --iterations 32
+rtk cargo build -p vocal-engine --features cpu-graph --example cpu_streaming_benchmark -p vocal-cpu --features vocal-cpu/native --example quantization_benchmark
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-cpu-streaming-recipes.py --directory target/cpu-streaming-recipes --binary-dir target/debug/examples --recipes fp32_io hubert_mixed_io --profile --trace
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-cpu-recipes.py --directory target/cpu-fusion-shapes --recipes tensor_io --iterations 32
 ```
 
 大 trace 建议保存到空间充足的磁盘。脚本记录 binary、模型、fixture、input、

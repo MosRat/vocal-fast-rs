@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+native = ["dep:libmimalloc-sys"]
+
 [dependencies]
 vocal-graph = { path = "../vocal-graph" }
 serde.workspace = true
@@ -15,7 +18,15 @@ vocal-model.workspace = true
 vocal-types.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
+libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"], optional = true }
 
 [build-dependencies]
 cc = "1.2"
+
+[[example]]
+name = "benchmark_execution"
+required-features = ["native"]
+
+[[example]]
+name = "validate"
+required-features = ["native"]

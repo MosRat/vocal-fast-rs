@@ -2,46 +2,15 @@
 use crate::{
     CpuEngineSpec, EngineError, EngineLifecycle, EngineStatus, InferenceEngine,
     audio_adapter::{
-        RealtimeBufferState, StreamingOutputJoiner, StreamingWindow, interleave, to_mono,
+        RealtimeBufferState, StreamingBackendAdapter, StreamingOutputJoiner, StreamingWindow,
     },
 };
 use std::time::Instant;
 use vocal_cpu::{CpuConfig, CpuF0Config, CpuPipeline, CpuQuantization, CpuSources};
 use vocal_types::{AudioChunk, AudioFormat, ConversionConfig, LatencyMetrics, ModelDescriptor};
 
-#[derive(Clone, Debug)]
-pub struct CpuStreamConfig {
-    pub chunk_samples_16k: usize,
-    pub crossfade_samples_16k: usize,
-    pub sola_search_samples_16k: usize,
-    /// Diagnostic startup muting. Normal sessions publish zero-padded context
-    /// tails immediately so speaking just after Start does not lose audio.
-    pub warmup: bool,
-}
-impl Default for CpuStreamConfig {
-    fn default() -> Self {
-        Self {
-            chunk_samples_16k: 4000,
-            crossfade_samples_16k: 800,
-            sola_search_samples_16k: 160,
-            warmup: false,
-        }
-    }
-}
-impl CpuStreamConfig {
-    pub fn for_window(samples: usize) -> Self {
-        if samples == 11200 {
-            Self {
-                chunk_samples_16k: 8192,
-                crossfade_samples_16k: 1365,
-                sola_search_samples_16k: 192,
-                warmup: false,
-            }
-        } else {
-            Self::default()
-        }
-    }
-}
+pub use crate::audio_adapter::GraphStreamConfig as CpuStreamConfig;
+
 pub struct CpuEngine {
     pipeline: CpuPipeline,
     stream: CpuStreamConfig,
@@ -50,8 +19,7 @@ pub struct CpuEngine {
     joiner: StreamingOutputJoiner,
     speaker: usize,
     warmup: usize,
-    format: Option<AudioFormat>,
-    resampler: Option<crate::streaming_resampler::ModelInputResampler>,
+    adapter: StreamingBackendAdapter,
     status: EngineStatus,
     metrics: LatencyMetrics,
 }
@@ -126,12 +94,11 @@ impl CpuEngine {
         if let CpuF0Config::Rolling {
             advance_samples, ..
         } = config.f0
+            && advance_samples != stream.chunk_samples_16k
         {
-            if advance_samples != stream.chunk_samples_16k {
-                return Err(EngineError::InvalidConfig(
-                    "CPU rolling F0 advance must equal the playback chunk".into(),
-                ));
-            }
+            return Err(EngineError::InvalidConfig(
+                "CPU rolling F0 advance must equal the playback chunk".into(),
+            ));
         }
         model
             .validate()
@@ -198,8 +165,7 @@ impl CpuEngine {
             speaker,
             warmup,
             buffers: RealtimeBufferState::default(),
-            format: None,
-            resampler: None,
+            adapter: StreamingBackendAdapter::default(),
             status: EngineStatus {
                 state: EngineLifecycle::Ready,
                 ..EngineStatus::default()
@@ -217,22 +183,17 @@ impl CpuEngine {
         crate::validate_audio_samples(format, samples)?;
         self.validate_config(conversion)?;
         let start = Instant::now();
-        if self.format.is_some_and(|old| old != format) {
+        if self.adapter.format().is_some_and(|old| old != format) {
             self.reset_stream()?;
         }
-        if self.format != Some(format) {
-            self.resampler = Some(crate::streaming_resampler::ModelInputResampler::new(
-                format.sample_rate,
-            )?);
+        if self.adapter.format() != Some(format) {
             self.joiner = StreamingOutputJoiner::new(
                 format.sample_rate,
                 self.stream.crossfade_samples_16k,
                 self.stream.sola_search_samples_16k,
             );
-            self.format = Some(format);
         }
-        let mono = to_mono(format, samples);
-        let internal = self.resampler.as_mut().unwrap().process(&mono)?;
+        let (mono, internal) = self.adapter.input(format, samples)?;
         self.buffers.append_input(&internal, &mono);
         let source_chunk = crate::pipeline::resampled_len(
             self.stream.chunk_samples_16k,
@@ -292,12 +253,13 @@ impl CpuEngine {
             self.buffers.append_output(&output);
         }
         let output = self.buffers.take_output(mono.len());
+        let samples = StreamingBackendAdapter::output(&output, format.channels)?;
         self.metrics.input_frames += mono.len() as u64;
         self.metrics.output_frames += output.len() as u64;
         self.metrics.processing_micros += start.elapsed().as_micros() as u64;
         Ok(AudioChunk {
             format,
-            samples: interleave(&output, format.channels),
+            samples,
             sequence,
         })
     }
@@ -311,8 +273,8 @@ impl InferenceEngine for CpuEngine {
         self.window.reset();
         self.buffers.reset();
         self.joiner.reset();
-        self.resampler = None;
-        self.format = None;
+
+        self.adapter = StreamingBackendAdapter::default();
         self.warmup = if self.stream.warmup {
             self.pipeline
                 .config

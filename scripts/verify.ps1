@@ -35,12 +35,12 @@ try {
     Invoke-Checked cargo @("fmt", "--all", "--", "--check")
 
     $workspaceArgs = @("--workspace")
-    if (-not $AllFeatures) {
-        if (-not $Cpu) {
-            $workspaceArgs += @("--exclude", "vocal-cpu")
-        }
-        $workspaceArgs += @("--exclude", "vocal-tensorrt")
+    if ($AllFeatures) {
+        $workspaceArgs += "--all-features"
+    } elseif ($Cpu) {
+        $workspaceArgs += @("--features", "vocal-fast/cpu-graph")
     }
+    Invoke-Checked cargo (@("clippy", "--all-targets") + $workspaceArgs + @("--locked"))
     Invoke-Checked cargo (@("check") + $workspaceArgs + @("--locked"))
     Invoke-Checked cargo (@("test") + $workspaceArgs + @("--locked"))
 
@@ -58,8 +58,11 @@ try {
         if (-not (Test-Path -LiteralPath "node_modules")) {
             Invoke-Checked npm.cmd @("ci")
         }
+        Invoke-Checked cargo @("fmt", "--manifest-path", "src-tauri/Cargo.toml", "--", "--check")
+        Invoke-Checked npm.cmd @("run", "lint")
         Invoke-Checked npm.cmd @("test")
         Invoke-Checked npm.cmd @("run", "build")
+        Invoke-Checked cargo @("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-default-features", "--locked")
     }
 
     Invoke-Checked git @("diff", "--check")

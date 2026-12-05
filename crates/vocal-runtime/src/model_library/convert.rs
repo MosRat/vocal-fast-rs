@@ -526,6 +526,29 @@ fn extract(
 mod tests {
     use super::*;
     #[test]
+    fn bounded_reader_honors_exact_limit_and_cancellation() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let expected = fs::read(&path).unwrap();
+        let limit = expected.len() as u64;
+        assert_eq!(
+            read_bounded(&path, limit, &AtomicBool::new(false)).unwrap(),
+            expected
+        );
+        assert_eq!(
+            read_bounded(&path, limit - 1, &AtomicBool::new(false))
+                .unwrap_err()
+                .code,
+            "size"
+        );
+        assert_eq!(
+            read_bounded(&path, limit, &AtomicBool::new(true))
+                .unwrap_err()
+                .code,
+            "cancelled"
+        );
+    }
+
+    #[test]
     fn archive_traversal_is_rejected_without_writing_outside_staging() {
         let root = std::env::temp_dir().join(format!(
             "vocal-zip-{}",

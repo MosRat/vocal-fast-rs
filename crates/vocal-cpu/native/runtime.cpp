@@ -1,11 +1,13 @@
 #include "internal.h"
 #include <chrono>
+#include <cstdio>
 #include <string>
 #include <unordered_set>
 using namespace vocal::cpu;
-static thread_local std::string error;
-extern "C" const char *vocal_cpu_error() { return error.c_str(); }
+static thread_local char error[1024];
+extern "C" const char *vocal_cpu_error() { return error; }
 extern "C" void vocal_cpu_version(uint32_t *output) {
+  if (!output) return;
   auto *version = dnnl_version();
   output[0] = version->major;
   output[1] = version->minor;
@@ -24,6 +26,8 @@ extern "C" void *vocal_cpu_create(const CpuNode *raw, size_t count,
                                   size_t quantization_count) {
   size_t current = 0;
   try {
+    require(raw && count > 0 && outputs && output_count > 0, "missing graph nodes or outputs");
+    require(quantization || quantization_count == 0, "missing quantization descriptors");
     require(threads > 0 && threads <= 256, "invalid thread count");
     require(spin_us <= 1000, "invalid thread spin budget");
     require(convolution && convolution->mode <= 2,
@@ -65,6 +69,9 @@ extern "C" void *vocal_cpu_create(const CpuNode *raw, size_t count,
         users(count, 0), activation_source(count, count);
     std::vector<bool> reusable(count, false), released(count, false);
     for (size_t i = 0; i < count; ++i) {
+      require(raw[i].rank <= 8 && (!raw[i].input_count || raw[i].inputs) &&
+                  (!raw[i].attr_count || raw[i].attrs) && (!raw[i].data_bytes || raw[i].data),
+              "invalid node descriptor");
       last[i] = i;
       root[i] = i;
     }
@@ -269,16 +276,21 @@ extern "C" void *vocal_cpu_create(const CpuNode *raw, size_t count,
     g.finalize_memory();
     return graph.release();
   } catch (const std::exception &e) {
-    error = "compile node " + std::to_string(current) + ": " + e.what();
+    std::snprintf(error, sizeof(error), "compile node %zu: %s", current, e.what());
+    return nullptr;
+  } catch (...) {
+    std::snprintf(error, sizeof(error), "unknown graph compilation error");
     return nullptr;
   }
 }
 extern "C" int vocal_cpu_run(void *ptr, const CpuBinding *bindings,
                              size_t count) {
-  auto &g = *static_cast<Graph *>(ptr);
-  g.ready = false;
   size_t current = 0;
   try {
+    require(ptr, "missing graph");
+    auto &g = *static_cast<Graph *>(ptr);
+    g.ready = false;
+    require(!count || bindings, "missing bindings");
     Concurrency concurrency(g.pool->get_num_threads());
     ThreadAffinity affinity(g.pool->caller_affinity());
     std::unordered_set<uint32_t> bound;
@@ -288,7 +300,7 @@ extern "C" int vocal_cpu_run(void *ptr, const CpuBinding *bindings,
       require(g.nodes[id].op == 0 && bound.insert(id).second,
               "duplicate or non-input binding");
       auto &x = g.tensors[id];
-      require(bindings[i].bytes == x.bytes(), "binding size mismatch");
+      require(bindings[i].data && bindings[i].bytes == x.bytes(), "binding size mismatch");
       std::memcpy(x.data(), bindings[i].data, x.bytes());
     }
     for (current = 0; current < g.nodes.size(); ++current) {
@@ -315,13 +327,17 @@ extern "C" int vocal_cpu_run(void *ptr, const CpuBinding *bindings,
     g.ready = true;
     return 0;
   } catch (const std::exception &e) {
-    error = "node " + std::to_string(current) + ": " + e.what();
+    std::snprintf(error, sizeof(error), "node %zu: %s", current, e.what());
+    return -1;
+  } catch (...) {
+    std::snprintf(error, sizeof(error), "unknown graph runtime error");
     return -1;
   }
 }
 extern "C" int vocal_cpu_output(void *ptr, uint32_t id, uint8_t *data,
                                 size_t bytes) {
   try {
+    require(ptr && data, "missing graph or destination");
     auto &g = *static_cast<Graph *>(ptr);
     require(g.ready, "no valid output");
     require(id < g.nodes.size() && std::find(g.outputs.begin(), g.outputs.end(),
@@ -340,16 +356,21 @@ extern "C" int vocal_cpu_output(void *ptr, uint32_t id, uint8_t *data,
     }
     return 0;
   } catch (const std::exception &e) {
-    error = e.what();
+    std::snprintf(error, sizeof(error), "%s", e.what());
+    return -1;
+  } catch (...) {
+    std::snprintf(error, sizeof(error), "unknown graph runtime error");
     return -1;
   }
 }
 extern "C" double vocal_cpu_node_ms(void *ptr, uint32_t id) {
+  if (!ptr) return 0;
   auto &g = *static_cast<Graph *>(ptr);
   return id < g.timings.size() ? g.timings[id] : 0;
 }
 extern "C" int vocal_cpu_calibration(void *ptr, uint32_t id, float *data, size_t channels) {
   try {
+    require(ptr && data, "missing graph or destination");
     auto &g = *static_cast<Graph *>(ptr);
     require(g.ready, "no complete calibration run");
     require(id < g.nodes.size(), "invalid calibration ID");
@@ -359,11 +380,15 @@ extern "C" int vocal_cpu_calibration(void *ptr, uint32_t id, float *data, size_t
     std::copy(n.input_max.begin(), n.input_max.end(), data);
     return 0;
   } catch (const std::exception &e) {
-    error = e.what();
+    std::snprintf(error, sizeof(error), "%s", e.what());
+    return -1;
+  } catch (...) {
+    std::snprintf(error, sizeof(error), "unknown graph runtime error");
     return -1;
   }
 }
 extern "C" const char *vocal_cpu_implementation(void *ptr, uint32_t id) {
+  if (!ptr) return "";
   auto &g = *static_cast<Graph *>(ptr);
   return id < g.nodes.size() && g.nodes[id].kernel
              ? g.nodes[id].kernel->implementation.c_str() : "";

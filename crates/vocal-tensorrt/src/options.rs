@@ -3,20 +3,15 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const DEFAULT_TRT_ROOT: &str = "C:/Program Files/NVIDIA Corporation/TensorRT-RTX/1.6.1.120";
+pub const DEFAULT_TRT_ROOT: &str = env!("VOCAL_TRT_SDK_ROOT");
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PrecisionMode {
+    #[default]
     Fp32,
     Fp16,
     Bf16,
-}
-
-impl Default for PrecisionMode {
-    fn default() -> Self {
-        Self::Fp32
-    }
 }
 
 impl PrecisionMode {
@@ -47,18 +42,13 @@ impl PrecisionMode {
 /// tactic choice.  TensorRT-RTX still owns tactic selection; the policy lets a
 /// future builder plug in shape-specific tactic sources or timing-cache keys
 /// without changing the pipeline manifest format.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchTune {
+    #[default]
     Auto,
     Realtime11200,
     Realtime44960,
-}
-
-impl Default for DispatchTune {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl DispatchTune {

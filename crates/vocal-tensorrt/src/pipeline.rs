@@ -4,146 +4,30 @@
 //! The four engines execute on one stream.  Activations stay device resident;
 //! only the waveform upload and final audio download cross the host boundary.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::Instant,
-};
+mod artifacts;
+mod profile;
+mod stages;
+
+pub use artifacts::{PlanBuildProgress, RvcTrtPipelineArtifacts};
+pub use profile::{RvcRealtimeConfig, RvcTrtProfile};
+
+use profile::{RVC_HOP_SAMPLES, hubert_frames_for_samples, realtime_crop_for_samples};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use vocal_model::{ModelPackage, RetrievalIndex, RvcSynthConfig};
+use vocal_model::{RetrievalIndex, RvcSynthConfig};
 
 use crate::timing::CudaEvent;
 use crate::{
     CudaBuffer, CudaGraphExec, CudaStream, GpuRetrievalIndex, OwnedContext, PinnedHostRing,
     Runtime,
-    builder::NativeTensorRtBuilder,
     config::{DiagnosticsConfig, GraphReplayMode, PipelineRuntimeConfig, TensorRtConfig},
     cufft::{CufftFrontend, unique_shapes},
-    error::ConfigError,
     error::NativeBuildError,
-    options::{
-        DispatchTune, NativeBuildOptions, OnnxProfileKind, PrecisionMode, default_tactic_sources,
-    },
     pitch_matching::DevicePitchMatcher,
     retrieval::protection::RetrievalProtection,
 };
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RvcTrtProfile {
-    /// Long-segment offline semantics: no appended feature or decoder tail.
-    #[serde(default)]
-    pub offline: bool,
-    pub min_samples: i32,
-    pub opt_samples: i32,
-    pub max_samples: i32,
-    pub min_hubert_frames: i32,
-    pub opt_hubert_frames: i32,
-    pub max_hubert_frames: i32,
-    pub min_pitch_frames: i32,
-    pub opt_pitch_frames: i32,
-    pub max_pitch_frames: i32,
-    pub min_rvc_frames: i32,
-    pub opt_rvc_frames: i32,
-    pub max_rvc_frames: i32,
-    /// Synth execution profile. Realtime inference keeps the complete RVC
-    /// context through the encoder/flow/decoder graph and crops the playable
-    /// tail after the graph, matching the reference `skip_head`/
-    /// `return_length` semantics. Keeping this profile in the full context
-    /// domain also prevents a realtime plan from being tuned for a tail-only
-    /// graph that is not numerically equivalent to RVC's pipeline.
-    #[serde(default)]
-    pub min_synth_frames: i32,
-    #[serde(default)]
-    pub opt_synth_frames: i32,
-    #[serde(default)]
-    pub max_synth_frames: i32,
-}
-
-/// The host-side realtime window used by the reference applications, expressed
-/// at the RVC/HuBERT internal rate (16 kHz).  `chunk_samples_16k` is the audio
-/// block that will be returned to the user; the other fields are context used
-/// by the model and by the overlap joiner.  TensorRT receives their sum after
-/// it has been rounded up to the 160-sample RVC hop.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RvcRealtimeConfig {
-    pub chunk_samples_16k: usize,
-    pub extra_samples_16k: usize,
-    pub crossfade_samples_16k: usize,
-    pub sola_search_samples_16k: usize,
-}
-
-impl RvcRealtimeConfig {
-    pub const fn new(
-        chunk_samples_16k: usize,
-        extra_samples_16k: usize,
-        crossfade_samples_16k: usize,
-        sola_search_samples_16k: usize,
-    ) -> Self {
-        Self {
-            chunk_samples_16k,
-            extra_samples_16k,
-            crossfade_samples_16k,
-            sola_search_samples_16k,
-        }
-    }
-
-    /// Convert a source-rate window to the internal 16 kHz domain.  The
-    /// reference implementations use integer truncation for each component
-    /// before they round the complete conversion window to a model hop.
-    pub const fn from_source_samples(
-        source_rate: usize,
-        chunk_samples: usize,
-        extra_samples: usize,
-        crossfade_samples: usize,
-        sola_search_samples: usize,
-    ) -> Self {
-        assert!(source_rate > 0);
-        Self::new(
-            chunk_samples * 16_000 / source_rate,
-            extra_samples * 16_000 / source_rate,
-            crossfade_samples * 16_000 / source_rate,
-            sola_search_samples * 16_000 / source_rate,
-        )
-    }
-
-    /// RVC requires an integral 10 ms (160 sample) feature hop.  This is the
-    /// actual waveform length sent to HuBERT and RMVPE by the reference code.
-    pub const fn inference_samples(self) -> usize {
-        let total = self.chunk_samples_16k
-            + self.extra_samples_16k
-            + self.crossfade_samples_16k
-            + self.sola_search_samples_16k;
-        round_up_samples(total, RVC_HOP_SAMPLES)
-    }
-
-    /// RVC WebUI's current realtime GUI defaults (250 ms block, 50 ms
-    /// crossfade, 2.5 s context and a 10 ms SOLA search at 16 kHz).
-    pub const fn rvc_webui() -> Self {
-        Self::new(4_000, 40_000, 800, 160)
-    }
-
-    /// The older `configs/config.json`/VST defaults (130/80/2000/10 ms).
-    pub const fn rvc_webui_legacy() -> Self {
-        Self::new(2_080, 32_000, 1_280, 160)
-    }
-
-    /// voice-changer's default 48 kHz callback (192 * 128 samples), 4096
-    /// sample overlap/context and 12 ms SOLA search, after its 16 kHz RVC
-    /// resample.  The per-component truncation mirrors `RVCr2.py`.
-    pub const fn voice_changer() -> Self {
-        Self::from_source_samples(48_000, 24_576, 4_096, 4_096, 576)
-    }
-
-    /// Applio's realtime UI defaults (250 ms, 50 ms, 2.5 s, 10 ms).  Its
-    /// Python worker runs at 48 kHz before converting the complete window to
-    /// 16 kHz, but the resulting internal values are the same as WebUI.
-    pub const fn applio() -> Self {
-        Self::rvc_webui()
-    }
-}
-
-const RVC_HOP_SAMPLES: usize = 160;
 /// Realtime RMVPE window used by RVC WebUI/Applio. Their `block+800` input is
 /// rounded to the 5120-sample extractor window and trimmed by one hop.
 pub const RMVPE_REALTIME_SAMPLES: usize = 4_960;
@@ -151,795 +35,6 @@ pub const RVC_F0_CACHE_FRAMES: usize = 1_024;
 const RVC_F0_LEFT_TRIM: usize = 3;
 const RVC_F0_RIGHT_TRIM: usize = 1;
 const SYNTH_RANDOM_SEED: u64 = 0x4d595df4d0f33173;
-
-const fn round_up_samples(samples: usize, hop: usize) -> usize {
-    if samples == 0 {
-        0
-    } else {
-        ((samples + hop - 1) / hop) * hop
-    }
-}
-
-impl Default for RvcTrtProfile {
-    fn default() -> Self {
-        Self::reference()
-    }
-}
-
-impl RvcTrtProfile {
-    pub fn for_offline(samples: usize) -> Result<Self, NativeBuildError> {
-        if !(4960..=800_000).contains(&samples) {
-            return Err(NativeBuildError::Argument(
-                "offline window must be in 4960..=800000 samples".into(),
-            ));
-        }
-        let mut profile = Self::from_sample_points([samples; 3]);
-        let frames = (samples / 160).min(profile.opt_hubert_frames as usize * 2) as i32;
-        profile.offline = true;
-        profile.min_rvc_frames = frames;
-        profile.opt_rvc_frames = frames;
-        profile.max_rvc_frames = frames;
-        profile.min_synth_frames = frames;
-        profile.opt_synth_frames = frames;
-        profile.max_synth_frames = frames;
-        profile.validate()?;
-        Ok(profile)
-    }
-    /// Build an exact TensorRT profile for one application window.  Fixed
-    /// profiles let TensorRT choose tactics and CUDA graphs for the shape that
-    /// the host actually submits, while still allowing callers to construct a
-    /// wider profile explicitly with [`Self::reference`].
-    pub fn for_realtime(config: RvcRealtimeConfig) -> Self {
-        Self::from_sample_points([
-            config.inference_samples(),
-            config.inference_samples(),
-            config.inference_samples(),
-        ])
-    }
-
-    /// Profile covering the three reference applications.  The points are
-    /// intentionally the measured application windows, not powers of two:
-    /// voice-changer 11200, the legacy WebUI 35520, and current WebUI/Applio
-    /// 44960 internal samples.  The middle point is kept as TensorRT's `opt`
-    /// shape so all three measured workloads are represented; use an exact
-    /// preset for a fixed deployment when one shape should receive the tactic
-    /// and CUDA-graph priority.
-    pub fn reference() -> Self {
-        Self::from_sample_points([
-            RvcRealtimeConfig::voice_changer().inference_samples(),
-            RvcRealtimeConfig::rvc_webui_legacy().inference_samples(),
-            RvcRealtimeConfig::rvc_webui().inference_samples(),
-        ])
-    }
-
-    pub fn voice_changer() -> Self {
-        Self::for_realtime(RvcRealtimeConfig::voice_changer())
-    }
-
-    pub fn rvc_webui_legacy() -> Self {
-        Self::for_realtime(RvcRealtimeConfig::rvc_webui_legacy())
-    }
-
-    pub fn rvc_webui() -> Self {
-        Self::for_realtime(RvcRealtimeConfig::rvc_webui())
-    }
-
-    pub fn applio() -> Self {
-        Self::for_realtime(RvcRealtimeConfig::applio())
-    }
-
-    /// Fixed 44960-sample profile used by the current RVC WebUI and Applio
-    /// realtime windows. This explicit name is useful for deployment scripts
-    /// that do not want to depend on an application label.
-    pub fn realtime_44960() -> Self {
-        Self::applio()
-    }
-
-    fn from_sample_points(samples: [usize; 3]) -> Self {
-        let a = frame_shape(samples[0]);
-        let o = frame_shape(samples[1]);
-        let z = frame_shape(samples[2]);
-        Self {
-            offline: false,
-            min_samples: samples[0] as i32,
-            opt_samples: samples[1] as i32,
-            max_samples: samples[2] as i32,
-            min_hubert_frames: a.hubert as i32,
-            opt_hubert_frames: o.hubert as i32,
-            max_hubert_frames: z.hubert as i32,
-            min_pitch_frames: a.pitch as i32,
-            opt_pitch_frames: o.pitch as i32,
-            max_pitch_frames: z.pitch as i32,
-            min_rvc_frames: a.rvc as i32,
-            opt_rvc_frames: o.rvc as i32,
-            max_rvc_frames: z.rvc as i32,
-            // Realtime and offline calls now use the same complete-context
-            // Synth graph. The host adapter crops the generated audio after
-            // inference, so all three profile points must describe the RVC
-            // frame count rather than the publishable tail length.
-            min_synth_frames: a.rvc as i32,
-            opt_synth_frames: o.rvc as i32,
-            max_synth_frames: z.rvc as i32,
-        }
-    }
-
-    /// Previous broad profile retained for compatibility with older serialized
-    /// pipeline manifests.  It is not derived from a reference application's
-    /// realtime window and should only be selected explicitly.
-    pub fn legacy() -> Self {
-        Self {
-            offline: false,
-            min_samples: 3200,
-            opt_samples: 6400,
-            max_samples: 12800,
-            min_hubert_frames: 8,
-            opt_hubert_frames: 24,
-            max_hubert_frames: 64,
-            min_pitch_frames: 16,
-            opt_pitch_frames: 41,
-            max_pitch_frames: 81,
-            min_rvc_frames: 8,
-            opt_rvc_frames: 48,
-            max_rvc_frames: 128,
-            min_synth_frames: 8,
-            opt_synth_frames: 48,
-            max_synth_frames: 128,
-        }
-    }
-
-    /// Select a profile with `VOCAL_TRT_PROFILE`.  Supported values are
-    /// `voice_changer`, `rvc_webui_legacy`, `rvc_webui`, `applio`,
-    /// `reference` (the default), and `legacy` (the old synthetic range).
-    pub fn from_env() -> Self {
-        crate::config::TensorRtConfig::from_env()
-            .map(|config| config.profile)
-            .unwrap_or_else(|_| Self::reference())
-    }
-
-    pub fn from_name(value: &str) -> Result<Self, ConfigError> {
-        if value.eq_ignore_ascii_case("reference") {
-            Ok(Self::reference())
-        } else if value.eq_ignore_ascii_case("legacy") {
-            Ok(Self::legacy())
-        } else if value.eq_ignore_ascii_case("voice_changer")
-            || value.eq_ignore_ascii_case("voice-changer")
-            || value.eq_ignore_ascii_case("vc")
-            || value.eq_ignore_ascii_case("11200")
-            || value.eq_ignore_ascii_case("realtime_11200")
-            || value.eq_ignore_ascii_case("fixed_11200")
-        {
-            Ok(Self::voice_changer())
-        } else if value.eq_ignore_ascii_case("rvc_webui_legacy") {
-            Ok(Self::rvc_webui_legacy())
-        } else if value.eq_ignore_ascii_case("rvc_webui")
-            || value.eq_ignore_ascii_case("rvc_webui_current")
-            || value.eq_ignore_ascii_case("webui")
-            || value.eq_ignore_ascii_case("rvc")
-            || value.eq_ignore_ascii_case("44960")
-            || value.eq_ignore_ascii_case("realtime_44960")
-            || value.eq_ignore_ascii_case("fixed_44960")
-        {
-            Ok(Self::realtime_44960())
-        } else if value.eq_ignore_ascii_case("applio") {
-            Ok(Self::applio())
-        } else {
-            Err(ConfigError::InvalidProfile(value.to_owned()))
-        }
-    }
-
-    pub fn validate(&self) -> Result<(), NativeBuildError> {
-        for (name, min, opt, max) in [
-            (
-                "samples",
-                self.min_samples,
-                self.opt_samples,
-                self.max_samples,
-            ),
-            (
-                "HuBERT frames",
-                self.min_hubert_frames,
-                self.opt_hubert_frames,
-                self.max_hubert_frames,
-            ),
-            (
-                "pitch frames",
-                self.min_pitch_frames,
-                self.opt_pitch_frames,
-                self.max_pitch_frames,
-            ),
-            (
-                "RVC frames",
-                self.min_rvc_frames,
-                self.opt_rvc_frames,
-                self.max_rvc_frames,
-            ),
-        ] {
-            if min <= 0 || min > opt || opt > max {
-                return Err(NativeBuildError::Argument(format!(
-                    "invalid {name} profile"
-                )));
-            }
-        }
-        if self.min_synth_frames != 0 || self.opt_synth_frames != 0 || self.max_synth_frames != 0 {
-            if self.min_synth_frames <= 0
-                || self.min_synth_frames > self.opt_synth_frames
-                || self.opt_synth_frames > self.max_synth_frames
-            {
-                return Err(NativeBuildError::Argument(
-                    "invalid Synth frame profile".into(),
-                ));
-            }
-        }
-        for (name, samples) in [
-            ("minimum", self.min_samples),
-            ("optimum", self.opt_samples),
-            ("maximum", self.max_samples),
-        ] {
-            if !self.offline && samples % RVC_HOP_SAMPLES as i32 != 0 {
-                return Err(NativeBuildError::Argument(format!(
-                    "{name} waveform sample profile {samples} is not aligned to the 160-sample RVC hop"
-                )));
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RvcTrtPipelineArtifacts {
-    /// Older artifact manifests describe the v2 feature path.
-    #[serde(default)]
-    pub rvc_version: vocal_model::RvcVersion,
-    pub hubert_plan: PathBuf,
-    /// Compatibility alias for the full-window RMVPE plan. New manifests also
-    /// carry the two fixed-shape plans below.
-    pub rmvpe_plan: PathBuf,
-    #[serde(default)]
-    pub rmvpe_realtime_plan: Option<PathBuf>,
-    #[serde(default)]
-    pub rmvpe_full_plan: Option<PathBuf>,
-    pub frontend_plan: PathBuf,
-    pub synth_plan: PathBuf,
-    pub profile: RvcTrtProfile,
-    /// Exact realtime builds use a compile-time encoder/flow/decoder tail
-    /// crop. Older manifests default to false and use the host compatibility
-    /// crop after a full Synth decode.
-    #[serde(default)]
-    pub synth_tail_mode: bool,
-    /// Typed precision used by the native HuBERT/RMVPE acoustic plans. Their
-    /// public waveform/features/pitch bindings remain FP32 so the four-stage
-    /// pipeline can reuse one Rust buffer ABI. A non-FP32 Synth plan uses
-    /// mixed precision: FP32 encoder/flow and low-precision decoder.
-    #[serde(default)]
-    pub precision: PrecisionMode,
-    #[serde(default)]
-    pub hubert_precision: PrecisionMode,
-    #[serde(default)]
-    pub hubert_feature_precision: PrecisionMode,
-    #[serde(default)]
-    pub rmvpe_fft_mode: u8,
-    /// Whether RMVPE plans consume the external cuFFT magnitude tensor.
-    #[serde(default)]
-    pub rmvpe_external_stft: bool,
-    /// Whether the RMVPE plan exposes parity-only mel/U-Net/GRU/logit
-    /// outputs. Runtime binding uses the manifest so a debug plan cannot be
-    /// accidentally executed as a production plan (or vice versa).
-    #[serde(default)]
-    pub rmvpe_debug_outputs: bool,
-    #[serde(default)]
-    pub rmvpe_precision: PrecisionMode,
-    #[serde(default)]
-    pub rmvpe_encoder_precision: PrecisionMode,
-    #[serde(default)]
-    pub rmvpe_decoder_precision: PrecisionMode,
-    #[serde(default)]
-    pub rmvpe_stft_precision: PrecisionMode,
-    #[serde(default)]
-    pub rmvpe_gru_precision: PrecisionMode,
-    #[serde(default)]
-    pub rmvpe_logits_precision: PrecisionMode,
-    #[serde(default)]
-    pub synth_precision: PrecisionMode,
-    #[serde(default)]
-    pub synth_resblock_precision: PrecisionMode,
-    #[serde(default)]
-    pub synth_resblock_stage_mask: u32,
-    #[serde(default)]
-    pub synth_resblock_conv1_precision: PrecisionMode,
-    #[serde(default)]
-    pub synth_resblock_conv1_stage_mask: u32,
-    #[serde(default)]
-    pub synth_resblock_conv2_precision: PrecisionMode,
-    #[serde(default)]
-    pub synth_resblock_conv2_stage_mask: u32,
-    #[serde(default)]
-    pub synth_w8a16_conv2_mask: u64,
-    #[serde(default)]
-    pub synth_w8a8_conv1_mask: u64,
-    #[serde(default)]
-    pub synth_w8a8_conv2_mask: u64,
-    #[serde(default = "crate::options::default_w8a8_activation_scale")]
-    pub synth_w8a8_activation_scale: f32,
-    #[serde(default)]
-    pub synth_fuse_resblock_scale: bool,
-    #[serde(default)]
-    pub synth_polyphase_upsample: bool,
-    #[serde(default)]
-    pub synth_full_fp16: bool,
-    #[serde(default = "crate::options::default_synth_fp16_input_scale")]
-    pub synth_fp16_input_scale: f32,
-    #[serde(default)]
-    pub synth_fp16_residual_accum: bool,
-    #[serde(default)]
-    pub synth_fp16_source: bool,
-    #[serde(default)]
-    pub synth_fp16_noise: bool,
-    #[serde(default)]
-    pub synth_fp16_noise_stage_mask: u32,
-    #[serde(default)]
-    pub synth_fp16_coherent_stage_mask: u32,
-    #[serde(default = "crate::options::default_synth_fp16_fp32_stage_mask")]
-    pub synth_fp16_fp32_stage_mask: u32,
-    #[serde(default)]
-    pub synth_fp16_post: bool,
-    #[serde(default)]
-    pub dispatch_tune: DispatchTune,
-    #[serde(default = "default_tactic_sources")]
-    pub tactic_sources: u32,
-    /// Whether the Synth graph was built with experimental static INT8
-    /// weight Q/DQ nodes. This is recorded for reproducible benchmarking;
-    /// runtime execution does not consult an environment variable.
-    #[serde(default)]
-    pub weight_int8: bool,
-    /// Whether native acoustic and Synth plans used the fused Q/K/V path.
-    #[serde(default)]
-    pub fused_qkv: bool,
-    /// Whether the RVC encoder used the optional fused Q/K/V Conv1d path.
-    /// HuBERT fusion is recorded separately in `fused_qkv`.
-    #[serde(default)]
-    pub fused_rvc_qkv: bool,
-}
-
-/// Progress between native builder calls. A plan being compiled has no reliable time percentage.
-#[derive(Clone, Copy, Debug)]
-pub struct PlanBuildProgress {
-    pub name: &'static str,
-    pub completed: u32,
-    pub total: u32,
-    pub finished: bool,
-    pub cache_hit: bool,
-    pub elapsed_ms: f64,
-}
-
-impl RvcTrtPipelineArtifacts {
-    /// Compile all five plans using one semantic configuration object.
-    pub fn compile_with_config(
-        config: &TensorRtConfig,
-        package: &ModelPackage,
-        hubert_onnx: impl AsRef<Path>,
-        rmvpe_onnx: impl AsRef<Path>,
-        output_dir: impl AsRef<Path>,
-    ) -> Result<Self, NativeBuildError> {
-        Self::compile_with_config_and_progress(
-            config,
-            package,
-            hubert_onnx,
-            rmvpe_onnx,
-            output_dir,
-            |_| {},
-        )
-    }
-
-    /// Report actual plan boundaries without adding polling or work to the audio path.
-    pub fn compile_with_config_and_progress(
-        config: &TensorRtConfig,
-        package: &ModelPackage,
-        hubert_onnx: impl AsRef<Path>,
-        rmvpe_onnx: impl AsRef<Path>,
-        output_dir: impl AsRef<Path>,
-        progress: impl FnMut(PlanBuildProgress),
-    ) -> Result<Self, NativeBuildError> {
-        let cache = crate::plan_cache::root();
-        Self::compile_with_config_and_plan_cache(
-            config,
-            package,
-            hubert_onnx,
-            rmvpe_onnx,
-            output_dir,
-            cache.as_deref(),
-            progress,
-        )
-    }
-
-    /// Select a shared plan cache, or pass `None` for a reproducible cold build.
-    /// The GUI and CLI use the same stage keys and integrity checks.
-    pub fn compile_with_config_and_plan_cache(
-        config: &TensorRtConfig,
-        package: &ModelPackage,
-        hubert_onnx: impl AsRef<Path>,
-        rmvpe_onnx: impl AsRef<Path>,
-        output_dir: impl AsRef<Path>,
-        cache_directory: Option<&Path>,
-        progress: impl FnMut(PlanBuildProgress),
-    ) -> Result<Self, NativeBuildError> {
-        let mut build = config.build.clone();
-        // Diagnostics are a separate public group, but these three switches
-        // are materialized in the native plan and therefore need to reach the
-        // builder when a Rust caller sets them directly.
-        build.debug_outputs |= config.diagnostics.debug_graph_outputs;
-        build.rmvpe_debug_outputs |= config.diagnostics.rmvpe_debug_outputs;
-        build.log_build_options |= config.diagnostics.log_build_options;
-        Self::compile_with_progress(
-            build,
-            package,
-            hubert_onnx,
-            rmvpe_onnx,
-            output_dir,
-            config.profile.clone(),
-            cache_directory,
-            progress,
-        )
-    }
-
-    pub fn compile(
-        builder_options: NativeBuildOptions,
-        package: &ModelPackage,
-        hubert_onnx: impl AsRef<Path>,
-        rmvpe_onnx: impl AsRef<Path>,
-        output_dir: impl AsRef<Path>,
-        profile: RvcTrtProfile,
-    ) -> Result<Self, NativeBuildError> {
-        let cache = crate::plan_cache::root();
-        Self::compile_with_progress(
-            builder_options,
-            package,
-            hubert_onnx,
-            rmvpe_onnx,
-            output_dir,
-            profile,
-            cache.as_deref(),
-            |_| {},
-        )
-    }
-
-    fn compile_with_progress(
-        mut builder_options: NativeBuildOptions,
-        package: &ModelPackage,
-        hubert_onnx: impl AsRef<Path>,
-        rmvpe_onnx: impl AsRef<Path>,
-        output_dir: impl AsRef<Path>,
-        profile: RvcTrtProfile,
-        cache_directory: Option<&Path>,
-        mut progress: impl FnMut(PlanBuildProgress),
-    ) -> Result<Self, NativeBuildError> {
-        profile.validate()?;
-        let model_config = package
-            .validate_rvc_synth()
-            .map_err(|e| NativeBuildError::Argument(e.to_string()))?;
-        let rvc_version = vocal_model::RvcVersion::from_feature_width(model_config.feature_width)
-            .map_err(|e| NativeBuildError::Argument(e.to_string()))?;
-        builder_options.rvc_version = rvc_version;
-        fs::create_dir_all(output_dir.as_ref())?;
-        let external_stft = builder_options.rmvpe_fft_cufft;
-        let is_vfrm = |path: &Path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    extension.eq_ignore_ascii_case("vfr") || extension.eq_ignore_ascii_case("vfrm")
-                })
-        };
-        let mut completed = 0;
-        let synth_signature = cache_directory
-            .map(|_| crate::plan_cache::synth_signature(package))
-            .transpose()?;
-        // Hold only RMVPE across its two builds. The weak model cache alone
-        // would drop it after realtime, then decode all weights again for full.
-        let mut rmvpe_package = None;
-        let mut compile =
-            |name: &str, mut options: NativeBuildOptions| -> Result<PathBuf, NativeBuildError> {
-                let label = match options.output.file_stem().and_then(|value| value.to_str()) {
-                    Some("hubert") => "HuBERT",
-                    Some("rmvpe-realtime") => "RMVPE realtime",
-                    Some("rmvpe-full") => "RMVPE full window",
-                    Some("frontend") => "Feature frontend",
-                    _ => "RVC Synth",
-                };
-                progress(PlanBuildProgress {
-                    name: label,
-                    completed,
-                    total: 5,
-                    finished: false,
-                    cache_hit: false,
-                    elapsed_ms: 0.,
-                });
-                let started = Instant::now();
-                let source = match name {
-                    "hubert" => Some(hubert_onnx.as_ref()),
-                    "rmvpe" => Some(rmvpe_onnx.as_ref()),
-                    _ => None,
-                };
-                let entry = cache_directory
-                    .map(|root| {
-                        let source_signature = source
-                            .map(|source| crate::plan_cache::source_signature(root, source))
-                            .transpose()?;
-                        let key = crate::plan_cache::key(
-                            name,
-                            &options,
-                            source_signature,
-                            if name == "synth" {
-                                synth_signature
-                            } else {
-                                None
-                            },
-                        )?;
-                        Ok::<_, NativeBuildError>(crate::plan_cache::Entry::new(root, name, key))
-                    })
-                    .transpose()?;
-                let cache_hit = entry.as_ref().is_some_and(|entry| entry.valid());
-                if let Some(entry) = &entry {
-                    options.output = entry.path.clone();
-                }
-                let builder = NativeTensorRtBuilder::new(options);
-                let result = if cache_hit {
-                    Ok(entry.as_ref().unwrap().path.clone())
-                } else {
-                    match name {
-                        "hubert" if is_vfrm(hubert_onnx.as_ref()) => {
-                            let package = vocal_model::load_cache_shared(hubert_onnx.as_ref())
-                                .map_err(|e| NativeBuildError::Api(e.to_string()))?;
-                            builder.compile_hubert_vfrm(&package)
-                        }
-                        "hubert" => builder.compile_onnx_file_with_profile(
-                            hubert_onnx.as_ref(),
-                            OnnxProfileKind::Samples,
-                        ),
-                        "rmvpe" if is_vfrm(rmvpe_onnx.as_ref()) => {
-                            if rmvpe_package.is_none() {
-                                rmvpe_package = Some(
-                                    vocal_model::load_cache_shared(rmvpe_onnx.as_ref())
-                                        .map_err(|e| NativeBuildError::Api(e.to_string()))?,
-                                );
-                            }
-                            builder.compile_rmvpe_vfrm(rmvpe_package.as_ref().unwrap())
-                        }
-                        "rmvpe" => {
-                            if external_stft {
-                                return Err(NativeBuildError::Argument(
-                                    "cuFFT RMVPE frontend requires an RMVPE VFRM package".into(),
-                                ));
-                            }
-                            builder.compile_onnx_file_with_profile(
-                                rmvpe_onnx.as_ref(),
-                                OnnxProfileKind::Samples,
-                            )
-                        }
-                        "frontend" => builder.compile_frontend(),
-                        "synth" => builder.compile_vfrm(package),
-                        _ => Err(NativeBuildError::Argument(
-                            "unknown RVC TensorRT graph".into(),
-                        )),
-                    }
-                };
-                let stage = match name {
-                    "hubert" => "build.hubert",
-                    "rmvpe" => "build.rmvpe",
-                    "frontend" => "build.frontend",
-                    "synth" => "build.synth",
-                    _ => "build.unknown",
-                };
-                let path = result.map_err(|error| error.with_stage(stage))?;
-                if !cache_hit && let Some(entry) = &entry {
-                    entry.seal()?;
-                }
-                if label == "RMVPE full window" {
-                    rmvpe_package = None;
-                }
-                completed += 1;
-                progress(PlanBuildProgress {
-                    name: label,
-                    completed,
-                    total: 5,
-                    finished: true,
-                    cache_hit,
-                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.,
-                });
-                Ok(path)
-            };
-        let precision = builder_options.precision;
-        let hubert_precision = builder_options.hubert_precision;
-        let hubert_feature_precision = builder_options.hubert_feature_precision;
-        let rmvpe_fft_mode = if builder_options.rmvpe_fft_radix2 {
-            1
-        } else if builder_options.rmvpe_fft_cufft {
-            2
-        } else {
-            0
-        };
-        if builder_options.rmvpe_fft_radix2 && builder_options.rmvpe_fft_cufft {
-            return Err(NativeBuildError::Argument(
-                "RMVPE FFT mode cannot select both radix2 and cuFFT".into(),
-            ));
-        }
-        let rmvpe_debug_outputs = builder_options.rmvpe_debug_outputs;
-        let rmvpe_precision = builder_options.rmvpe_precision;
-        let rmvpe_encoder_precision = builder_options.rmvpe_encoder_precision;
-        let rmvpe_decoder_precision = builder_options.rmvpe_decoder_precision;
-        let rmvpe_stft_precision = builder_options.rmvpe_stft_precision;
-        let rmvpe_gru_precision = builder_options.rmvpe_gru_precision;
-        let rmvpe_logits_precision = builder_options.rmvpe_logits_precision;
-        let synth_precision = builder_options.synth_precision;
-        let synth_resblock_precision = builder_options.synth_resblock_precision;
-        let synth_resblock_stage_mask = builder_options.synth_resblock_stage_mask;
-        let synth_resblock_conv1_precision = builder_options.synth_resblock_conv1_precision;
-        let synth_resblock_conv1_stage_mask = builder_options.synth_resblock_conv1_stage_mask;
-        let synth_resblock_conv2_precision = builder_options.synth_resblock_conv2_precision;
-        let synth_resblock_conv2_stage_mask = builder_options.synth_resblock_conv2_stage_mask;
-        let synth_w8a16_conv2_mask = builder_options.synth_w8a16_conv2_mask;
-        let synth_w8a8_conv1_mask = builder_options.synth_w8a8_conv1_mask;
-        let synth_w8a8_conv2_mask = builder_options.synth_w8a8_conv2_mask;
-        let synth_w8a8_activation_scale = builder_options.synth_w8a8_activation_scale;
-        let synth_fuse_resblock_scale = builder_options.synth_fuse_resblock_scale;
-        let synth_polyphase_upsample = builder_options.synth_polyphase_upsample;
-        let synth_full_fp16 = builder_options.synth_full_fp16;
-        let synth_fp16_input_scale = builder_options.synth_fp16_input_scale;
-        let synth_fp16_residual_accum = builder_options.synth_fp16_residual_accum;
-        let synth_fp16_source = builder_options.synth_fp16_source;
-        let synth_fp16_noise = builder_options.synth_fp16_noise;
-        let synth_fp16_noise_stage_mask = builder_options.synth_fp16_noise_stage_mask;
-        let synth_fp16_coherent_stage_mask = builder_options.synth_fp16_coherent_stage_mask;
-        let synth_fp16_fp32_stage_mask = builder_options.synth_fp16_fp32_stage_mask;
-        let synth_fp16_post = builder_options.synth_fp16_post;
-        // Exact offline windows can coincide with realtime presets. They must
-        // still decode the complete sequence instead of the realtime tail.
-        let dispatch_tune = if profile.offline {
-            DispatchTune::Auto
-        } else if builder_options.dispatch_tune == DispatchTune::Auto {
-            if profile.min_samples == 11_200 && profile.max_samples == 11_200 {
-                DispatchTune::Realtime11200
-            } else if profile.min_samples == 44_960 && profile.max_samples == 44_960 {
-                DispatchTune::Realtime44960
-            } else {
-                DispatchTune::Auto
-            }
-        } else {
-            builder_options.dispatch_tune
-        };
-        let weight_int8 = builder_options.quantize_weights;
-        let fused_qkv = builder_options.fused_qkv;
-        let fused_rvc_qkv = builder_options.fused_rvc_qkv;
-        let mut options = builder_options.clone();
-        options.output = output_dir.as_ref().join("hubert.plan");
-        options.min_samples = profile.min_samples;
-        options.opt_samples = profile.opt_samples;
-        options.max_samples = profile.max_samples;
-        options.precision = hubert_precision;
-        options.hubert_feature_precision = hubert_feature_precision;
-        options.dispatch_tune = dispatch_tune;
-        let hubert_plan = compile("hubert", options)?;
-        // RMVPE has two application shapes. Build each as a fixed profile so
-        // TensorRT can select one tactic set and its native CUDA graph without
-        // paying a dynamic-shape transition on every callback.
-        let mut options = builder_options.clone();
-        options.output = output_dir.as_ref().join("rmvpe-realtime.plan");
-        options.min_samples = RMVPE_REALTIME_SAMPLES as i32;
-        options.opt_samples = RMVPE_REALTIME_SAMPLES as i32;
-        options.max_samples = RMVPE_REALTIME_SAMPLES as i32;
-        options.precision = rmvpe_precision;
-        options.dispatch_tune = dispatch_tune;
-        let rmvpe_realtime_plan = compile("rmvpe", options)?;
-        let mut options = builder_options.clone();
-        options.output = output_dir.as_ref().join("rmvpe-full.plan");
-        // Exact application presets use one fixed full shape. The legacy
-        // `reference` profile still spans three windows, so retain its broad
-        // range for compatibility while the 4960 realtime plan stays fixed.
-        options.min_samples = if profile.min_samples == profile.max_samples {
-            profile.max_samples
-        } else {
-            profile.min_samples
-        };
-        options.opt_samples = if profile.min_samples == profile.max_samples {
-            profile.max_samples
-        } else {
-            profile.opt_samples
-        };
-        options.max_samples = profile.max_samples;
-        options.precision = rmvpe_precision;
-        options.dispatch_tune = dispatch_tune;
-        let rmvpe_full_plan = compile("rmvpe", options)?;
-        let rmvpe_plan = rmvpe_full_plan.clone();
-        let mut options = builder_options.clone();
-        options.output = output_dir.as_ref().join("frontend.plan");
-        options.min_frames = profile.min_hubert_frames.min(profile.min_pitch_frames);
-        options.opt_frames = profile.opt_hubert_frames.max(profile.opt_pitch_frames);
-        options.max_frames = profile
-            .max_hubert_frames
-            .max(profile.max_pitch_frames)
-            .max(profile.max_rvc_frames);
-        options.precision = PrecisionMode::Fp32;
-        options.dispatch_tune = dispatch_tune;
-        let frontend_plan = compile("frontend", options)?;
-        let mut options = builder_options.clone();
-        options.output = output_dir.as_ref().join("synth.plan");
-        options.min_frames = if profile.min_synth_frames > 0 {
-            profile.min_synth_frames
-        } else {
-            profile.min_rvc_frames
-        };
-        options.opt_frames = if profile.opt_synth_frames > 0 {
-            profile.opt_synth_frames
-        } else {
-            profile.opt_rvc_frames
-        };
-        options.max_frames = if profile.max_synth_frames > 0 {
-            profile.max_synth_frames
-        } else {
-            profile.max_rvc_frames
-        };
-        // Keep the acoustic encoder/flow precision independent from the
-        // decoder. The native ABI carries `synth_precision` separately, so a
-        // Synth FP16 plan must not silently lower the RVC front half.
-        options.precision = precision;
-        options.dispatch_tune = dispatch_tune;
-        let synth_tail_mode = !profile.offline
-            && profile.min_samples == profile.max_samples
-            && matches!(
-                dispatch_tune,
-                DispatchTune::Realtime11200 | DispatchTune::Realtime44960
-            );
-        let synth_plan = compile("synth", options)?;
-        Ok(Self {
-            hubert_plan,
-            rvc_version,
-            rmvpe_plan,
-            rmvpe_realtime_plan: Some(rmvpe_realtime_plan),
-            rmvpe_full_plan: Some(rmvpe_full_plan),
-            frontend_plan,
-            synth_plan,
-            profile,
-            synth_tail_mode,
-            precision,
-            hubert_precision,
-            hubert_feature_precision,
-            rmvpe_fft_mode,
-            rmvpe_external_stft: external_stft,
-            rmvpe_debug_outputs,
-            rmvpe_precision,
-            rmvpe_encoder_precision,
-            rmvpe_decoder_precision,
-            rmvpe_stft_precision,
-            rmvpe_gru_precision,
-            rmvpe_logits_precision,
-            synth_precision,
-            synth_resblock_precision,
-            synth_resblock_stage_mask,
-            synth_resblock_conv1_precision,
-            synth_resblock_conv1_stage_mask,
-            synth_resblock_conv2_precision,
-            synth_resblock_conv2_stage_mask,
-            synth_w8a16_conv2_mask,
-            synth_w8a8_conv1_mask,
-            synth_w8a8_conv2_mask,
-            synth_w8a8_activation_scale,
-            synth_fuse_resblock_scale,
-            synth_polyphase_upsample,
-            synth_full_fp16,
-            synth_fp16_input_scale,
-            synth_fp16_residual_accum,
-            synth_fp16_source,
-            synth_fp16_noise,
-            synth_fp16_noise_stage_mask,
-            synth_fp16_coherent_stage_mask,
-            synth_fp16_fp32_stage_mask,
-            synth_fp16_post,
-            dispatch_tune,
-            tactic_sources: builder_options.tactic_sources,
-            weight_int8,
-            fused_qkv,
-            fused_rvc_qkv,
-        })
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RvcTrtTimings {
@@ -1407,7 +502,7 @@ impl RvcTrtPipeline {
         } else {
             None
         };
-        let rmvpe_max_padded_frames = ((p.max_pitch_frames as usize + 31) / 32) * 32;
+        let rmvpe_max_padded_frames = (p.max_pitch_frames as usize).div_ceil(32) * 32;
         let pitch_cache = alloc(RVC_F0_CACHE_FRAMES * 4)?;
         let pitch_cache_scratch = alloc(RVC_F0_CACHE_FRAMES * 4)?;
         pitch_cache.zero()?;
@@ -1682,440 +777,6 @@ impl RvcTrtPipeline {
         self.process_inner(waveform, sid, Some(advance_frames))
     }
 
-    fn enqueue_stage_sequence(
-        &mut self,
-        streaming_f0: bool,
-        pitch_frames: usize,
-        advance_frames: usize,
-        rmvpe_samples: usize,
-        rmvpe_waveform: *const std::ffi::c_void,
-    ) -> Result<(), NativeBuildError> {
-        if self.parallel_acoustic {
-            return self.enqueue_parallel_acoustic(
-                streaming_f0,
-                pitch_frames,
-                advance_frames,
-                rmvpe_samples,
-                rmvpe_waveform,
-            );
-        }
-        self.enqueue_acoustic_sequence(
-            streaming_f0,
-            pitch_frames,
-            advance_frames,
-            rmvpe_samples,
-            rmvpe_waveform,
-        )?;
-        self.enqueue_decode_sequence()
-    }
-
-    fn enqueue_acoustic_sequence(
-        &mut self,
-        streaming_f0: bool,
-        pitch_frames: usize,
-        advance_frames: usize,
-        rmvpe_samples: usize,
-        rmvpe_waveform: *const std::ffi::c_void,
-    ) -> Result<(), NativeBuildError> {
-        let trace = self.diagnostics.trace;
-        self.stage_events.hubert_start.record(&self.stream)?;
-        if trace {
-            tracing::trace!(target: "vocal_tensorrt", "trt trace: enqueue hubert");
-        }
-        self.hubert
-            .enqueue_named(&self.stream, Some("rvc.hubert"))?;
-        if self.retrieval.is_some() {
-            self.stage_events.retrieval_start.record(&self.stream)?;
-        }
-        self.enqueue_retrieval(&self.stream)?;
-        if self.retrieval.is_some() {
-            self.stage_events.retrieval_end.record(&self.stream)?;
-        }
-        self.stage_events.hubert_end.record(&self.stream)?;
-        self.stage_events.rmvpe_start.record(&self.stream)?;
-        if self.rmvpe_external_stft {
-            let frontend = self
-                .cufft_frontends
-                .iter_mut()
-                .find(|(samples, _)| *samples == rmvpe_samples)
-                .map(|(_, frontend)| frontend)
-                .ok_or_else(|| {
-                    NativeBuildError::Argument(format!(
-                        "missing cuFFT frontend plan for {rmvpe_samples} samples"
-                    ))
-                })?;
-            frontend.enqueue(
-                rmvpe_waveform,
-                rmvpe_samples * std::mem::size_of::<f32>(),
-                &self.rmvpe_magnitude,
-                &self.stream,
-            )?;
-        }
-        if trace {
-            tracing::trace!(target: "vocal_tensorrt", "trt trace: enqueue rmvpe streaming={streaming_f0}");
-        }
-        if streaming_f0 && rmvpe_samples == RMVPE_REALTIME_SAMPLES {
-            self.rmvpe_realtime
-                .enqueue_named(&self.stream, Some("rvc.rmvpe.realtime"))?;
-        } else {
-            self.rmvpe_full
-                .enqueue_named(&self.stream, Some("rvc.rmvpe.full"))?;
-        }
-        self.stage_events.rmvpe_end.record(&self.stream)?;
-        if trace {
-            tracing::trace!(target: "vocal_tensorrt", "trt trace: rmvpe enqueued");
-        }
-        if streaming_f0 {
-            let append_frames = pitch_frames
-                .saturating_sub(RVC_F0_LEFT_TRIM + RVC_F0_RIGHT_TRIM)
-                .min(RVC_F0_CACHE_FRAMES);
-            if append_frames == 0 || advance_frames >= RVC_F0_CACHE_FRAMES {
-                return Err(NativeBuildError::Argument(
-                    "RMVPE streaming output/cache geometry is invalid".into(),
-                ));
-            }
-            let retained = RVC_F0_CACHE_FRAMES - advance_frames;
-            self.pitch_cache_scratch.device_copy_from(
-                &self.pitch_cache,
-                0,
-                advance_frames * std::mem::size_of::<f32>(),
-                retained * std::mem::size_of::<f32>(),
-                &self.stream,
-            )?;
-            self.pitch_cache_scratch.device_copy_from(
-                &self.pitchf_raw,
-                (RVC_F0_CACHE_FRAMES - append_frames) * std::mem::size_of::<f32>(),
-                RVC_F0_LEFT_TRIM * std::mem::size_of::<f32>(),
-                append_frames * std::mem::size_of::<f32>(),
-                &self.stream,
-            )?;
-            self.pitch_cache.device_copy_from(
-                &self.pitch_cache_scratch,
-                0,
-                0,
-                RVC_F0_CACHE_FRAMES * std::mem::size_of::<f32>(),
-                &self.stream,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn enqueue_decode_sequence(&mut self) -> Result<(), NativeBuildError> {
-        let trace = self.diagnostics.trace;
-        self.stage_events.frontend_start.record(&self.stream)?;
-        if self.active_streaming_pitch {
-            self.pitch_matcher.enqueue(
-                &self.pitch_cache,
-                RVC_F0_CACHE_FRAMES - self.active_pitch_frames,
-                self.active_pitch_frames,
-                true,
-                &self.stream,
-            )?;
-        } else {
-            self.pitch_matcher.enqueue(
-                &self.pitchf_raw,
-                0,
-                self.active_pitch_frames,
-                false,
-                &self.stream,
-            )?;
-        }
-        if trace {
-            tracing::trace!(target: "vocal_tensorrt", "trt trace: enqueue frontend");
-        }
-        self.frontend
-            .enqueue_named(&self.stream, Some("rvc.frontend"))?;
-        self.enqueue_retrieval_protection()?;
-        self.stage_events.frontend_end.record(&self.stream)?;
-        self.stage_events.synth_start.record(&self.stream)?;
-        if trace {
-            tracing::trace!(target: "vocal_tensorrt", "trt trace: enqueue synth");
-        }
-        self.synth.enqueue_named(&self.stream, Some("rvc.synth"))?;
-        self.stage_events.synth_end.record(&self.stream)?;
-        if trace {
-            tracing::trace!(target: "vocal_tensorrt", "trt trace: all enqueued");
-        }
-        Ok(())
-    }
-
-    fn enqueue_retrieval(&self, stream: &CudaStream) -> Result<(), NativeBuildError> {
-        if let Some(index) = self.retrieval.as_ref() {
-            if let Some(protection) = &self.retrieval_protection {
-                protection.save_raw(&self.hubert_features, self.active_hubert_frames, stream)?;
-            }
-            index.blend(
-                &self.hubert_features,
-                self.active_hubert_frames,
-                &self.retrieval_ratio,
-                stream,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn enqueue_retrieval_protection(&self) -> Result<(), NativeBuildError> {
-        if let Some(protection) = &self.retrieval_protection {
-            protection.apply(
-                &self.feats,
-                &self.pitchf,
-                &self.retrieval_ratio,
-                self.active_rvc_frames,
-                self.active_hubert_frames,
-                &self.stream,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Run HuBERT and RMVPE on independent streams after the waveform upload
-    /// has completed.  Their outputs are consumed only after both streams are
-    /// synchronized, so frontend/Synth retain the same ordering and bindings
-    /// as the serial path.  This is opt-in because TensorRT-RTX tactic and GPU
-    /// clock behavior can make the overlap workload dependent.
-    fn enqueue_parallel_acoustic(
-        &mut self,
-        streaming_f0: bool,
-        pitch_frames: usize,
-        advance_frames: usize,
-        rmvpe_samples: usize,
-        rmvpe_waveform: *const std::ffi::c_void,
-    ) -> Result<(), NativeBuildError> {
-        let trace = self.diagnostics.trace;
-        // The waveform upload is queued on the owner stream.  A host-side
-        // synchronization is enough here: it occurs once per callback and
-        // avoids introducing a cross-stream event into the native graph path.
-        self.stream.synchronize()?;
-        self.stage_events
-            .hubert_start
-            .record(&self.acoustic_hubert_stream)?;
-        if trace {
-            tracing::trace!(target: "vocal_tensorrt", "trt trace: enqueue hubert parallel");
-        }
-        self.hubert
-            .enqueue_named(&self.acoustic_hubert_stream, Some("rvc.hubert"))?;
-        if self.retrieval.is_some() {
-            self.stage_events
-                .retrieval_start
-                .record(&self.acoustic_hubert_stream)?;
-        }
-        self.enqueue_retrieval(&self.acoustic_hubert_stream)?;
-        if self.retrieval.is_some() {
-            self.stage_events
-                .retrieval_end
-                .record(&self.acoustic_hubert_stream)?;
-        }
-        self.stage_events
-            .hubert_end
-            .record(&self.acoustic_hubert_stream)?;
-
-        self.stage_events
-            .rmvpe_start
-            .record(&self.acoustic_rmvpe_stream)?;
-        if self.rmvpe_external_stft {
-            let frontend = self
-                .cufft_frontends
-                .iter_mut()
-                .find(|(samples, _)| *samples == rmvpe_samples)
-                .map(|(_, frontend)| frontend)
-                .ok_or_else(|| {
-                    NativeBuildError::Argument(format!(
-                        "missing cuFFT frontend plan for {rmvpe_samples} samples"
-                    ))
-                })?;
-            frontend.enqueue(
-                rmvpe_waveform,
-                rmvpe_samples * std::mem::size_of::<f32>(),
-                &self.rmvpe_magnitude,
-                &self.acoustic_rmvpe_stream,
-            )?;
-        }
-        if trace {
-            tracing::trace!(target: "vocal_tensorrt", "trt trace: enqueue rmvpe parallel streaming={streaming_f0}");
-        }
-        if streaming_f0 && rmvpe_samples == RMVPE_REALTIME_SAMPLES {
-            self.rmvpe_realtime
-                .enqueue_named(&self.acoustic_rmvpe_stream, Some("rvc.rmvpe.realtime"))?;
-        } else {
-            self.rmvpe_full
-                .enqueue_named(&self.acoustic_rmvpe_stream, Some("rvc.rmvpe.full"))?;
-        }
-        if streaming_f0 {
-            let append_frames = pitch_frames
-                .saturating_sub(RVC_F0_LEFT_TRIM + RVC_F0_RIGHT_TRIM)
-                .min(RVC_F0_CACHE_FRAMES);
-            if append_frames == 0 || advance_frames >= RVC_F0_CACHE_FRAMES {
-                return Err(NativeBuildError::Argument(
-                    "RMVPE streaming output/cache geometry is invalid".into(),
-                ));
-            }
-            let retained = RVC_F0_CACHE_FRAMES - advance_frames;
-            self.pitch_cache_scratch.device_copy_from(
-                &self.pitch_cache,
-                0,
-                advance_frames * std::mem::size_of::<f32>(),
-                retained * std::mem::size_of::<f32>(),
-                &self.acoustic_rmvpe_stream,
-            )?;
-            self.pitch_cache_scratch.device_copy_from(
-                &self.pitchf_raw,
-                (RVC_F0_CACHE_FRAMES - append_frames) * std::mem::size_of::<f32>(),
-                RVC_F0_LEFT_TRIM * std::mem::size_of::<f32>(),
-                append_frames * std::mem::size_of::<f32>(),
-                &self.acoustic_rmvpe_stream,
-            )?;
-            self.pitch_cache.device_copy_from(
-                &self.pitch_cache_scratch,
-                0,
-                0,
-                RVC_F0_CACHE_FRAMES * std::mem::size_of::<f32>(),
-                &self.acoustic_rmvpe_stream,
-            )?;
-        }
-        self.stage_events
-            .rmvpe_end
-            .record(&self.acoustic_rmvpe_stream)?;
-        self.acoustic_hubert_stream.synchronize()?;
-        self.acoustic_rmvpe_stream.synchronize()?;
-
-        self.stage_events.frontend_start.record(&self.stream)?;
-        if trace {
-            tracing::trace!(target: "vocal_tensorrt", "trt trace: enqueue frontend after parallel acoustic");
-        }
-        self.frontend
-            .enqueue_named(&self.stream, Some("rvc.frontend"))?;
-        self.enqueue_retrieval_protection()?;
-        self.stage_events.frontend_end.record(&self.stream)?;
-        self.stage_events.synth_start.record(&self.stream)?;
-        if trace {
-            tracing::trace!(target: "vocal_tensorrt", "trt trace: enqueue synth after parallel acoustic");
-        }
-        self.synth.enqueue_named(&self.stream, Some("rvc.synth"))?;
-        self.stage_events.synth_end.record(&self.stream)?;
-        Ok(())
-    }
-
-    /// Capture one serial sequence and return its executable when supported.
-    /// Capture itself does not execute device work. The RAII guard aborts an
-    /// unfinished capture, leaving the stream safe for an eager fallback.
-    fn capture_sequence<F>(&mut self, enqueue: F) -> Result<Option<CudaGraphExec>, NativeBuildError>
-    where
-        F: FnOnce(&mut Self) -> Result<(), NativeBuildError>,
-    {
-        let capture = match self.stream.begin_capture() {
-            Ok(capture) => capture,
-            Err(_) => return Ok(None),
-        };
-        match enqueue(self) {
-            Ok(()) => match capture.finish() {
-                Ok(graph) => Ok(Some(graph)),
-                Err(_) => Ok(None),
-            },
-            Err(_) => {
-                // The RAII guard aborts the active capture. No device work has
-                // executed, so the caller can safely enqueue the same sequence
-                // eagerly or capture the other hybrid subgraph.
-                drop(capture);
-                Ok(None)
-            }
-        }
-    }
-
-    /// Capture and launch the two serial hybrid subgraphs. A failed optional
-    /// capture leaves the other subgraph available, so HybridSubgraphs can
-    /// still replay one graph and enqueue the other eagerly.
-    fn capture_hybrid_graph(
-        &mut self,
-        graph_key: PipelineShapeKey,
-        acoustic_capturable: bool,
-        decode_capturable: bool,
-        streaming_f0: bool,
-        pitch_frames: usize,
-        advance_frames: usize,
-        rmvpe_samples: usize,
-        rmvpe_waveform: *const std::ffi::c_void,
-    ) -> Result<bool, NativeBuildError> {
-        let acoustic = if acoustic_capturable {
-            self.capture_sequence(|pipeline| {
-                pipeline.enqueue_acoustic_sequence(
-                    streaming_f0,
-                    pitch_frames,
-                    advance_frames,
-                    rmvpe_samples,
-                    rmvpe_waveform,
-                )
-            })?
-        } else {
-            None
-        };
-        let decode = if decode_capturable {
-            self.capture_sequence(|pipeline| pipeline.enqueue_decode_sequence())?
-        } else {
-            None
-        };
-        if acoustic.is_none() && decode.is_none() {
-            return Ok(false);
-        }
-        let captured_count = u64::from(acoustic.is_some()) + u64::from(decode.is_some());
-
-        if self.hybrid_graph_cache.len() >= self.external_graph_cache_capacity {
-            let oldest = self
-                .hybrid_graph_cache
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(index, _)| index)
-                .expect("non-empty hybrid graph cache at capacity");
-            self.hybrid_graph_cache.remove(oldest);
-            self.graph_evictions = self.graph_evictions.saturating_add(1);
-        }
-        self.hybrid_graph_cache.push(HybridGraphEntry {
-            key: graph_key,
-            acoustic,
-            decode,
-            last_used: self.external_graph_tick,
-        });
-        self.graph_captures = self.graph_captures.saturating_add(captured_count);
-        let acoustic_cached = self
-            .hybrid_graph_cache
-            .last()
-            .and_then(|entry| entry.acoustic.as_ref())
-            .is_some();
-        if acoustic_cached {
-            self.hybrid_graph_cache
-                .last()
-                .and_then(|entry| entry.acoustic.as_ref())
-                .expect("hybrid acoustic graph is present")
-                .launch(&self.stream)?;
-        } else {
-            self.enqueue_acoustic_sequence(
-                streaming_f0,
-                pitch_frames,
-                advance_frames,
-                rmvpe_samples,
-                rmvpe_waveform,
-            )?;
-        }
-        let decode_cached = self
-            .hybrid_graph_cache
-            .last()
-            .and_then(|entry| entry.decode.as_ref())
-            .is_some();
-        if decode_cached {
-            self.hybrid_graph_cache
-                .last()
-                .and_then(|entry| entry.decode.as_ref())
-                .expect("hybrid decode graph is present")
-                .launch(&self.stream)?;
-        } else {
-            self.enqueue_decode_sequence()?;
-        }
-        self.graph_replays = self
-            .graph_replays
-            .saturating_add(u64::from(acoustic_cached) + u64::from(decode_cached));
-        Ok(true)
-    }
-
     fn process_inner(
         &mut self,
         waveform: &[f32],
@@ -2184,10 +845,13 @@ impl RvcTrtPipeline {
             self.hubert
                 .set_input_shape("waveform", &[1, waveform.len() as i64])?;
         }
-        self.hubert
-            .set_tensor_address_cached("waveform", self.waveform.device_ptr())?;
-        self.hubert
-            .set_tensor_address_cached("features", self.hubert_features.device_ptr())?;
+        // SAFETY: pipeline-owned buffers cover the configured shapes and remain live through execution.
+        unsafe {
+            self.hubert
+                .set_tensor_address_cached("waveform", self.waveform.device_ptr())?;
+            self.hubert
+                .set_tensor_address_cached("features", self.hubert_features.device_ptr())?;
+        }
         let hubert_frames = if let Some((samples, frames)) = self.hubert_frame_shape {
             if samples == waveform.len() {
                 frames
@@ -2223,30 +887,42 @@ impl RvcTrtPipeline {
                 rmvpe.set_input_shape("waveform", &[1, rmvpe_samples as i64])?;
             }
         }
-        if self.rmvpe_external_stft {
-            rmvpe.set_tensor_address_cached("stft_magnitude", self.rmvpe_magnitude.device_ptr())?;
-        } else {
-            rmvpe.set_tensor_address_cached("waveform", rmvpe_waveform)?;
+        // SAFETY: pipeline-owned buffers cover the configured shapes and remain live through execution.
+        unsafe {
+            if self.rmvpe_external_stft {
+                rmvpe.set_tensor_address_cached(
+                    "stft_magnitude",
+                    self.rmvpe_magnitude.device_ptr(),
+                )?;
+            } else {
+                rmvpe.set_tensor_address_cached("waveform", rmvpe_waveform)?;
+            }
+            rmvpe.set_tensor_address_cached("threshold", self.threshold.device_ptr())?;
+            rmvpe.set_tensor_address_cached("pitchf", self.pitchf_raw.device_ptr())?;
         }
-        rmvpe.set_tensor_address_cached("threshold", self.threshold.device_ptr())?;
-        rmvpe.set_tensor_address_cached("pitchf", self.pitchf_raw.device_ptr())?;
         if self.rmvpe_debug_outputs {
-            rmvpe
-                .set_tensor_address_cached("rmvpe_debug_mel", self.rmvpe_debug_mel.device_ptr())?;
-            rmvpe.set_tensor_address_cached(
-                "rmvpe_debug_bottleneck",
-                self.rmvpe_debug_bottleneck.device_ptr(),
-            )?;
-            rmvpe.set_tensor_address_cached(
-                "rmvpe_debug_unet",
-                self.rmvpe_debug_unet.device_ptr(),
-            )?;
-            rmvpe
-                .set_tensor_address_cached("rmvpe_debug_gru", self.rmvpe_debug_gru.device_ptr())?;
-            rmvpe.set_tensor_address_cached(
-                "rmvpe_debug_logits",
-                self.rmvpe_debug_logits.device_ptr(),
-            )?;
+            unsafe {
+                rmvpe.set_tensor_address_cached(
+                    "rmvpe_debug_mel",
+                    self.rmvpe_debug_mel.device_ptr(),
+                )?;
+                rmvpe.set_tensor_address_cached(
+                    "rmvpe_debug_bottleneck",
+                    self.rmvpe_debug_bottleneck.device_ptr(),
+                )?;
+                rmvpe.set_tensor_address_cached(
+                    "rmvpe_debug_unet",
+                    self.rmvpe_debug_unet.device_ptr(),
+                )?;
+                rmvpe.set_tensor_address_cached(
+                    "rmvpe_debug_gru",
+                    self.rmvpe_debug_gru.device_ptr(),
+                )?;
+                rmvpe.set_tensor_address_cached(
+                    "rmvpe_debug_logits",
+                    self.rmvpe_debug_logits.device_ptr(),
+                )?;
+            }
             if trace {
                 tracing::trace!(target: "vocal_tensorrt",
                     "trt trace: rmvpe debug shapes mel={:?} bottleneck={:?} unet={:?} gru={:?} logits={:?}",
@@ -2361,8 +1037,11 @@ impl RvcTrtPipeline {
             ("pitch", &self.pitch),
             ("pitchf", &self.pitchf),
         ] {
-            self.frontend
-                .set_tensor_address_cached(name, buffer.device_ptr())?;
+            // SAFETY: pipeline-owned buffers cover the configured shapes and remain live through execution.
+            unsafe {
+                self.frontend
+                    .set_tensor_address_cached(name, buffer.device_ptr())?;
+            }
         }
         if trace {
             tracing::trace!(target: "vocal_tensorrt", "trt trace: frontend addresses set");
@@ -2460,42 +1139,45 @@ impl RvcTrtPipeline {
             fill_standard_normal(&mut self.host_noise, &mut self.random_state);
             self.nsf_noise.upload_f32(&self.host_noise)?;
         }
-        self.synth.set_tensor_address_cached(
-            "feats",
-            self.feats.device_ptr_offset(
-                frame_offset
-                    .saturating_mul(self.config.feature_width as usize)
-                    .saturating_mul(4),
-            ),
-        )?;
-        self.synth
-            .set_tensor_address_cached("p_len", self.p_len.device_ptr())?;
-        self.synth
-            .set_tensor_address_cached("sid", self.sid.device_ptr())?;
-        if self.synth_tail_controls {
+        // SAFETY: pipeline-owned buffers cover the configured shapes and remain live through execution.
+        unsafe {
             self.synth.set_tensor_address_cached(
-                "return_length",
-                self.synth_return_length.device_ptr(),
+                "feats",
+                self.feats.device_ptr_offset(
+                    frame_offset
+                        .saturating_mul(self.config.feature_width as usize)
+                        .saturating_mul(4),
+                ),
             )?;
-        }
-        self.synth
-            .set_tensor_address_cached("rnd", self.rnd.device_ptr())?;
-        self.synth
-            .set_tensor_address_cached("audio", self.audio.device_ptr())?;
-        if self.config.uses_f0 {
-            self.synth.set_tensor_address_cached(
-                "pitch",
-                self.pitch.device_ptr_offset(frame_offset * 4),
-            )?;
-            self.synth.set_tensor_address_cached(
-                "pitchf",
-                self.pitchf.device_ptr_offset(frame_offset * 4),
-            )?;
-            self.synth.set_tensor_address_cached(
-                "nsf_noise",
-                self.nsf_noise
-                    .device_ptr_offset(frame_offset.saturating_mul(up) * 4),
-            )?;
+            self.synth
+                .set_tensor_address_cached("p_len", self.p_len.device_ptr())?;
+            self.synth
+                .set_tensor_address_cached("sid", self.sid.device_ptr())?;
+            if self.synth_tail_controls {
+                self.synth.set_tensor_address_cached(
+                    "return_length",
+                    self.synth_return_length.device_ptr(),
+                )?;
+            }
+            self.synth
+                .set_tensor_address_cached("rnd", self.rnd.device_ptr())?;
+            self.synth
+                .set_tensor_address_cached("audio", self.audio.device_ptr())?;
+            if self.config.uses_f0 {
+                self.synth.set_tensor_address_cached(
+                    "pitch",
+                    self.pitch.device_ptr_offset(frame_offset * 4),
+                )?;
+                self.synth.set_tensor_address_cached(
+                    "pitchf",
+                    self.pitchf.device_ptr_offset(frame_offset * 4),
+                )?;
+                self.synth.set_tensor_address_cached(
+                    "nsf_noise",
+                    self.nsf_noise
+                        .device_ptr_offset(frame_offset.saturating_mul(up) * 4),
+                )?;
+            }
         }
         let graph_key = PipelineShapeKey {
             samples: waveform.len(),
@@ -2667,8 +1349,9 @@ impl RvcTrtPipeline {
             false
         };
         if !graph_replay {
-            let capture = if self.cuda_graphs {
-                match self.stream.begin_capture() {
+            let capture_stream = self.cuda_graphs.then(|| self.stream.share_for_capture());
+            let capture = if let Some(stream) = &capture_stream {
+                match stream.begin_capture() {
                     Ok(capture) => Some(capture),
                     Err(_) => {
                         self.cuda_graphs = false;
@@ -2689,16 +1372,11 @@ impl RvcTrtPipeline {
                 ) {
                     Ok(()) => match capture.finish() {
                         Ok(exec) => {
-                            if self.external_graph_cache.len() >= self.external_graph_cache_capacity
-                            {
-                                let oldest = self
-                                    .external_graph_cache
-                                    .iter()
-                                    .enumerate()
-                                    .min_by_key(|(_, entry)| entry.last_used)
-                                    .map(|(index, _)| index)
-                                    .expect("non-empty graph cache at capacity");
-                                self.external_graph_cache.remove(oldest);
+                            if evict_lru(
+                                &mut self.external_graph_cache,
+                                self.external_graph_cache_capacity,
+                                |entry| entry.last_used,
+                            ) {
                                 self.graph_evictions = self.graph_evictions.saturating_add(1);
                             }
                             self.external_graph_cache.push(ExternalGraphEntry {
@@ -2745,18 +1423,7 @@ impl RvcTrtPipeline {
                     }
                 }
             } else if self.hybrid_cuda_graphs {
-                let acoustic_capturable = self.hybrid_acoustic_capturable;
-                let decode_capturable = self.hybrid_decode_capturable;
-                let captured = self.capture_hybrid_graph(
-                    graph_key,
-                    acoustic_capturable,
-                    decode_capturable,
-                    streaming_f0,
-                    pitch_frames,
-                    advance_frames,
-                    rmvpe_samples,
-                    rmvpe_waveform,
-                )?;
+                let captured = self.capture_hybrid_graph(graph_key, rmvpe_waveform)?;
                 if !captured {
                     self.hybrid_cuda_graphs = false;
                     self.graph_invalidations = self.graph_invalidations.saturating_add(1);
@@ -2858,79 +1525,36 @@ impl RvcTrtPipeline {
             rmvpe_gru,
             rmvpe_logits,
         ) = if self.debug_intermediates {
-            let mut feature_bytes =
-                vec![0_u8; hubert_frames * self.config.feature_width as usize * 4];
-            self.hubert_features.download_bytes(&mut feature_bytes)?;
-            let features = feature_bytes
-                .chunks_exact(4)
-                .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
-                .collect::<Vec<_>>();
-            let mut rvc_feature_bytes =
-                vec![0_u8; rvc_frames * self.config.feature_width as usize * 4];
-            self.feats.download_bytes(&mut rvc_feature_bytes)?;
-            let rvc_features = rvc_feature_bytes
-                .chunks_exact(4)
-                .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
-                .collect::<Vec<_>>();
-            let mut raw_pitch_bytes = vec![0_u8; pitch_frames * 4];
-            self.pitchf_raw.download_bytes(&mut raw_pitch_bytes)?;
-            let raw_pitch = raw_pitch_bytes
-                .chunks_exact(4)
-                .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
-                .take(rvc_frames)
-                .collect::<Vec<_>>();
-            let mut aligned_pitch_bytes = vec![0_u8; rvc_frames * 4];
-            self.pitchf.download_bytes(&mut aligned_pitch_bytes)?;
-            let aligned_pitchf = aligned_pitch_bytes
-                .chunks_exact(4)
-                .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
-                .collect::<Vec<_>>();
+            let download =
+                |buffer: &CudaBuffer, elements: usize| -> Result<Vec<f32>, NativeBuildError> {
+                    let mut values = vec![0.; elements];
+                    buffer.download_f32(&mut values)?;
+                    Ok(values)
+                };
+            let width = self.config.feature_width as usize;
+            let features = download(&self.hubert_features, hubert_frames * width)?;
+            let rvc_features = download(&self.feats, rvc_frames * width)?;
+            let raw_pitch = download(&self.pitchf_raw, pitch_frames.min(rvc_frames))?;
+            let aligned_pitchf = download(&self.pitchf, rvc_frames)?;
             let mut pitch_bytes = vec![0_u8; rvc_frames * 4];
             self.pitch.download_bytes(&mut pitch_bytes)?;
             let coarse = pitch_bytes
-                .chunks_exact(4)
-                .map(|x| i32::from_le_bytes(x.try_into().unwrap()))
-                .collect::<Vec<_>>();
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(i32::from_le_bytes)
+                .collect();
             let (rmvpe_mel, rmvpe_bottleneck, rmvpe_unet, rmvpe_gru, rmvpe_logits) =
                 if self.rmvpe_debug_outputs {
-                    let mut mel_bytes = vec![0_u8; pitch_frames * 128 * 4];
-                    self.rmvpe_debug_mel.download_bytes(&mut mel_bytes)?;
-                    let mel = mel_bytes
-                        .chunks_exact(4)
-                        .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
-                        .take(128 * pitch_frames)
-                        .collect::<Vec<_>>();
-                    let padded_pitch_frames = ((pitch_frames + 31) / 32) * 32;
-                    let bottleneck_frames = padded_pitch_frames / 32;
-                    let mut bottleneck_bytes = vec![0_u8; 512 * bottleneck_frames * 4 * 4];
-                    self.rmvpe_debug_bottleneck
-                        .download_bytes(&mut bottleneck_bytes)?;
-                    let bottleneck = bottleneck_bytes
-                        .chunks_exact(4)
-                        .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
-                        .take(512 * bottleneck_frames * 4)
-                        .collect::<Vec<_>>();
-                    let mut unet_bytes = vec![0_u8; padded_pitch_frames * 16 * 128 * 4];
-                    self.rmvpe_debug_unet.download_bytes(&mut unet_bytes)?;
-                    let unet = unet_bytes
-                        .chunks_exact(4)
-                        .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
-                        .take(padded_pitch_frames * 16 * 128)
-                        .collect::<Vec<_>>();
-                    let mut gru_bytes = vec![0_u8; padded_pitch_frames * 512 * 4];
-                    self.rmvpe_debug_gru.download_bytes(&mut gru_bytes)?;
-                    let gru = gru_bytes
-                        .chunks_exact(4)
-                        .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
-                        .take(512 * padded_pitch_frames)
-                        .collect::<Vec<_>>();
-                    let mut logits_bytes = vec![0_u8; padded_pitch_frames * 360 * 4];
-                    self.rmvpe_debug_logits.download_bytes(&mut logits_bytes)?;
-                    let logits = logits_bytes
-                        .chunks_exact(4)
-                        .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
-                        .take(360 * padded_pitch_frames)
-                        .collect::<Vec<_>>();
+                    let bottleneck_frames = pitch_frames.div_ceil(32);
+                    let padded_pitch_frames = bottleneck_frames * 32;
+                    let mel = download(&self.rmvpe_debug_mel, pitch_frames * 128)?;
+                    let bottleneck =
+                        download(&self.rmvpe_debug_bottleneck, 512 * bottleneck_frames * 4)?;
+                    let unet = download(&self.rmvpe_debug_unet, padded_pitch_frames * 16 * 128)?;
+                    let gru = download(&self.rmvpe_debug_gru, padded_pitch_frames * 512)?;
+                    let logits = download(&self.rmvpe_debug_logits, padded_pitch_frames * 360)?;
                     (
                         Some(mel),
                         Some(bottleneck),
@@ -3012,6 +1636,19 @@ impl RvcTrtPipeline {
     }
 }
 
+fn evict_lru<T>(entries: &mut Vec<T>, capacity: usize, last_used: impl Fn(&T) -> u64) -> bool {
+    if entries.len() < capacity {
+        return false;
+    }
+    let (oldest, _) = entries
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, entry)| last_used(entry))
+        .expect("graph caches have nonzero capacity");
+    entries.swap_remove(oldest);
+    true
+}
+
 fn concrete_dim(shape: &[i64], axis: usize, fallback: usize) -> Result<usize, NativeBuildError> {
     let value = shape.get(axis).copied().unwrap_or(-1);
     if value > 0 {
@@ -3057,281 +1694,5 @@ fn next_uniform(state: &mut u64) -> f32 {
     ((*state >> 32) as f32 + 1.0) / 4_294_967_297.0
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FrameShape {
-    hubert: usize,
-    pitch: usize,
-    rvc: usize,
-}
-
-fn frame_shape(samples: usize) -> FrameShape {
-    let hubert = hubert_frames_for_samples(samples);
-    let pitch = pitch_frames_for_samples(samples);
-    FrameShape {
-        hubert,
-        pitch,
-        // WebUI/Applio append the last HuBERT frame, interpolate by two, and
-        // crop to waveform_len/160. Keep the profile at the actual p_len so
-        // the native cache and Synth see the same sequence length.
-        rvc: (samples / RVC_HOP_SAMPLES).min((hubert + 1) * 2).min(pitch),
-    }
-}
-
-fn hubert_frames_for_samples(samples: usize) -> usize {
-    ((((samples / 80).saturating_sub(3) / 2).saturating_sub(1) / 2) + 1).max(1)
-}
-
-fn pitch_frames_for_samples(samples: usize) -> usize {
-    samples / RVC_HOP_SAMPLES + 1
-}
-
-fn realtime_crop_for_samples(samples: usize, rvc_frames: usize) -> (usize, usize) {
-    let config = match samples {
-        11_200 => RvcRealtimeConfig::voice_changer(),
-        35_520 => RvcRealtimeConfig::rvc_webui_legacy(),
-        44_960 => RvcRealtimeConfig::applio(),
-        _ => RvcRealtimeConfig::applio(),
-    };
-    let skip_head = config.extra_samples_16k / RVC_HOP_SAMPLES;
-    let return_frames = rvc_frames.saturating_sub(skip_head).max(1);
-    (skip_head, return_frames)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::{
-        GraphReplayMode, RvcCudaGraphStats, RvcRealtimeConfig, RvcTrtProfile, SYNTH_RANDOM_SEED,
-        fill_standard_normal, frame_shape, realtime_crop_for_samples,
-    };
-
-    #[test]
-    fn reference_profile_matches_real_application_windows() {
-        let profile = RvcTrtProfile::reference();
-        assert_eq!(
-            (
-                profile.min_samples,
-                profile.opt_samples,
-                profile.max_samples
-            ),
-            (11_200, 35_520, 44_960)
-        );
-        assert_eq!(
-            (
-                profile.min_hubert_frames,
-                profile.opt_hubert_frames,
-                profile.max_hubert_frames
-            ),
-            (34, 110, 140)
-        );
-        assert_eq!(
-            (
-                profile.min_pitch_frames,
-                profile.opt_pitch_frames,
-                profile.max_pitch_frames
-            ),
-            (71, 223, 282)
-        );
-        assert_eq!(
-            (
-                profile.min_rvc_frames,
-                profile.opt_rvc_frames,
-                profile.max_rvc_frames
-            ),
-            (70, 222, 281)
-        );
-        assert_eq!(
-            (
-                profile.min_synth_frames,
-                profile.opt_synth_frames,
-                profile.max_synth_frames
-            ),
-            (70, 222, 281)
-        );
-        profile.validate().expect("reference profile is ordered");
-    }
-
-    #[test]
-    fn exact_presets_are_derived_from_context_windows() {
-        let vc = RvcRealtimeConfig::voice_changer();
-        assert_eq!(
-            (
-                vc.chunk_samples_16k,
-                vc.extra_samples_16k,
-                vc.crossfade_samples_16k,
-                vc.sola_search_samples_16k,
-                vc.inference_samples()
-            ),
-            (8192, 1365, 1365, 192, 11_200)
-        );
-        let profile = RvcTrtProfile::voice_changer();
-        assert_eq!(
-            (
-                profile.min_samples,
-                profile.opt_samples,
-                profile.max_samples
-            ),
-            (11_200, 11_200, 11_200)
-        );
-        assert_eq!(
-            (
-                profile.min_hubert_frames,
-                profile.min_pitch_frames,
-                profile.min_rvc_frames
-            ),
-            (34, 71, 70)
-        );
-        assert_eq!(
-            (
-                profile.min_synth_frames,
-                profile.opt_synth_frames,
-                profile.max_synth_frames
-            ),
-            (70, 70, 70)
-        );
-        assert_eq!(RvcRealtimeConfig::rvc_webui().inference_samples(), 44_960);
-        assert_eq!(
-            RvcRealtimeConfig::rvc_webui_legacy().inference_samples(),
-            35_520
-        );
-        assert_eq!(RvcRealtimeConfig::applio(), RvcRealtimeConfig::rvc_webui());
-    }
-
-    #[test]
-    fn graph_stats_keep_mode_in_json_reports() {
-        let stats = RvcCudaGraphStats {
-            mode: GraphReplayMode::HybridSubgraphs,
-            enabled: true,
-            captures: 2,
-            replays: 4,
-            ..Default::default()
-        };
-        let encoded = serde_json::to_value(stats).expect("stats serialize");
-        assert_eq!(encoded["mode"], "hybrid_subgraphs");
-        assert_eq!(encoded["captures"], 2);
-        let decoded: RvcCudaGraphStats = serde_json::from_value(encoded).expect("stats decode");
-        assert_eq!(decoded.mode, GraphReplayMode::HybridSubgraphs);
-        assert_eq!(decoded.replays, 4);
-    }
-
-    #[test]
-    fn env_profile_names_are_explicit() {
-        assert_eq!(
-            RvcTrtProfile::from_name("applio").unwrap().min_samples,
-            44_960
-        );
-        assert_eq!(
-            RvcTrtProfile::from_name("realtime_44960")
-                .unwrap()
-                .max_samples,
-            44_960
-        );
-        assert_eq!(
-            RvcTrtProfile::from_name("voice_changer")
-                .unwrap()
-                .min_samples,
-            11_200
-        );
-        assert_eq!(
-            RvcTrtProfile::from_name("reference").unwrap().max_samples,
-            44_960
-        );
-    }
-
-    #[test]
-    fn old_voice_changer_points_are_not_the_default_any_more() {
-        let profile = RvcTrtProfile::voice_changer();
-        assert_eq!(
-            (
-                profile.min_samples,
-                profile.opt_samples,
-                profile.max_samples
-            ),
-            (11_200, 11_200, 11_200)
-        );
-        profile
-            .validate()
-            .expect("voice-changer profile is ordered");
-        assert_eq!(RvcTrtProfile::default().min_samples, 11_200);
-        assert_ne!(RvcTrtProfile::default().max_samples, 12_288);
-    }
-
-    #[test]
-    fn sample_profile_must_follow_rvc_hop() {
-        let mut profile = RvcTrtProfile::voice_changer();
-        profile.opt_samples += 1;
-        assert!(profile.validate().is_err());
-    }
-
-    #[test]
-    fn offline_profiles_use_real_feature_extent_and_full_decoder() {
-        for samples in [465_600, 465_603, 800_000] {
-            let profile = RvcTrtProfile::for_offline(samples).unwrap();
-            let features = ((samples - 400) / 320 + 1) as i32;
-            assert!(profile.offline);
-            assert_eq!(profile.max_hubert_frames, features);
-            assert_eq!(
-                profile.max_rvc_frames,
-                (samples as i32 / 160).min(2 * features)
-            );
-            assert_eq!(profile.min_synth_frames, profile.max_rvc_frames);
-            assert_eq!(profile.min_samples, profile.max_samples);
-        }
-        assert!(RvcTrtProfile::for_offline(800_001).is_err());
-        assert!(RvcTrtProfile::for_offline(4959).is_err());
-    }
-
-    #[test]
-    fn full_window_drops_only_the_rmvpe_boundary_frame() {
-        let full = frame_shape(44_960);
-        assert_eq!((full.hubert, full.pitch, full.rvc), (140, 282, 281));
-        assert_eq!(full.pitch, full.rvc + 1);
-
-        let realtime = frame_shape(11_200);
-        assert_eq!(
-            (realtime.hubert, realtime.pitch, realtime.rvc),
-            (34, 71, 70)
-        );
-        assert_eq!(realtime.pitch, realtime.rvc + 1);
-    }
-
-    #[test]
-    fn realtime_crop_matches_reference_skip_head() {
-        assert_eq!(realtime_crop_for_samples(11_200, 70), (8, 62));
-        assert_eq!(realtime_crop_for_samples(44_960, 281), (250, 31));
-    }
-
-    #[test]
-    fn audio_download_rejects_unwritten_static_tail_capacity() {
-        // 44960 input samples produce 281 context frames, but a realtime
-        // plan writes just 31 after skip_head=250. The larger allocation is
-        // not an output length, even if its stale contents happen to be finite.
-        assert!(super::validate_audio_binding(&[1, 1, 31 * 400], 281 * 400).is_err());
-        assert!(super::validate_audio_binding(&[1, 1, 31 * 400], 31 * 400).is_ok());
-        assert!(super::validate_audio_binding(&[1, 1, 281 * 400], 280 * 400).is_ok());
-        assert!(super::validate_audio_binding(&[1, 1, -1], 400).is_err());
-    }
-
-    #[test]
-    fn synth_random_source_is_finite_and_not_a_repeating_tone() {
-        let mut state = SYNTH_RANDOM_SEED;
-        let mut values = vec![0.0_f32; 4096];
-        fill_standard_normal(&mut values, &mut state);
-        assert!(values.iter().all(|value| value.is_finite()));
-        assert!(values.iter().any(|value| value.abs() > 2.0));
-        assert_ne!(&values[..32], &values[32..64]);
-    }
-
-    #[test]
-    fn legacy_profile_remains_available_for_old_manifests() {
-        let profile = RvcTrtProfile::legacy();
-        assert_eq!(
-            (
-                profile.min_samples,
-                profile.opt_samples,
-                profile.max_samples
-            ),
-            (3200, 6400, 12800)
-        );
-        profile.validate().expect("legacy profile is ordered");
-    }
-}
+mod tests;

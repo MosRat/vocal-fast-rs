@@ -121,7 +121,7 @@ Generated reports remain outside Git:
 ```powershell
 rtk cargo build -p vocal-fast --all-features --example model_memory_probe
 rtk target/debug/examples/model_memory_probe.exe target/compare/idle-reload/dml.json target/test-assets/mandarin-continuous/male-01-liangzhu-16k.wav target/compare/memory/run.json
-rtk cargo test -p vocal-directml --lib -- --include-ignored --test-threads=1
+rtk cargo test -p vocal-directml --features native --lib -- --include-ignored --test-threads=1
 rtk cargo test -p vocal-engine -p vocal-runtime --all-features
 rtk cargo check --workspace --all-features
 rtk cargo test --workspace

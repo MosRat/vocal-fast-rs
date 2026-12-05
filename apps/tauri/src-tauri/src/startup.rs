@@ -6,11 +6,11 @@ use std::{
     sync::{Mutex, OnceLock},
     time::Instant,
 };
+use vocal_runtime::audio_host::AudioDeviceCatalog;
 
 use serde::Serialize;
 
 use crate::{
-    audio::AudioDeviceCatalog,
     config::ConfigStore,
     error::{GuiError, GuiResult},
     snapshot::{BootPhase, ModelSummary, UiBootStatus},
@@ -194,15 +194,15 @@ pub fn initialize(
         state.set_default_tensorrt_cache_directory(path)?;
     }
     let config = state.snapshot()?.config;
-    if let Some(path) = &config.tensorrt.cache_directory {
-        if let Err(error) = std::fs::create_dir_all(path) {
-            notices.push(format!("Cannot prepare the cache folder {path}: {error}"));
-        }
+    if let Some(path) = &config.tensorrt.cache_directory
+        && let Err(error) = std::fs::create_dir_all(path)
+    {
+        notices.push(format!("Cannot prepare the cache folder {path}: {error}"));
     }
-    if let Some(path) = &config.model_directory {
-        if !std::path::Path::new(path).is_dir() {
-            notices.push(format!("The saved model library is unavailable: {path}"));
-        }
+    if let Some(path) = &config.model_directory
+        && !std::path::Path::new(path).is_dir()
+    {
+        notices.push(format!("The saved model library is unavailable: {path}"));
     }
     let saved_model = config.model_path.as_ref().and_then(|path| {
         match vocal_model::inspect_model_artifact(path) {

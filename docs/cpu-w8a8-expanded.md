@@ -147,11 +147,11 @@ RMVPE intermediate 的实际 packed 参数字节减少约 **221.8 MiB**；最广
 ## 复现
 
 ```powershell
-rtk proxy .venv/Scripts/python.exe scripts/experiment-cpu-w8a8-combinations.py
-rtk cargo build -p vocal-cpu --example quantization_benchmark
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-cpu-w8a8.py --iterations 24 --deconv-bn preserve
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-cpu-w8a8.py --directory target/cpu-w8a8/broad/folded-bn --inputs-from target/cpu-w8a8/broad --deconv-bn fold --recipes rmvpe_decoder_late rmvpe_decoder rmvpe_unet broad --iterations 32
-rtk proxy .venv/Scripts/python.exe scripts/summarize-cpu-w8a8.py
+rtk proxy .venv/Scripts/python.exe scripts/experiments/experiment-cpu-w8a8-combinations.py
+rtk cargo build -p vocal-cpu --features vocal-cpu/native --example quantization_benchmark
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-cpu-w8a8.py --iterations 24 --deconv-bn preserve
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-cpu-w8a8.py --directory target/cpu-w8a8/broad/folded-bn --inputs-from target/cpu-w8a8/broad --deconv-bn fold --recipes rmvpe_decoder_late rmvpe_decoder rmvpe_unet broad --iterations 32
+rtk proxy .venv/Scripts/python.exe scripts/experiments/summarize-cpu-w8a8.py
 ```
 
 测试包括分组 Conv/Deconv 输出通道轴、Smooth、GEMM 转置/bias、校准生命周期、非法校准、数字前缀隔离、

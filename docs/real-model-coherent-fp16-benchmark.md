@@ -48,7 +48,7 @@ $env:VOCAL_TRT_PRECISION = "fp16"
 $env:VOCAL_TRT_SYNTH_FP16_COHERENT_STAGE_MASK = "2"
 rtk target\debug\vocal-fast.exe model compile-trt <model.vfr> <coherent.plan>
 rtk target\debug\vocal-fast.exe model benchmark-trt <plan> target\compare\sine-44960.vin <output.f32> 30
-rtk .venv\Scripts\python.exe scripts\compare-synth-vin.py --vfrm <model.vfr> --vin target\compare\sine-44960.vin --native <mixed.f32> <coherent.f32>
+rtk .venv\Scripts\python.exe scripts\experiments\compare-synth-vin.py --vfrm <model.vfr> --vin target\compare\sine-44960.vin --native <mixed.f32> <coherent.f32>
 ```
 
 ## Results
@@ -94,7 +94,7 @@ add.
 - Native benchmark JSON and output: `target/compare/real-bench/`
 - Applio parity JSON: `target/compare/real-parity/`
 - Reproducible helpers: `scripts/prepare-real-model-manifests.py`,
-  `scripts/analyze-real-models.py`, and `scripts/benchmark-applio-synth.py`
+  `scripts/experiments/analyze-real-models.py`, and `scripts/experiments/benchmark-applio-synth.py`
 
 Downloaded weights, VFRM files, plans, and generated benchmark data remain
 local and are ignored by Git.

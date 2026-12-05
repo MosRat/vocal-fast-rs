@@ -45,7 +45,7 @@ rtk cargo run -p vocal-fast --features tensorrt-rtx -- model profile-trt-pipelin
 会进行 D2H 下载，不能把它的单次延迟当作性能结果。之后使用：
 
 ```powershell
-rtk uv run python scripts/compare-trt-end-to-end.py `
+rtk uv run python scripts/experiments/compare-trt-end-to-end.py `
   --audio target/sine-44960.f32 `
   --debug target/repro-cufft-h16feature32-r32-s16-44960/trt-debug.json `
   --vfrm target/default-canonical.vfr --reference applio `

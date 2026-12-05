@@ -11,6 +11,97 @@ pub(crate) struct DevicePitchMatcher {
     last: (f32, AutoPitchConfig),
 }
 
+impl DevicePitchMatcher {
+    pub fn new(max_frames: usize) -> Result<Self, NativeBuildError> {
+        let bytes = max_frames
+            .checked_mul(4)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| NativeBuildError::Argument("pitch buffer capacity overflow".into()))?;
+        let controls = CudaBuffer::new(12)?;
+        // Low-level pipeline diagnostics preserve raw F0 by default. Engine
+        // adapters explicitly install the shared, enabled-by-default policy.
+        let policy = AutoPitchConfig::disabled();
+        controls.upload_f32(&[0., policy.target_hz, 0.])?;
+        let state = CudaBuffer::new(8)?;
+        state.zero()?;
+        Ok(Self {
+            scaled: CudaBuffer::new(bytes)?,
+            scratch: CudaBuffer::new(bytes)?,
+            controls,
+            state,
+            last: (0., policy),
+        })
+    }
+    pub fn reset(&self) -> Result<(), NativeBuildError> {
+        self.state.zero()
+    }
+    pub fn set(&mut self, manual: f32, policy: AutoPitchConfig) -> Result<(), NativeBuildError> {
+        policy
+            .validate()
+            .map_err(|e| NativeBuildError::Argument(e.to_string()))?;
+        if !manual.is_finite() || !(-96.0..=96.0).contains(&manual) {
+            return Err(NativeBuildError::Argument(
+                "manual pitch must be finite and in [-96,96]".into(),
+            ));
+        }
+        if self.last != (manual, policy) {
+            if self.last.1 != policy {
+                self.reset()?;
+            }
+            self.controls
+                .upload_f32(&[f32::from(policy.enabled), policy.target_hz, manual])?;
+            self.last = (manual, policy);
+        }
+        Ok(())
+    }
+    pub fn enqueue(
+        &self,
+        raw: &CudaBuffer,
+        offset_frames: usize,
+        frames: usize,
+        streaming: bool,
+        stream: &CudaStream,
+    ) -> Result<(), NativeBuildError> {
+        if frames == 0
+            || frames > i32::MAX as usize
+            || frames > self.scaled.bytes / 4
+            || offset_frames
+                .checked_add(frames)
+                .is_none_or(|n| n > raw.bytes / 4)
+        {
+            return Err(NativeBuildError::Argument(
+                "invalid pitch matching buffer geometry".into(),
+            ));
+        }
+        let mut error = ptr::null_mut();
+        let code = unsafe {
+            ffi::vocal_pitch_match(
+                raw.device_ptr_offset(offset_frames * 4).cast(),
+                self.scaled.device_ptr().cast(),
+                self.controls.device_ptr().cast(),
+                self.state.device_ptr().cast(),
+                self.scratch.device_ptr().cast(),
+                frames as i32,
+                if streaming {
+                    pitch_calibration_frames(frames) as i32
+                } else {
+                    2
+                },
+                i32::from(streaming),
+                stream.native_handle(),
+                &mut error,
+            )
+        };
+        if code != 0 {
+            return Err(NativeBuildError::Api(ffi::native_message(
+                error,
+                "pitch matching failed",
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,96 +199,5 @@ mod tests {
                 );
             }
         }
-    }
-}
-
-impl DevicePitchMatcher {
-    pub fn new(max_frames: usize) -> Result<Self, NativeBuildError> {
-        let bytes = max_frames
-            .checked_mul(4)
-            .filter(|&n| n > 0)
-            .ok_or_else(|| NativeBuildError::Argument("pitch buffer capacity overflow".into()))?;
-        let controls = CudaBuffer::new(12)?;
-        // Low-level pipeline diagnostics preserve raw F0 by default. Engine
-        // adapters explicitly install the shared, enabled-by-default policy.
-        let policy = AutoPitchConfig::disabled();
-        controls.upload_f32(&[0., policy.target_hz, 0.])?;
-        let state = CudaBuffer::new(8)?;
-        state.zero()?;
-        Ok(Self {
-            scaled: CudaBuffer::new(bytes)?,
-            scratch: CudaBuffer::new(bytes)?,
-            controls,
-            state,
-            last: (0., policy),
-        })
-    }
-    pub fn reset(&self) -> Result<(), NativeBuildError> {
-        self.state.zero()
-    }
-    pub fn set(&mut self, manual: f32, policy: AutoPitchConfig) -> Result<(), NativeBuildError> {
-        policy
-            .validate()
-            .map_err(|e| NativeBuildError::Argument(e.to_string()))?;
-        if !manual.is_finite() || !(-96.0..=96.0).contains(&manual) {
-            return Err(NativeBuildError::Argument(
-                "manual pitch must be finite and in [-96,96]".into(),
-            ));
-        }
-        if self.last != (manual, policy) {
-            if self.last.1 != policy {
-                self.reset()?;
-            }
-            self.controls
-                .upload_f32(&[f32::from(policy.enabled), policy.target_hz, manual])?;
-            self.last = (manual, policy);
-        }
-        Ok(())
-    }
-    pub fn enqueue(
-        &self,
-        raw: &CudaBuffer,
-        offset_frames: usize,
-        frames: usize,
-        streaming: bool,
-        stream: &CudaStream,
-    ) -> Result<(), NativeBuildError> {
-        if frames == 0
-            || frames > i32::MAX as usize
-            || frames > self.scaled.bytes / 4
-            || offset_frames
-                .checked_add(frames)
-                .is_none_or(|n| n > raw.bytes / 4)
-        {
-            return Err(NativeBuildError::Argument(
-                "invalid pitch matching buffer geometry".into(),
-            ));
-        }
-        let mut error = ptr::null_mut();
-        let code = unsafe {
-            ffi::vocal_pitch_match(
-                raw.device_ptr_offset(offset_frames * 4).cast(),
-                self.scaled.device_ptr().cast(),
-                self.controls.device_ptr().cast(),
-                self.state.device_ptr().cast(),
-                self.scratch.device_ptr().cast(),
-                frames as i32,
-                if streaming {
-                    pitch_calibration_frames(frames) as i32
-                } else {
-                    2
-                },
-                i32::from(streaming),
-                stream.native_handle(),
-                &mut error,
-            )
-        };
-        if code != 0 {
-            return Err(NativeBuildError::Api(ffi::native_message(
-                error,
-                "pitch matching failed",
-            )));
-        }
-        Ok(())
     }
 }

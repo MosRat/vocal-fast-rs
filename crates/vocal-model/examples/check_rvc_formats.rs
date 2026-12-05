@@ -4,18 +4,24 @@ fn floats(t: &Tensor) -> Vec<f32> {
     match t.dtype {
         TensorDType::F32 => t
             .data
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect(),
         TensorDType::F16 => t
             .data
-            .chunks_exact(2)
-            .map(|b| half::f16::from_bits(u16::from_le_bytes(b.try_into().unwrap())).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| half::f16::from_bits(u16::from_le_bytes(*b)).to_f32())
             .collect(),
         TensorDType::BF16 => t
             .data
-            .chunks_exact(2)
-            .map(|b| half::bf16::from_bits(u16::from_le_bytes(b.try_into().unwrap())).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| half::bf16::from_bits(u16::from_le_bytes(*b)).to_f32())
             .collect(),
         _ => panic!("non-floating-point model parameter"),
     }

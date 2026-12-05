@@ -12,7 +12,7 @@ tensorrt-rtx = ["dep:vocal-tensorrt"]
 directml = ["dep:vocal-directml"]
 
 [dependencies]
-vocal-cpu = { path = "../vocal-cpu", optional = true }
+vocal-cpu = { path = "../vocal-cpu", features = ["native"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -22,8 +22,8 @@ vocal-audio.workspace = true
 vocal-model.workspace = true
 half = "2.6"
 prost = "0.14"
-vocal-tensorrt = { path = "../vocal-tensorrt", optional = true }
-vocal-directml = { path = "../vocal-directml", optional = true }
+vocal-tensorrt = { path = "../vocal-tensorrt", optional = true, features = ["native"] }
+vocal-directml = { path = "../vocal-directml", optional = true, features = ["native"] }
 
 [[example]]
 name = "cpu_streaming_benchmark"

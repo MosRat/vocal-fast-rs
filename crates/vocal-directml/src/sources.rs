@@ -14,44 +14,6 @@ pub struct DirectMlSources {
     pub enable_retrieval: bool,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn atomic_manifest_publication_reuses_and_repairs_cache() {
-        let root =
-            std::env::temp_dir().join(format!("vocal-dml-source-test-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let root = std::fs::canonicalize(root).unwrap();
-        let path = root.join("sources.json");
-        let sources = DirectMlSources {
-            synth: root.join("synth.vfrm"),
-            hubert: root.join("hubert.vfrm"),
-            rmvpe: root.join("rmvpe.vfrm"),
-            config: DirectMlConfig::realtime_44960(),
-            enable_retrieval: false,
-        };
-        sources.save(&path).unwrap();
-        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-        sources.save(&path).unwrap();
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().modified().unwrap(),
-            modified
-        );
-        assert_eq!(DirectMlSources::load(&path).unwrap(), sources);
-        std::fs::write(&path, b"incomplete").unwrap();
-        sources.save(&path).unwrap();
-        assert_eq!(DirectMlSources::load(&path).unwrap(), sources);
-        let mut invalid = sources.clone();
-        invalid.config.window_samples = 0;
-        assert!(invalid.save(&path).is_err());
-        assert_eq!(DirectMlSources::load(&path).unwrap(), sources);
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(root).unwrap();
-    }
-}
 impl DirectMlSources {
     /// Default per-user cache, independent of the working directory and TRT.
     pub fn default_cache_root() -> PathBuf {
@@ -146,5 +108,44 @@ impl DirectMlSources {
         }
         value.config.validate()?;
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_manifest_publication_reuses_and_repairs_cache() {
+        let root =
+            std::env::temp_dir().join(format!("vocal-dml-source-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let path = root.join("sources.json");
+        let sources = DirectMlSources {
+            synth: root.join("synth.vfrm"),
+            hubert: root.join("hubert.vfrm"),
+            rmvpe: root.join("rmvpe.vfrm"),
+            config: DirectMlConfig::realtime_44960(),
+            enable_retrieval: false,
+        };
+        sources.save(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        sources.save(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            modified
+        );
+        assert_eq!(DirectMlSources::load(&path).unwrap(), sources);
+        std::fs::write(&path, b"incomplete").unwrap();
+        sources.save(&path).unwrap();
+        assert_eq!(DirectMlSources::load(&path).unwrap(), sources);
+        let mut invalid = sources.clone();
+        invalid.config.window_samples = 0;
+        assert!(invalid.save(&path).is_err());
+        assert_eq!(DirectMlSources::load(&path).unwrap(), sources);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }

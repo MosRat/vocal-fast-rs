@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "experiments"))
 from streaming_reference_dsp import SpeechSafeJoiner
 
 

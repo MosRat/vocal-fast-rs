@@ -336,7 +336,7 @@ graph time from host upload and final download time. Each enqueue is annotated
 with an NVTX range (`rvc.hubert`, `rvc.rmvpe`, `rvc.frontend`, `rvc.synth`), and
 host copies are marked `rvc.h2d`/`rvc.d2h`. The NVTX ranges surround the host
 `enqueueV3` calls and therefore show enqueue overhead; use the CUDA-event stage
-section of `scripts/summarize_nsys.py` for device duration of native graph
+section of `scripts/tools/summarize_nsys.py` for device duration of native graph
 replay. Use the profile command for a warmup plus repeated, device-resident
 run:
 
@@ -358,7 +358,7 @@ plan. The TensorRT layer profiler remains an opt-in diagnostic
 
 Intermediate tensors are downloaded only when
 `VOCAL_TRT_DEBUG_INTERMEDIATES=1` is set. That mode is intended for
-`scripts/compare-trt-pipeline.py` numerical parity checks; it is disabled by
+`scripts/experiments/compare-trt-pipeline.py` numerical parity checks; it is disabled by
 default and never used by the Nsight profile command.
 
 The reference streaming implementations do not all feed the same audio span

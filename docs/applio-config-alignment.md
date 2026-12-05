@@ -54,7 +54,7 @@ Sources:
   `infer_realtime_chunk`.
 - Local reference `ref_repos/Applio/rvc/infer/pipeline.py`, `pipeline`,
   `get_f0` and `voice_conversion`; settings are recorded by
-  [the Applio runner](../scripts/run-applio-offline.py).
+  [the Applio runner](../scripts/experiments/run-applio-offline.py).
 
 ### Why these differences can change naturalness
 
@@ -81,7 +81,7 @@ the experiments below. Switching every graph to FP32 would not remove them.
 
 ## Controlled measurements without changing graph precision
 
-[analyze-offline-dsp.py](../scripts/analyze-offline-dsp.py) reuses existing
+[analyze-offline-dsp.py](../scripts/experiments/analyze-offline-dsp.py) reuses existing
 Synth tail traces and validated Python streaming DSP helpers. The helpers
 import the reference Python dependencies, but no models are loaded and no
 neural inference is performed for the DSP experiments. Applio protect runs
@@ -200,7 +200,7 @@ has the DSP/config differences above despite much closer FP32-reference F0.
 ## Reproduce
 
 ```powershell
-rtk .venv/Scripts/python.exe scripts/run-applio-offline.py `
+rtk .venv/Scripts/python.exe scripts/experiments/run-applio-offline.py `
   --input target/test-assets/mandarin-rvc/chinese-input-offline-augmented.wav `
   --output target/compare/offline-dml-trt-python/dsp-ablation/applio-protect033.wav `
   --checkpoint models/voices/default-v2/default.pth `
@@ -212,7 +212,7 @@ rtk .venv/Scripts/python.exe scripts/run-applio-offline.py `
 Repeat with protect 0.5 and corresponding `050` output/report names, then:
 
 ```powershell
-rtk .venv/Scripts/python.exe scripts/analyze-offline-dsp.py `
+rtk .venv/Scripts/python.exe scripts/experiments/analyze-offline-dsp.py `
   --applio target/compare/offline-dml-trt-python/dsp-ablation/applio-protect050.wav `
   --protect-ablation target/compare/offline-dml-trt-python/dsp-ablation/applio-protect033.wav `
   --input target/test-assets/mandarin-rvc/chinese-input-offline-augmented.wav `

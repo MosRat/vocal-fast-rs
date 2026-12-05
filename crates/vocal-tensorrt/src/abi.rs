@@ -106,7 +106,13 @@ pub(crate) struct NativeOptions {
 }
 
 pub(crate) fn native_config(c: &RvcSynthConfig) -> Result<NativeConfig, NativeBuildError> {
-    if c.upsample_rates.len() > 8 || c.resblock_kernels.len() > 8 || c.flow_dilations.len() > 16 {
+    if c.upsample_rates.len() > 8
+        || c.upsample_rates.len() != c.upsample_kernels.len()
+        || c.resblock_kernels.len() > 8
+        || c.resblock_kernels.len() != c.resblock_dilations.len()
+        || c.resblock_dilations.iter().any(|block| block.len() > 3)
+        || c.flow_dilations.len() > 16
+    {
         return Err(NativeBuildError::Argument(
             "canonical configuration exceeds native ABI array bounds".into(),
         ));
@@ -124,11 +130,6 @@ pub(crate) fn native_config(c: &RvcSynthConfig) -> Result<NativeConfig, NativeBu
         res_kernels[i] = i32v(value, "resblock kernel")?;
         for (j, dilation) in c.resblock_dilations[i].iter().copied().enumerate() {
             let index = i * 3 + j;
-            if index >= res_dilations.len() {
-                return Err(NativeBuildError::Argument(
-                    "resblock dilation array is too large".into(),
-                ));
-            }
             res_dilations[index] = i32v(dilation, "resblock dilation")?;
         }
     }

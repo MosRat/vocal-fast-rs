@@ -31,16 +31,7 @@ pub fn load_rvc_pth_auto(
             .and_then(|v| v.last())
     });
     let sample_rate = rate_value
-        .and_then(|v| {
-            v.as_u64().or_else(|| {
-                v.as_str().and_then(|s| match s {
-                    "32k" => Some(32000),
-                    "40k" => Some(40000),
-                    "48k" => Some(48000),
-                    _ => s.parse().ok(),
-                })
-            })
-        })
+        .and_then(crate::checkpoint_sample_rate)
         .filter(|n| matches!(n, 32000 | 40000 | 48000))
         .ok_or_else(|| {
             ModelError::UnsupportedModel("checkpoint has no supported sample rate".into())

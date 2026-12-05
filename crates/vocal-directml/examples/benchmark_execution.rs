@@ -70,8 +70,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("input must contain complete F32 samples".into());
     }
     let wave = input
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
         .collect::<Vec<_>>();
     if wave.len() != sources.config.window_samples {
         return Err("wave length must match the fixed window".into());

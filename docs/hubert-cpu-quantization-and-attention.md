@@ -162,10 +162,10 @@ let config = CpuConfig {
 | dense attention | `native/attention.cpp` |
 | online 调度、stride 与共享工作区 | `native/attention_online.cpp` |
 | AVX2/FMA 数学内核 | `native/attention_simd.cpp`、`attention_simd.h` |
-| Python 正确性原型、研究残差 | `scripts/hubert_attention.py`、`hubert_quantization.py` |
-| 精度筛选、真实 Q/K/V 导出 | `scripts/experiment-hubert-quantization.py` |
+| Python 正确性原型、研究残差 | `scripts/experiments/hubert_attention.py`、`hubert_quantization.py` |
+| 精度筛选、真实 Q/K/V 导出 | `scripts/experiments/experiment-hubert-quantization.py` |
 | 原生微基准、全链配对 | `examples/attention_benchmark.rs`、`quantization_benchmark.rs` |
-| 串行编排、统计 | `scripts/benchmark-hubert-cpu.py`、`summarize-hubert-cpu.py` |
+| 串行编排、统计 | `scripts/experiments/benchmark-hubert-cpu.py`、`summarize-hubert-cpu.py` |
 
 ## 复现与产物
 
@@ -176,11 +176,11 @@ let config = CpuConfig {
 原生校准接口/步骤见 [扩大 CPU W8A8 覆盖实验](cpu-w8a8-expanded.md)。
 
 ```powershell
-rtk proxy .venv/Scripts/python.exe scripts/experiment-hubert-quantization.py
-rtk proxy .venv/Scripts/python.exe scripts/experiment-hubert-quantization.py --extend --regions block_00 block_01 block_02 block_03 block_04 block_05 block_06 block_07 block_08 block_09 block_10 block_11 --alpha 0.5 --rescue
-rtk cargo build -p vocal-cpu --example attention_benchmark --example quantization_benchmark
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-hubert-cpu.py --iterations 24 --configs dense_token online_4_32
-rtk proxy .venv/Scripts/python.exe scripts/summarize-hubert-cpu.py
+rtk proxy .venv/Scripts/python.exe scripts/experiments/experiment-hubert-quantization.py
+rtk proxy .venv/Scripts/python.exe scripts/experiments/experiment-hubert-quantization.py --extend --regions block_00 block_01 block_02 block_03 block_04 block_05 block_06 block_07 block_08 block_09 block_10 block_11 --alpha 0.5 --rescue
+rtk cargo build -p vocal-cpu --features vocal-cpu/native --example attention_benchmark --example quantization_benchmark
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-hubert-cpu.py --iterations 24 --configs dense_token online_4_32
+rtk proxy .venv/Scripts/python.exe scripts/experiments/summarize-hubert-cpu.py
 ```
 
 基准控制显式使用旧布局，不随生产默认变化。编排脚本支持 `--only micro|pipeline`、

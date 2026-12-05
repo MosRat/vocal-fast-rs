@@ -27,7 +27,7 @@ export function errorTitle(report: ErrorReport): string {
   const names: Record<string, string> = {
     config_update_failed: 'Settings update failed',
     audio_device_busy: 'Audio device in use', audio_device_unavailable: 'Audio device unavailable',
-    audio_permission_denied: 'Microphone access denied', audio_service_unavailable: 'Windows audio unavailable',
+    audio_permission_denied: 'Microphone access denied', audio_service_unavailable: 'Audio service unavailable',
     audio_format_unsupported: 'Audio format unavailable', audio_start_failed: 'Could not start audio',
   };
   return names[report.code] ?? report.code;

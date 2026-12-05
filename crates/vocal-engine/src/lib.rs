@@ -157,7 +157,7 @@ pub fn create_engine(config: EngineConfig) -> Result<Box<dyn InferenceEngine>, E
                     )
                 })?;
                 logging::created("tensorrt-rtx");
-                return create_tensorrt_engine(config.model, spec);
+                create_tensorrt_engine(config.model, spec)
             }
             #[cfg(not(feature = "tensorrt-rtx"))]
             {

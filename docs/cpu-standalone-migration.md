@@ -35,7 +35,7 @@ FFT plan 共享，但每个 worker 独占输入和 scratch；调用期间只写�
 ```powershell
 rtk proxy powershell -NoProfile -File scripts/setup-cpu.ps1
 rtk cargo build -p vocal-fast --features cpu-graph
-rtk cargo build -p vocal-cpu --example benchmark
+rtk cargo build -p vocal-cpu --features vocal-cpu/native --example benchmark
 ```
 
 SDK 默认位于 `%LOCALAPPDATA%/vocal-fast/cpu-operators/onednn`。
@@ -81,7 +81,7 @@ p95 仍超过播放推进间隔，不能保证持续实时。
 报告：`target/cpu-migration/speech-benchmark.json`。复现：
 
 ```powershell
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-cpu-migration.py --waveform target/cpu-migration/speech.f32 --threads 1 6 --iterations 20 --output target/cpu-migration/speech-benchmark.json
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-cpu-migration.py --waveform target/cpu-migration/speech.f32 --threads 1 6 --iterations 20 --output target/cpu-migration/speech-benchmark.json
 ```
 
 旧 baseline EXE 需要旧 CPU Torch DLL 可加载。脚本通过其 SDK 的 PATH 加载，
@@ -108,7 +108,7 @@ RMSE 1.10e-4。最终误差还包含 F0 微差的相位累计，因此不能用�
 早期 `short/`、`full/` 报告来自迁移前 CLI，已排除于以上迁移结果。
 
 ```powershell
-rtk proxy .venv/Scripts/python.exe scripts/validate-cpu-migration.py --input target/test-assets/mandarin-rvc/chinese-input-offline-augmented.wav --output-dir target/cpu-migration/onednn-full --index-ratio 0.5
+rtk proxy .venv/Scripts/python.exe scripts/experiments/validate-cpu-migration.py --input target/test-assets/mandarin-rvc/chinese-input-offline-augmented.wav --output-dir target/cpu-migration/onednn-full --index-ratio 0.5
 ```
 
 验证脚本拒绝旧 CLI；cosine < 0.99999 或粗 F0 不一致时失败。生成的模型、WAV、

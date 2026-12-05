@@ -27,27 +27,25 @@ pub(super) fn acquire(config: &DirectMlConfig) -> Result<DirectMlDevice, DirectM
         .lock()
         .map_err(|_| DirectMlError::Runtime("DirectML device cache lock poisoned".into()))?;
     cache.retain(|_, device| device.strong_count() != 0);
+    #[cfg(directml_native)]
     if let Some(device) = cache.get(&key).and_then(Weak::upgrade) {
-        #[cfg(windows)]
-        {
-            let mut error = std::ptr::null_mut();
-            let status = super::check(
-                unsafe { crate::ffi::vdml_device_status(device.raw, &mut error) },
-                error,
-            );
-            if status.is_ok() {
-                tracing::debug!(adapter = %device.name, "reusing DirectML device");
-                return Ok(DirectMlDevice(device, config.execution.clone()));
-            }
-            tracing::warn!(?status, "replacing removed DirectML device");
+        let mut error = std::ptr::null_mut();
+        let status = super::check(
+            unsafe { crate::ffi::vdml_device_status(device.raw, &mut error) },
+            error,
+        );
+        if status.is_ok() {
+            tracing::debug!(adapter = %device.name, "reusing DirectML device");
+            return Ok(DirectMlDevice(device, config.execution.clone()));
         }
+        tracing::warn!(?status, "replacing removed DirectML device");
     }
     let device = DirectMlDevice::with_adapter(config.adapter_index, Some(&id), config.debug_layer)?;
     cache.insert(key, std::sync::Arc::downgrade(&device.0));
     Ok(device)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, directml_native))]
 mod tests {
     use super::*;
 

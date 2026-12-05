@@ -7,6 +7,8 @@
 //! and transport: Tauri owns device views, while CLI owns argument parsing and
 //! output.
 
+#[cfg(feature = "audio-host")]
+pub mod audio_host;
 mod capabilities;
 mod config;
 #[cfg(feature = "cpu-graph")]

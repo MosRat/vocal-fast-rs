@@ -171,7 +171,7 @@ impl DirectMlConfig {
         self.execution.validate()?;
         if self.window_samples < 4960
             || self.window_samples > 800_000
-            || (self.append_hubert_frame && self.window_samples % 160 != 0)
+            || (self.append_hubert_frame && !self.window_samples.is_multiple_of(160))
             || self.skip_head_frames >= self.window_samples / 160
             || !self.precision.synth_input_scale.is_finite()
             || self.precision.synth_input_scale <= 0.

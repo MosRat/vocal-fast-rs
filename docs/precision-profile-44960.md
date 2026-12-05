@@ -10,7 +10,7 @@ with fixed 11200 or 44960 profiles and CUDA Graph replay enabled.
 The Python experiment is reproducible with:
 
 ```powershell
-rtk .venv\Scripts\python.exe scripts\hubert-precision-applio.py `
+rtk .venv\Scripts\python.exe scripts\experiments\hubert-precision-applio.py `
   --audio target\compare\sine-44960.f32 `
   --output target\compare\hubert-precision-applio-44960.json
 ```

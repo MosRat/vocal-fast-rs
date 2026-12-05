@@ -3,6 +3,8 @@
 
 extern "C" int vocal_cuda_event_create(void** out,char** error) noexcept {
     return vocal::guarded(error,[&]{
+        vocal::require(out, "null CUDA event output");
+        *out = nullptr;
         cudaEvent_t e{}; vocal::cuda_check(cudaEventCreate(&e)); *out=e;
     });
 }
@@ -11,11 +13,13 @@ extern "C" void vocal_cuda_event_free(void* e) noexcept {
 }
 extern "C" int vocal_cuda_event_record(void* e,void* stream,char** error) noexcept {
     return vocal::guarded(error,[&]{
+        vocal::require(e, "null CUDA event");
         vocal::cuda_check(cudaEventRecord(static_cast<cudaEvent_t>(e),static_cast<cudaStream_t>(stream)));
     });
 }
 extern "C" int vocal_cuda_event_elapsed(void* start,void* end,float* ms,char** error) noexcept {
     return vocal::guarded(error,[&]{
+        vocal::require(start && end && ms, "invalid CUDA event elapsed arguments");
         vocal::cuda_check(cudaEventElapsedTime(ms,static_cast<cudaEvent_t>(start),static_cast<cudaEvent_t>(end)));
     });
 }

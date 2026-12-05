@@ -205,10 +205,12 @@ extern "C" int vocal_trt_enqueue_named(
 }
 
 extern "C" void vocal_trt_profile_enable(vocal::Context* c, int enabled) noexcept {
+    if (!c || !c->context) return;
     c->profiler.times.clear();
     c->context->setProfiler(enabled ? &c->profiler : nullptr);
 }
 extern "C" void vocal_trt_profile_read(vocal::Context* c, void* user,
     void (*callback)(void*, char const*, double)) noexcept {
+    if (!c || !callback) return;
     for (auto const& item : c->profiler.times) callback(user, item.first.c_str(), item.second);
 }

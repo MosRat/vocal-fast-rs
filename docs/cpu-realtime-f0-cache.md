@@ -37,8 +37,8 @@
 | `vocal-cpu/src/pipeline.rs` | 与 HuBERT、frontend、Synth 的 buffer 交接 |
 | `vocal-engine/src/cpu_backend.rs` | 实时默认选择、播放块一致性、会话重置 |
 | `vocal-engine/examples/cpu_streaming_benchmark.rs` | 独立诊断、成对计时、真实引擎文件回放 |
-| `scripts/benchmark-cpu-streaming.py` | 调度、P 核 affinity、统计与来源摘要 |
-| `scripts/run-python-streaming-reference.py` | CPU/DML/TRT 的原始模型与实时 DSP 对照 |
+| `scripts/experiments/benchmark-cpu-streaming.py` | 调度、P 核 affinity、统计与来源摘要 |
+| `scripts/experiments/run-python-streaming-reference.py` | CPU/DML/TRT 的原始模型与实时 DSP 对照 |
 
 缓存从零开始；保留现有 13 块启动静音和共同 SOLA 边界。
 历史存储原始 Hz，移调在读取历史后施加，因此改变移调无需重新填满缓存。
@@ -126,8 +126,8 @@ RMVPE 原生 tensor arena 从 14.73 MiB 降到 1.94 MiB，workspace 从 7.14 MiB
 
 ```powershell
 rtk cargo build -p vocal-engine --features cpu-graph --example cpu_streaming_benchmark
-rtk proxy .venv/Scripts/python.exe scripts/benchmark-cpu-streaming.py --directory target/cpu-f0
-rtk proxy .venv/Scripts/python.exe scripts/run-python-streaming-reference.py --input target/test-assets/mandarin-rvc/chinese-input-offline-augmented.wav --trace target/cpu-f0/trace --output target/cpu-f0/applio-rolling.wav --native-output target/cpu-f0/cpu-rolling.wav --report target/cpu-f0/python-parity.json
+rtk proxy .venv/Scripts/python.exe scripts/experiments/benchmark-cpu-streaming.py --directory target/cpu-f0
+rtk proxy .venv/Scripts/python.exe scripts/experiments/run-python-streaming-reference.py --input target/test-assets/mandarin-rvc/chinese-input-offline-augmented.wav --trace target/cpu-f0/trace --output target/cpu-f0/applio-rolling.wav --native-output target/cpu-f0/cpu-rolling.wav --report target/cpu-f0/python-parity.json
 ```
 
 支持 `--binary` 指定 Cargo target，`--threads` 改硬件策略；改动后重新测量。

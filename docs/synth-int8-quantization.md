@@ -8,7 +8,7 @@ The reproducible command is:
 
 ```powershell
 $env:PYTHONPATH = "ref_repos/Applio"
-rtk .venv\Scripts\python.exe scripts\synth-int8-sweep.py `
+rtk .venv\Scripts\python.exe scripts\experiments\synth-int8-sweep.py `
   --vfrm target\tsukuyomi-canonical.vfr `
   --vin target\compare\sine-11200.vin `
   --vin target\compare\sine-44960.vin `

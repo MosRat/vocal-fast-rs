@@ -175,7 +175,10 @@ pub fn run(
     #[cfg(not(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx")))]
     {
         let _ = (backend, cache, input, output, artifacts);
-        Err("native offline conversion requires --features directml or tensorrt-rtx".into())
+        Err(
+            "native offline conversion requires --features cpu-graph, directml or tensorrt-rtx"
+                .into(),
+        )
     }
 }
 

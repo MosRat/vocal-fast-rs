@@ -75,6 +75,48 @@ pub(super) fn compile_trt_pipeline(
 }
 
 #[cfg(feature = "tensorrt-rtx")]
+struct BenchmarkInputs {
+    artifacts: vocal_tensorrt::RvcTrtPipelineArtifacts,
+    synth: vocal_model::RvcSynthConfig,
+    retrieval: Option<vocal_model::RetrievalIndex>,
+    samples: Vec<f32>,
+}
+
+#[cfg(feature = "tensorrt-rtx")]
+impl BenchmarkInputs {
+    fn load(artifacts_path: &std::path::Path, cache: PathBuf, input: PathBuf) -> CliResult<Self> {
+        let artifacts = serde_json::from_slice(&fs::read(artifacts_path)?)?;
+        let package = vocal_model::load_voice_cache_shared(cache)?;
+        let synth = package
+            .rvc_synth_config()?
+            .ok_or("cache has no rvc_synth config")?;
+        let samples = read_f32_audio(&input)?;
+        let retrieval = vocal_model::RetrievalIndex::from_package(&package)?;
+        Ok(Self {
+            artifacts,
+            synth,
+            retrieval,
+            samples,
+        })
+    }
+
+    fn open_pipeline(
+        &self,
+        config: &vocal_tensorrt::TensorRtConfig,
+    ) -> CliResult<vocal_tensorrt::RvcTrtPipeline> {
+        let mut pipeline = vocal_tensorrt::RvcTrtPipeline::load_with_runtime_config_and_retrieval(
+            &self.artifacts,
+            self.synth.clone(),
+            config.runtime.clone(),
+            config.diagnostics.clone(),
+            self.retrieval.as_ref(),
+        )?;
+        pipeline.set_retrieval_ratio(crate::cli_config::retrieval_ratio_from_env()?)?;
+        Ok(pipeline)
+    }
+}
+
+#[cfg(feature = "tensorrt-rtx")]
 fn measure_pipeline_runs(
     pipeline: &mut vocal_tensorrt::RvcTrtPipeline,
     samples: &[f32],
@@ -103,43 +145,28 @@ pub(super) fn test_trt_pipeline(
     input: PathBuf,
     nsight_profile: bool,
 ) -> CliResult<()> {
-    let artifacts: vocal_tensorrt::RvcTrtPipelineArtifacts =
-        serde_json::from_slice(&fs::read(&artifacts_path)?)?;
-    let package = vocal_model::load_voice_cache_shared(cache)?;
-    let config = package
-        .rvc_synth_config()?
-        .ok_or("cache has no rvc_synth config")?;
-    let samples = read_f32_audio(&input)?;
-    let trt_config = vocal_tensorrt::TensorRtConfig::from_env()?;
-    let runtime_config = trt_config.runtime.clone();
-    let mut diagnostics = trt_config.diagnostics.clone();
+    let inputs = BenchmarkInputs::load(&artifacts_path, cache, input)?;
+    let mut trt_config = vocal_tensorrt::TensorRtConfig::from_env()?;
+    let diagnostics = &mut trt_config.diagnostics;
     // Nsight runs intentionally measure the production path without host
     // debug copies, while retaining the typed runtime graph policy.
     diagnostics.debug_intermediates &= !nsight_profile;
     diagnostics.layer_profile &= !nsight_profile;
-    let mut run_config = trt_config.run.clone();
     if nsight_profile {
-        if run_config.iterations == 1 {
-            run_config.iterations = 100;
+        if trt_config.run.iterations == 1 {
+            trt_config.run.iterations = 100;
         }
-        if run_config.warmup == 0 {
-            run_config.warmup = 10;
+        if trt_config.run.warmup == 0 {
+            trt_config.run.warmup = 10;
         }
     }
-    let retrieval = vocal_model::RetrievalIndex::from_package(&package)?;
-    let mut pipeline = vocal_tensorrt::RvcTrtPipeline::load_with_runtime_config_and_retrieval(
-        &artifacts,
-        config,
-        runtime_config.clone(),
-        diagnostics.clone(),
-        retrieval.as_ref(),
-    )?;
-    pipeline.set_retrieval_ratio(crate::cli_config::retrieval_ratio_from_env()?)?;
+    let debug_intermediates = diagnostics.debug_intermediates;
+    let profile_layers = diagnostics.layer_profile;
+    let run_config = &trt_config.run;
+    let mut pipeline = inputs.open_pipeline(&trt_config)?;
     // Intermediate D2H copies are opt-in for parity diagnostics. Nsight mode
     // keeps all activations device-resident and measures the production path.
-    let debug_intermediates = diagnostics.debug_intermediates;
     pipeline.enable_debug_intermediates(debug_intermediates);
-    let profile_layers = diagnostics.layer_profile;
     if profile_layers {
         pipeline.enable_layer_profiling(true);
     }
@@ -148,10 +175,10 @@ pub(super) fn test_trt_pipeline(
     let realtime_f0 = run_config.realtime_f0;
     let realtime_advance = run_config
         .realtime_advance_frames
-        .unwrap_or((samples.len() / 160).clamp(1, 25));
+        .unwrap_or((inputs.samples.len() / 160).clamp(1, 25));
     let results = measure_pipeline_runs(
         &mut pipeline,
-        &samples,
+        &inputs.samples,
         realtime_f0,
         realtime_advance,
         warmups,
@@ -185,7 +212,7 @@ pub(super) fn test_trt_pipeline(
         "{}",
         serde_json::json!({
             "iterations": iterations, "mean_total_ms": mean_total,
-            "input_samples": samples.len(), "hubert_frames": result.hubert_frames,
+            "input_samples": inputs.samples.len(), "hubert_frames": result.hubert_frames,
             "pitch_frames": result.pitch_frames, "rvc_frames": result.rvc_frames,
             "synth_frames": result.synth_frames,
             "output_samples": result.audio.len(), "timings_ms": {
@@ -311,14 +338,7 @@ pub(super) fn compare_trt_pipeline(
     input: PathBuf,
     requested_iterations: Option<usize>,
 ) -> CliResult<()> {
-    let artifacts: vocal_tensorrt::RvcTrtPipelineArtifacts =
-        serde_json::from_slice(&fs::read(&artifacts_path)?)?;
-    let package = vocal_model::load_voice_cache_shared(cache)?;
-    let synth_config = package
-        .rvc_synth_config()?
-        .ok_or("cache has no rvc_synth config")?;
-    let samples = read_f32_audio(&input)?;
-    let retrieval = vocal_model::RetrievalIndex::from_package(&package)?;
+    let inputs = BenchmarkInputs::load(&artifacts_path, cache, input)?;
     let base_config = vocal_tensorrt::TensorRtConfig::from_env()?;
     let warmups = base_config.run.warmup.max(3);
     let iterations = requested_iterations
@@ -328,7 +348,7 @@ pub(super) fn compare_trt_pipeline(
     let realtime_advance = base_config
         .run
         .realtime_advance_frames
-        .unwrap_or((samples.len() / 160).clamp(1, 25));
+        .unwrap_or((inputs.samples.len() / 160).clamp(1, 25));
     let modes = [
         vocal_tensorrt::GraphReplayMode::NativeSubgraphs,
         vocal_tensorrt::GraphReplayMode::WholePipeline,
@@ -346,17 +366,10 @@ pub(super) fn compare_trt_pipeline(
         config.runtime.native_cuda_graph = mode == vocal_tensorrt::GraphReplayMode::NativeSubgraphs;
         config.diagnostics.debug_intermediates = false;
         config.diagnostics.layer_profile = false;
-        let mut pipeline = vocal_tensorrt::RvcTrtPipeline::load_with_runtime_config_and_retrieval(
-            &artifacts,
-            synth_config.clone(),
-            config.runtime,
-            config.diagnostics,
-            retrieval.as_ref(),
-        )?;
-        pipeline.set_retrieval_ratio(crate::cli_config::retrieval_ratio_from_env()?)?;
+        let mut pipeline = inputs.open_pipeline(&config)?;
         let mut outputs = measure_pipeline_runs(
             &mut pipeline,
-            &samples,
+            &inputs.samples,
             realtime_f0,
             realtime_advance,
             warmups,
@@ -403,7 +416,7 @@ pub(super) fn compare_trt_pipeline(
     println!(
         "{}",
         serde_json::json!({
-            "input_samples": samples.len(),
+            "input_samples": inputs.samples.len(),
             "realtime_f0": realtime_f0,
             "realtime_advance_frames": realtime_advance,
             "comparison": reports,

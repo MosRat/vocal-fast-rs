@@ -42,6 +42,7 @@ thiserror.workspace = true
 vocal-audio.workspace = true
 vocal-engine.workspace = true
 vocal-model.workspace = true
+vocal-obs-install = { path = "../vocal-obs-install" }
 vocal-runtime.workspace = true
 vocal-types.workspace = true
 vocal-tensorrt = { path = "../vocal-tensorrt", optional = true, features = ["native"] }

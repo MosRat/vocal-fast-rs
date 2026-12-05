@@ -27,6 +27,7 @@ use streaming_command::{prepare_dml, run_offline_pipeline, run_streaming_pipelin
 mod trt_plan_command;
 use trt_plan_command::{benchmark_trt, compile_hubert_trt, compile_trt, test_hubert_trt, test_trt};
 mod model_command;
+mod obs_command;
 mod offline_command;
 
 use cli_config::CliConfig;
@@ -47,6 +48,9 @@ fn usage() {
     eprintln!("  model run-pipeline directml <synth.vfr> <input.wav> <output.wav> <sources.json>");
     eprintln!(
         "  model run-streaming-pipeline <backend> <model.vfr> <input.wav|input.f32> <output.wav> [pipeline.json]"
+    );
+    eprintln!(
+        "  obs status [--target <auto|programdata|dir>] [--json]\n  obs install [--target <auto|programdata|dir>] [--runtime-dir <dir>] [--elevate] [--json]\n  obs uninstall [--target <auto|programdata|dir>] [--elevate] [--json]"
     );
     eprintln!(
         "  run-pipeline uses native-rate Applio offline segments on DML/TRT; run-streaming-pipeline validates realtime callbacks"
@@ -82,6 +86,12 @@ fn main() -> ExitCode {
 fn run(args: Vec<String>) -> CliResult<()> {
     let cli_config = CliConfig::default();
     match args.as_slice() {
+        [command, subcommand, arguments @ ..]
+            if command == "obs"
+                && matches!(subcommand.as_str(), "status" | "install" | "uninstall") =>
+        {
+            obs_command::run(subcommand, arguments)
+        }
         [command, subcommand, arguments @ ..]
             if command == "model"
                 && matches!(

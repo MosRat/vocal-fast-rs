@@ -1890,6 +1890,7 @@ dependencies = [
  "vocal-directml",
  "vocal-engine",
  "vocal-model",
+ "vocal-obs-install",
  "vocal-runtime",
  "vocal-tensorrt",
  "vocal-types",

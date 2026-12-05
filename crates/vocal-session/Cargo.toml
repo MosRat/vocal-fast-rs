@@ -1,0 +1,17 @@
+[package]
+name = "vocal-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+vocal-audio = { workspace = true, default-features = false }
+vocal-engine = { workspace = true, default-features = false }
+vocal-runtime = { workspace = true, default-features = false }
+vocal-types.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

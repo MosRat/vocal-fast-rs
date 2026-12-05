@@ -1960,6 +1960,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vocal-session"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "vocal-audio",
+ "vocal-engine",
+ "vocal-runtime",
+ "vocal-types",
+]
+
+[[package]]
 name = "vocal-tensorrt"
 version = "0.2.0"
 dependencies = [

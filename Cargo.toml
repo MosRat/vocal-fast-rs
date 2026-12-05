@@ -7,6 +7,7 @@ members = [
     "crates/vocal-model",
     "crates/vocal-engine",
     "crates/vocal-runtime",
+    "crates/vocal-session",
     "crates/vocal-tensorrt",
     "crates/vocal-directml",
     "crates/vocal-graph",

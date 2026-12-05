@@ -1,0 +1,195 @@
+//! Lock-free live conversion controls shared between frontend control threads,
+//! the model worker thread, and real-time host audio callbacks.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Mutex};
+
+use vocal_types::{AutoPitchConfig, ConversionConfig, TypesError};
+
+struct ControlsInner {
+    /// Even sequence means a consistent snapshot is available; odd means a
+    /// control-thread writer is mid-update. Readers spin only across a handful
+    /// of atomic stores and never take a lock.
+    seq: AtomicU64,
+    revision: AtomicU64,
+    writer_lock: Mutex<()>,
+    pitch_semitones: AtomicU32,
+    auto_pitch_enabled: AtomicBool,
+    auto_pitch_target_hz: AtomicU32,
+    index_ratio: AtomicU32,
+    protect: AtomicU32,
+    rms_mix_rate: AtomicU32,
+    bypass: AtomicBool,
+}
+
+/// Cheaply clonable handle for lock-free live conversion parameter updates.
+///
+/// The audio callback and model worker read via [`Self::get`] and
+/// [`Self::is_bypassed`] without locks or allocations. Frontend control threads
+/// update parameters via [`Self::set`] and [`Self::set_bypass`].
+#[derive(Clone)]
+pub struct SessionControls {
+    inner: Arc<ControlsInner>,
+}
+
+impl std::fmt::Debug for SessionControls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionControls")
+            .field("conversion", &self.get())
+            .field("bypass", &self.is_bypassed())
+            .field("revision", &self.revision())
+            .finish()
+    }
+}
+
+impl Default for SessionControls {
+    fn default() -> Self {
+        Self::new(ConversionConfig::default()).expect("default ConversionConfig is valid")
+    }
+}
+
+impl SessionControls {
+    pub fn new(config: ConversionConfig) -> Result<Self, TypesError> {
+        config.validate()?;
+        Ok(Self {
+            inner: Arc::new(ControlsInner {
+                seq: AtomicU64::new(0),
+                revision: AtomicU64::new(0),
+                writer_lock: Mutex::new(()),
+                pitch_semitones: AtomicU32::new(config.pitch_semitones.to_bits()),
+                auto_pitch_enabled: AtomicBool::new(config.auto_pitch.enabled),
+                auto_pitch_target_hz: AtomicU32::new(config.auto_pitch.target_hz.to_bits()),
+                index_ratio: AtomicU32::new(config.index_ratio.to_bits()),
+                protect: AtomicU32::new(config.protect.to_bits()),
+                rms_mix_rate: AtomicU32::new(config.rms_mix_rate.to_bits()),
+                bypass: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// Lock-free, allocation-free consistent read of the current conversion
+    /// parameters. Safe to call on the model worker or real-time audio thread.
+    pub fn get(&self) -> ConversionConfig {
+        let inner = &self.inner;
+        loop {
+            let start = inner.seq.load(Ordering::Acquire);
+            if start & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let pitch_semitones = f32::from_bits(inner.pitch_semitones.load(Ordering::Relaxed));
+            let auto_pitch_enabled = inner.auto_pitch_enabled.load(Ordering::Relaxed);
+            let auto_pitch_target_hz =
+                f32::from_bits(inner.auto_pitch_target_hz.load(Ordering::Relaxed));
+            let index_ratio = f32::from_bits(inner.index_ratio.load(Ordering::Relaxed));
+            let protect = f32::from_bits(inner.protect.load(Ordering::Relaxed));
+            let rms_mix_rate = f32::from_bits(inner.rms_mix_rate.load(Ordering::Relaxed));
+            fence(Ordering::Acquire);
+            let end = inner.seq.load(Ordering::Relaxed);
+            if start == end {
+                return ConversionConfig {
+                    pitch_semitones,
+                    auto_pitch: AutoPitchConfig {
+                        enabled: auto_pitch_enabled,
+                        target_hz: auto_pitch_target_hz,
+                    },
+                    index_ratio,
+                    protect,
+                    rms_mix_rate,
+                };
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Validate and atomically publish new conversion parameters for the next
+    /// inference batch. Returns the new monotonic revision counter.
+    pub fn set(&self, config: ConversionConfig) -> Result<u64, TypesError> {
+        config.validate()?;
+        let inner = &self.inner;
+        let _guard = inner
+            .writer_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let seq = inner.seq.load(Ordering::Relaxed);
+        inner.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        inner
+            .pitch_semitones
+            .store(config.pitch_semitones.to_bits(), Ordering::Relaxed);
+        inner
+            .auto_pitch_enabled
+            .store(config.auto_pitch.enabled, Ordering::Relaxed);
+        inner
+            .auto_pitch_target_hz
+            .store(config.auto_pitch.target_hz.to_bits(), Ordering::Relaxed);
+        inner
+            .index_ratio
+            .store(config.index_ratio.to_bits(), Ordering::Relaxed);
+        inner
+            .protect
+            .store(config.protect.to_bits(), Ordering::Relaxed);
+        inner
+            .rms_mix_rate
+            .store(config.rms_mix_rate.to_bits(), Ordering::Relaxed);
+        inner.seq.store(seq.wrapping_add(2), Ordering::Release);
+        Ok(inner
+            .revision
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1))
+    }
+
+    pub fn is_bypassed(&self) -> bool {
+        self.inner.bypass.load(Ordering::Acquire)
+    }
+
+    pub fn set_bypass(&self, bypassed: bool) {
+        self.inner.bypass.store(bypassed, Ordering::Release);
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.inner.revision.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_and_publishes_conversion_updates() {
+        let controls = SessionControls::default();
+        assert_eq!(controls.revision(), 0);
+        assert!(!controls.is_bypassed());
+
+        let updated = ConversionConfig {
+            pitch_semitones: 6.5,
+            auto_pitch: AutoPitchConfig {
+                enabled: false,
+                target_hz: 310.0,
+            },
+            index_ratio: 0.45,
+            protect: 0.25,
+            rms_mix_rate: 0.8,
+        };
+        assert_eq!(controls.set(updated).unwrap(), 1);
+        let read = controls.get();
+        assert_eq!(read.pitch_semitones, 6.5);
+        assert!(!read.auto_pitch.enabled);
+        assert_eq!(read.auto_pitch.target_hz, 310.0);
+        assert_eq!(read.index_ratio, 0.45);
+        assert_eq!(read.protect, 0.25);
+        assert_eq!(read.rms_mix_rate, 0.8);
+
+        let invalid = ConversionConfig {
+            pitch_semitones: f32::NAN,
+            ..updated
+        };
+        assert!(controls.set(invalid).is_err());
+        assert_eq!(controls.get().pitch_semitones, 6.5);
+        assert_eq!(controls.revision(), 1);
+
+        controls.set_bypass(true);
+        assert!(controls.is_bypassed());
+    }
+}

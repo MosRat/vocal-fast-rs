@@ -72,8 +72,7 @@ fn build_runtime_engine(
             let artifacts_path = config.tensorrt_artifacts().ok_or_else(|| {
                 RuntimeError::Config("TensorRT artifacts path is not configured".into())
             })?;
-            let mut trt_config = vocal_tensorrt::TensorRtConfig::from_env()
-                .map_err(|error| RuntimeError::Config(error.to_string()))?;
+            let mut trt_config = crate::pipeline_prep::base_tensorrt_config()?;
             let gui = &config.tensorrt;
             trt_config.runtime.cuda_graph = gui.cuda_graph;
             trt_config.runtime.native_cuda_graph = gui.native_cuda_graph;

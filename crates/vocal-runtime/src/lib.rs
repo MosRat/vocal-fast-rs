@@ -19,6 +19,7 @@ mod error;
 mod memory;
 pub mod model_library;
 pub mod paths;
+pub mod pipeline_prep;
 mod state;
 
 pub use capabilities::{
@@ -31,6 +32,10 @@ pub use config::{
 };
 pub use error::{RuntimeError, RuntimeResult};
 pub use paths::{DataPaths, VOCAL_DATA_DIR_ENV};
+pub use pipeline_prep::{
+    PipelinePrepEvent, PipelinePrepStage, PrepareTensorRtOptions, PreparedTensorRt,
+    prepare_tensorrt_pipeline,
+};
 pub use state::{
     ModelCatalog, ModelCatalogEntry, ModelCatalogIssue, ModelSummary, RuntimeContext,
     RuntimeEngineStatus, RuntimeErrorInfo, RuntimeMetrics, RuntimeSnapshot,

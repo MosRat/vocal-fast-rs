@@ -65,12 +65,13 @@ pub fn retrieval(
     );
     let k = scores.shape[1].min(8);
     let local_ids = g.cast(&g.topk(&scores, k, false, true), DType::I32);
+    let top_scores = g.gather_elements(&scores, &local_ids, 1);
     let ids = if let Some(map) = candidates_map {
         g.gather_elements(&map, &local_ids, 1)
     } else {
         local_ids
     };
-    let scores = g.topk(&scores, k, false, false);
+    let scores = top_scores;
     let first = g.slice(&scores, 1, 0, 1, 1);
     let exact = g.binary(Op::Less, &first, &g.scalar(1e-12, Precision::Fp32));
     let scores = g.binary(Op::Max, &scores, &g.scalar(1e-12, Precision::Fp32));

@@ -119,15 +119,21 @@ impl Layers<'_> {
             weight_scale,
         }: Conv1dOptions,
     ) -> Result<Tensor, GraphError> {
-        let w = self.parameter(&format!("{prefix}.weight"), p)?;
+        let weight_name = format!("{prefix}.weight");
         let w = if weight_scale == 1. {
-            w
+            self.parameter(&weight_name, p)?
         } else {
-            let scaled = crate::graph::weight_f32(self.package, &format!("{prefix}.weight"))?
-                .into_iter()
-                .map(|v| v * weight_scale)
+            let weight_meta = crate::graph::resolve_weight(self.package, &weight_name)?;
+            let shape = weight_meta
+                .shape
+                .iter()
+                .map(|n| *n as usize)
                 .collect::<Vec<_>>();
-            self.g.constant(&scaled, &w.shape, p)
+            let mut scaled = crate::graph::weight_f32(self.package, &weight_name)?;
+            for v in &mut scaled {
+                *v *= weight_scale;
+            }
+            self.g.constant(&scaled, &shape, p)
         };
         let rank = w.shape.len();
         let k = w.shape[rank - 1];

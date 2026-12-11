@@ -264,11 +264,34 @@ impl GraphBuilder {
     pub fn constant(&self, data: &[f32], shape: &[usize], p: Precision) -> Tensor {
         assert_eq!(data.len(), shape.iter().product::<usize>());
         let bytes = match p {
-            Precision::Fp32 => data.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            Precision::Fp16 => data
-                .iter()
-                .flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes())
-                .collect(),
+            Precision::Fp32 => {
+                if cfg!(target_endian = "little") {
+                    let mut out = vec![0_u8; std::mem::size_of_val(data)];
+                    // SAFETY: `f32` has no invalid bit patterns and `out` has
+                    // exact byte length `data.len() * 4`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data.as_ptr().cast::<u8>(),
+                            out.as_mut_ptr(),
+                            out.len(),
+                        );
+                    }
+                    out
+                } else {
+                    let mut out = Vec::with_capacity(data.len() * 4);
+                    for &v in data {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                    out
+                }
+            }
+            Precision::Fp16 => {
+                let mut out = Vec::with_capacity(data.len() * 2);
+                for &v in data {
+                    out.extend_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+                }
+                out
+            }
         };
         self.add_node(
             Op::Constant,
@@ -283,13 +306,32 @@ impl GraphBuilder {
     }
     pub fn integers(&self, data: &[i32], shape: &[usize]) -> Tensor {
         assert_eq!(data.len(), shape.iter().product::<usize>());
+        let bytes = if cfg!(target_endian = "little") {
+            let mut out = vec![0_u8; std::mem::size_of_val(data)];
+            // SAFETY: `i32` has no invalid bit patterns and `out` has exact
+            // byte length `data.len() * 4`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr().cast::<u8>(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                );
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(data.len() * 4);
+            for &v in data {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
         self.add_node(
             Op::Constant,
             &[],
             shape.to_vec(),
             DType::I32,
             NodeAttributes {
-                data: data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                data: bytes,
                 ..Default::default()
             },
         )
@@ -690,7 +732,7 @@ pub fn weight_f32(package: &ModelPackage, name: &str) -> Result<Vec<f32>, GraphE
         _ => Err(GraphError::Graph(format!("non-floating weight {name}"))),
     }
 }
-fn resolve_weight<'a>(
+pub(crate) fn resolve_weight<'a>(
     package: &'a ModelPackage,
     name: &str,
 ) -> Result<&'a vocal_model::Tensor, GraphError> {

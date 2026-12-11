@@ -2,10 +2,74 @@ use super::*;
 use crate::PrecisionConfig;
 use vocal_model::RvcSynthConfig;
 
+struct SharedAttentionMasks {
+    allowed: Tensor,
+    neg_inf: Tensor,
+    rel_k_indices: Option<(Tensor, Tensor)>,
+    rel_v_indices: Option<(Tensor, Tensor)>,
+}
+
+impl SharedAttentionMasks {
+    fn build(g: &GraphBuilder, mask: &Tensor, c: &RvcSynthConfig, t: usize) -> Self {
+        let h = c.attention_heads as usize;
+        let w = c.relative_window as usize;
+        let r = 2 * w + 1;
+        let allowed = g.mul(&g.transpose(mask, &[0, 2, 1]), mask);
+        let allowed = g.binary(Op::Greater, &allowed, &g.scalar(0., Precision::Fp32));
+        let neg_inf = g.scalar(-1e4, Precision::Fp32);
+        let (rel_k_indices, rel_v_indices) = if c.relative_heads > 0 {
+            let mut indices = Vec::with_capacity(h * t * t);
+            let mut valid_k = Vec::with_capacity(h * t * t);
+            for _ in 0..h {
+                for row in 0..t {
+                    for col in 0..t {
+                        let delta = col as i32 - row as i32 + w as i32;
+                        indices.push(delta.clamp(0, r as i32 - 1));
+                        valid_k.push(if (0..r as i32).contains(&delta) {
+                            1.
+                        } else {
+                            0.
+                        });
+                    }
+                }
+            }
+            let mut columns = Vec::with_capacity(h * t * r);
+            let mut valid_v = Vec::with_capacity(h * t * r);
+            for _ in 0..h {
+                for row in 0..t {
+                    for k in 0..r {
+                        let col = row as i32 + k as i32 - w as i32;
+                        columns.push(col.clamp(0, t as i32 - 1));
+                        valid_v.push(if (0..t as i32).contains(&col) { 1. } else { 0. });
+                    }
+                }
+            }
+            (
+                Some((
+                    g.integers(&indices, &[h, t, t]),
+                    g.constant(&valid_k, &[h, t, t], Precision::Fp32),
+                )),
+                Some((
+                    g.integers(&columns, &[h, t, r]),
+                    g.constant(&valid_v, &[h, t, r], Precision::Fp32),
+                )),
+            )
+        } else {
+            (None, None)
+        };
+        Self {
+            allowed,
+            neg_inf,
+            rel_k_indices,
+            rel_v_indices,
+        }
+    }
+}
+
 fn attention(
     l: &Layers<'_>,
     x: &Tensor,
-    mask: &Tensor,
+    shared: &SharedAttentionMasks,
     c: &RvcSynthConfig,
     layer: usize,
 ) -> Result<Tensor, GraphError> {
@@ -14,9 +78,7 @@ fn attention(
     let h = c.attention_heads as usize;
     let d = c.hidden_channels as usize / h;
     let t = x.shape[2];
-    let w = c.relative_window as usize;
-    let r = 2 * w + 1;
-    let mut heads = Vec::new();
+    let mut heads = Vec::with_capacity(3);
     for name in ["q", "k", "v"] {
         let y = l.conv1d(
             x,
@@ -28,55 +90,16 @@ fn attention(
     }
     let q = g.scale(&heads[0], 1. / (d as f32).sqrt());
     let mut scores = g.matmul(&q, &heads[1], true);
-    let mut relative = None;
-    if c.relative_heads > 0 {
+    if let Some((indices, valid)) = &shared.rel_k_indices {
         let rel_k = l.parameter(&format!("{p}.emb_rel_k"), Precision::Fp32)?;
         let dot = g.matmul(&q, &rel_k, true);
-        let mut indices = Vec::new();
-        let mut valid = Vec::new();
-        for _ in 0..h {
-            for row in 0..t {
-                for col in 0..t {
-                    let delta = col as i32 - row as i32 + w as i32;
-                    indices.push(delta.clamp(0, r as i32 - 1));
-                    valid.push(if (0..r as i32).contains(&delta) {
-                        1.
-                    } else {
-                        0.
-                    });
-                }
-            }
-        }
-        let local = g.gather_elements(&dot, &g.integers(&indices, &[h, t, t]), 2);
-        scores = g.add(
-            &scores,
-            &g.mul(&local, &g.constant(&valid, &[h, t, t], Precision::Fp32)),
-        );
-        let mut columns = Vec::new();
-        let mut valid = Vec::new();
-        for _ in 0..h {
-            for row in 0..t {
-                for k in 0..r {
-                    let col = row as i32 + k as i32 - w as i32;
-                    columns.push(col.clamp(0, t as i32 - 1));
-                    valid.push(if (0..t as i32).contains(&col) { 1. } else { 0. });
-                }
-            }
-        }
-        relative = Some((
-            g.integers(&columns, &[h, t, r]),
-            g.constant(&valid, &[h, t, r], Precision::Fp32),
-        ));
+        let local = g.gather_elements(&dot, indices, 2);
+        scores = g.add(&scores, &g.mul(&local, valid));
     }
-    let allowed = g.mul(&g.transpose(mask, &[0, 2, 1]), mask);
-    let allowed = g.binary(Op::Greater, &allowed, &g.scalar(0., Precision::Fp32));
-    let prob = g.softmax(
-        &g.select(&allowed, &scores, &g.scalar(-1e4, Precision::Fp32)),
-        2,
-    );
+    let prob = g.softmax(&g.select(&shared.allowed, &scores, &shared.neg_inf), 2);
     let mut y = g.matmul(&prob, &heads[2], false);
-    if let Some((columns, valid)) = relative {
-        let local = g.mul(&g.gather_elements(&prob, &columns, 2), &valid);
+    if let Some((columns, valid)) = &shared.rel_v_indices {
+        let local = g.mul(&g.gather_elements(&prob, columns, 2), valid);
         y = g.add(
             &y,
             &g.matmul(
@@ -126,8 +149,9 @@ fn encoder(
         DType::F32,
     );
     x = g.mul(&x, &mask);
+    let shared_masks = SharedAttentionMasks::build(g, &mask, c, t);
     for i in 0..c.encoder_layers {
-        let y = attention(l, &x, &mask, c, i)?;
+        let y = attention(l, &x, &shared_masks, c, i)?;
         x = l.normalize(
             &g.add(&x, &y),
             &format!("enc_p.encoder.norm_layers_1.{i}"),

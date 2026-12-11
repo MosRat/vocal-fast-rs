@@ -600,7 +600,7 @@ fn run_capture(
             return;
         }
     };
-    let mut silence = match crate::allocate_samples(
+    let silence = match crate::allocate_samples(
         endpoint_frames.saturating_mul(config.format.channels as usize),
     ) {
         Ok(samples) => samples,
@@ -698,7 +698,6 @@ fn run_capture(
             }
             let direct = if assembler.buffered_samples() == 0
                 && frames as usize == config.block_frames
-                && input.available_capacity() > 0
             {
                 match input.try_acquire() {
                     Ok(mut lease) => {
@@ -741,7 +740,6 @@ fn run_capture(
                 continue;
             }
             let read_result = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-                silence[..sample_count].fill(0.0);
                 assembler.push_at(&silence[..sample_count], &mut input, timestamp)
             } else {
                 let samples = unsafe { slice::from_raw_parts(data.cast::<f32>(), sample_count) };

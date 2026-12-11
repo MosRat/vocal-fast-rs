@@ -15,11 +15,16 @@ impl BackendErrorState {
     }
 
     pub(crate) fn record(&self, error: String) {
-        let first = self
-            .state
-            .record_fault(crate::AudioFaultKind::Unknown, None, error.clone());
-        if first {
-            crate::logging::fault(self.component, crate::AudioFaultKind::Unknown, None, &error);
+        if let Some(fault) =
+            self.state
+                .record_fault_lazy(crate::AudioFaultKind::Unknown, None, || error)
+        {
+            crate::logging::fault(
+                self.component,
+                crate::AudioFaultKind::Unknown,
+                None,
+                &fault.message,
+            );
         }
     }
 

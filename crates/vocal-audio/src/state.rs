@@ -116,6 +116,10 @@ impl StreamState {
         self.set(StreamLifecycle::Failed);
     }
 
+    pub fn has_first_fault(&self) -> bool {
+        self.first_fault.get().is_some()
+    }
+
     pub fn record_fault(
         &self,
         kind: AudioFaultKind,
@@ -128,6 +132,26 @@ impl StreamState {
             .is_ok();
         self.mark_fault();
         first
+    }
+
+    /// Record a fault without allocating `message` if a first fault has already
+    /// been captured. Safe for repeated error callbacks on real-time threads.
+    pub fn record_fault_lazy(
+        &self,
+        kind: AudioFaultKind,
+        direction: Option<AudioFaultDirection>,
+        make_message: impl FnOnce() -> String,
+    ) -> Option<&AudioFault> {
+        if self.first_fault.get().is_some() {
+            self.mark_fault();
+            return None;
+        }
+        let first = self
+            .first_fault
+            .set(AudioFault::new(kind, direction, make_message()))
+            .is_ok();
+        self.mark_fault();
+        if first { self.first_fault.get() } else { None }
     }
 
     pub fn take_faults(&self) -> Vec<AudioFault> {

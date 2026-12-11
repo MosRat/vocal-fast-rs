@@ -5,6 +5,7 @@ use super::config::{
 use super::error::AudioError;
 use super::ring::{
     AudioConsumer, AudioIoStats, AudioProducer, AudioReadLease, AudioRing, AudioWriteLease,
+    RingWakeHandle,
 };
 use super::timing::AudioTimestamp;
 use std::time::{Duration, Instant};
@@ -106,7 +107,28 @@ pub struct WorkerIo {
     pub output: AudioProducer,
 }
 
+/// Handle that wakes a worker blocked on either its input or output ring.
+#[derive(Clone)]
+pub struct WorkerWakeHandle {
+    input: RingWakeHandle,
+    output: RingWakeHandle,
+}
+
+impl WorkerWakeHandle {
+    pub fn notify_all(&self) {
+        self.input.notify();
+        self.output.notify();
+    }
+}
+
 impl WorkerIo {
+    pub fn wake_handle(&self) -> WorkerWakeHandle {
+        WorkerWakeHandle {
+            input: self.input.wake_handle(),
+            output: self.output.wake_handle(),
+        }
+    }
+
     pub fn stats(&self) -> AudioIoStats {
         AudioIoStats {
             input: self.input.stats(),

@@ -40,8 +40,8 @@ struct RingInner {
     /// and consumer still own disjoint ranges through the SPSC cursors.
     arena: Box<[UnsafeCell<f32>]>,
     slots: Box<[RingSlot]>,
-    wake: AudioWake,
-    space_wake: AudioWake,
+    wake: CachePadded<AudioWake>,
+    space_wake: CachePadded<AudioWake>,
     write: CachePadded<AtomicUsize>,
     read: CachePadded<AtomicUsize>,
     next_sequence: AtomicU64,
@@ -90,8 +90,8 @@ impl RingInner {
             prefill_blocks,
             arena: arena.into_boxed_slice(),
             slots,
-            wake: AudioWake::new(),
-            space_wake: AudioWake::new(),
+            wake: CachePadded(AudioWake::new()),
+            space_wake: CachePadded(AudioWake::new()),
             write: CachePadded(AtomicUsize::new(0)),
             read: CachePadded(AtomicUsize::new(0)),
             next_sequence: AtomicU64::new(0),
@@ -505,6 +505,32 @@ impl AudioProducer {
         self.inner
             .stats(self.inner.slots.len() - self.available_capacity())
     }
+
+    /// Notify any thread blocked inside [`Self::wait_for_capacity`].
+    pub(crate) fn wake_handle(&self) -> RingWakeHandle {
+        RingWakeHandle {
+            inner: Arc::clone(&self.inner),
+            for_space: true,
+        }
+    }
+}
+
+/// Lightweight handle that wakes a thread blocked on ring data or capacity
+/// without holding producer/consumer ownership.
+#[derive(Clone)]
+pub struct RingWakeHandle {
+    inner: Arc<RingInner>,
+    for_space: bool,
+}
+
+impl RingWakeHandle {
+    pub fn notify(&self) {
+        if self.for_space {
+            self.inner.space_wake.notify();
+        } else {
+            self.inner.wake.notify();
+        }
+    }
 }
 
 /// A producer-side zero-copy reservation. Dropping an uncommitted lease
@@ -563,8 +589,22 @@ impl AudioWriteLease<'_> {
             *slot.sequence.get() = sequence;
             *slot.timestamp.get() = self.timestamp;
         }
-        inner.pushed.0.fetch_add(1, Ordering::Relaxed);
-        inner.update_high_water(next);
+        let pushed = inner.pushed.0.load(Ordering::Relaxed).wrapping_add(1);
+        inner.pushed.0.store(pushed, Ordering::Relaxed);
+        let slots_len = inner.slots.len();
+        let current_high_water = inner.high_water.0.load(Ordering::Relaxed);
+        let est_depth = inner
+            .distance(next, self.producer.cached_read)
+            .min(slots_len);
+        if est_depth > current_high_water {
+            self.producer.cached_read = inner.read.0.load(Ordering::Acquire);
+            let depth = inner
+                .distance(next, self.producer.cached_read)
+                .min(slots_len);
+            if depth > current_high_water {
+                inner.high_water.0.store(depth, Ordering::Relaxed);
+            }
+        }
         inner.write.0.store(next, Ordering::Release);
         inner.wake.notify();
         self.producer.write = next;
@@ -724,6 +764,13 @@ impl AudioConsumer {
     pub fn stats(&self) -> AudioRingStats {
         self.inner.stats(self.len())
     }
+
+    pub(crate) fn wake_handle(&self) -> RingWakeHandle {
+        RingWakeHandle {
+            inner: Arc::clone(&self.inner),
+            for_space: false,
+        }
+    }
 }
 
 /// A consumer-side zero-copy view. The slot is returned to the producer when
@@ -754,7 +801,18 @@ impl AudioReadLease<'_> {
 impl Drop for AudioReadLease<'_> {
     fn drop(&mut self) {
         let next = self.consumer.inner.advance(self.index);
-        self.consumer.inner.popped.0.fetch_add(1, Ordering::Relaxed);
+        let popped = self
+            .consumer
+            .inner
+            .popped
+            .0
+            .load(Ordering::Relaxed)
+            .wrapping_add(1);
+        self.consumer
+            .inner
+            .popped
+            .0
+            .store(popped, Ordering::Relaxed);
         self.consumer.inner.read.0.store(next, Ordering::Release);
         self.consumer.inner.space_wake.notify();
         self.consumer.read = next;

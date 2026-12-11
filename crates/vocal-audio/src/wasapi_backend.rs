@@ -586,6 +586,14 @@ fn record_error(errors: &BackendErrorState, error: String) {
     errors.record(error);
 }
 
+struct ComGuard;
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        wasapi::deinitialize();
+    }
+}
+
 fn capture_loop(
     config: StreamConfig,
     mode: WasapiMode,
@@ -605,6 +613,7 @@ fn capture_loop(
         record_error(&errors, error);
         return;
     }
+    let _com = ComGuard;
     let _mmcss = MmcssGuard::register("Pro Audio");
     let setup = setup_capture(config, mode);
     let (client, event, capture, mut assembler, mut samples) = match setup {
@@ -615,7 +624,6 @@ fn capture_loop(
         Err(error) => {
             let _ = ready.send(Err(error.clone()));
             record_error(&errors, error);
-            wasapi::deinitialize();
             return;
         }
     };
@@ -660,51 +668,49 @@ fn capture_loop(
             // endpoint staging buffer plus the assembler copy. If the packet
             // shape changes, or the ring is full, fall back to the general
             // assembler path below so the capture packet is still released.
-            let direct_result = if assembler.buffered_samples() == 0
-                && packet_frames == config.block_frames
-                && input.available_capacity() > 0
-            {
-                match input.try_acquire() {
-                    Ok(mut lease) => {
-                        match capture.read_from_device(f32_bytes_mut(lease.samples_mut())) {
-                            Ok((frames, info)) => {
-                                let sample_count = (frames as usize)
-                                    .saturating_mul(config.format.channels as usize);
-                                let timestamp =
-                                    packet_timestamp(clock.as_ref(), latency.as_deref(), &info);
-                                if info.flags.data_discontinuity {
-                                    lease.mark_discontinuity();
-                                    assembler.reset();
-                                }
-                                if frames as usize == config.block_frames {
-                                    if info.flags.silent {
-                                        lease.samples_mut().fill(0.0);
+            let direct_result =
+                if assembler.buffered_samples() == 0 && packet_frames == config.block_frames {
+                    match input.try_acquire() {
+                        Ok(mut lease) => {
+                            match capture.read_from_device(f32_bytes_mut(lease.samples_mut())) {
+                                Ok((frames, info)) => {
+                                    let sample_count = (frames as usize)
+                                        .saturating_mul(config.format.channels as usize);
+                                    let timestamp =
+                                        packet_timestamp(clock.as_ref(), latency.as_deref(), &info);
+                                    if info.flags.data_discontinuity {
+                                        lease.mark_discontinuity();
+                                        assembler.reset();
                                     }
-                                    lease.set_timestamp(timestamp);
-                                    lease.commit();
-                                    Ok(Some((true, sample_count, timestamp)))
-                                } else if sample_count > samples.len()
-                                    || sample_count > lease.samples().len()
-                                {
-                                    Err("WASAPI capture packet exceeds endpoint buffer".into())
-                                } else {
-                                    samples[..sample_count]
-                                        .copy_from_slice(&lease.samples()[..sample_count]);
-                                    if info.flags.silent {
-                                        samples[..sample_count].fill(0.0);
+                                    if frames as usize == config.block_frames {
+                                        if info.flags.silent {
+                                            lease.samples_mut().fill(0.0);
+                                        }
+                                        lease.set_timestamp(timestamp);
+                                        lease.commit();
+                                        Ok(Some((true, sample_count, timestamp)))
+                                    } else if sample_count > samples.len()
+                                        || sample_count > lease.samples().len()
+                                    {
+                                        Err("WASAPI capture packet exceeds endpoint buffer".into())
+                                    } else {
+                                        samples[..sample_count]
+                                            .copy_from_slice(&lease.samples()[..sample_count]);
+                                        if info.flags.silent {
+                                            samples[..sample_count].fill(0.0);
+                                        }
+                                        Ok(Some((false, sample_count, timestamp)))
                                     }
-                                    Ok(Some((false, sample_count, timestamp)))
                                 }
+                                Err(error) => Err(error.to_string()),
                             }
-                            Err(error) => Err(error.to_string()),
                         }
+                        Err(AudioError::QueueFull) => Ok(None),
+                        Err(error) => Err(error.to_string()),
                     }
-                    Err(AudioError::QueueFull) => Ok(None),
-                    Err(error) => Err(error.to_string()),
-                }
-            } else {
-                Ok(None)
-            };
+                } else {
+                    Ok(None)
+                };
             match direct_result {
                 Ok(Some((true, _, _))) => {
                     if let Some(latency) = latency.as_ref() {
@@ -798,7 +804,6 @@ fn capture_loop(
         }
     }
     let _ = client.stop_stream();
-    wasapi::deinitialize();
 }
 
 fn render_loop(
@@ -817,6 +822,7 @@ fn render_loop(
         record_error(&errors, error);
         return;
     }
+    let _com = ComGuard;
     let _mmcss = MmcssGuard::register("Pro Audio");
     let setup = setup_render(config, mode);
     let (client, event, render, mut drainer, mut samples) = match setup {
@@ -827,7 +833,6 @@ fn render_loop(
         Err(error) => {
             let _ = ready.send(Err(error.clone()));
             record_error(&errors, error);
-            wasapi::deinitialize();
             return;
         }
     };
@@ -957,7 +962,6 @@ fn render_loop(
         }
     }
     let _ = client.stop_stream();
-    wasapi::deinitialize();
 }
 
 #[cfg(test)]

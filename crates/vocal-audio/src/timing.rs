@@ -174,6 +174,87 @@ impl AudioClock {
         let now = self.now().0;
         now.checked_sub(timestamp.0).map(Duration::from_nanos)
     }
+
+    pub fn elapsed_at(&self, timestamp: AudioTimestamp, now: AudioTimestamp) -> Option<Duration> {
+        if !timestamp.is_set() {
+            return None;
+        }
+        now.0.checked_sub(timestamp.0).map(Duration::from_nanos)
+    }
+}
+
+#[repr(align(64))]
+#[derive(Debug)]
+struct DirectionLatencyStats {
+    callback_periods: AtomicU64,
+    callback_total_nanos: AtomicU64,
+    callback_jitter_max_nanos: AtomicU64,
+    callback_jitter_buckets: [AtomicU64; 64],
+    max_queue_blocks: AtomicU64,
+    queue_overflows: AtomicU64,
+    stale_drops: AtomicU64,
+    max_endpoint_frames: AtomicU64,
+    max_endpoint_nanos: AtomicU64,
+    endpoint_capacity_frames: AtomicU64,
+    endpoint_capacity_nanos: AtomicU64,
+    endpoint_samples: AtomicU64,
+    endpoint_buckets: [AtomicU64; 64],
+    stream_latency_nanos: AtomicU64,
+    stream_latency_valid: AtomicBool,
+    wake_to_buffer_samples: AtomicU64,
+    wake_to_buffer_total_nanos: AtomicU64,
+    wake_to_buffer_max_nanos: AtomicU64,
+    wake_to_buffer_buckets: [AtomicU64; 64],
+    direct_blocks: AtomicU64,
+    staged_blocks: AtomicU64,
+    queue_last_nanos: AtomicU64,
+    queue_last_depth: AtomicU64,
+    queue_slope_milli_per_sec: AtomicI64,
+    clock_samples: AtomicU64,
+    clock_position: AtomicU64,
+    clock_qpc: AtomicU64,
+    clock_anchor_position: AtomicU64,
+    clock_anchor_qpc: AtomicU64,
+    clock_drift_ppm: AtomicI64,
+    clock_drift_valid: AtomicBool,
+}
+
+impl Default for DirectionLatencyStats {
+    fn default() -> Self {
+        Self {
+            callback_periods: AtomicU64::new(0),
+            callback_total_nanos: AtomicU64::new(0),
+            callback_jitter_max_nanos: AtomicU64::new(0),
+            callback_jitter_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            max_queue_blocks: AtomicU64::new(0),
+            queue_overflows: AtomicU64::new(0),
+            stale_drops: AtomicU64::new(0),
+            max_endpoint_frames: AtomicU64::new(0),
+            max_endpoint_nanos: AtomicU64::new(0),
+            endpoint_capacity_frames: AtomicU64::new(0),
+            endpoint_capacity_nanos: AtomicU64::new(0),
+            endpoint_samples: AtomicU64::new(0),
+            endpoint_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            stream_latency_nanos: AtomicU64::new(0),
+            stream_latency_valid: AtomicBool::new(false),
+            wake_to_buffer_samples: AtomicU64::new(0),
+            wake_to_buffer_total_nanos: AtomicU64::new(0),
+            wake_to_buffer_max_nanos: AtomicU64::new(0),
+            wake_to_buffer_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            direct_blocks: AtomicU64::new(0),
+            staged_blocks: AtomicU64::new(0),
+            queue_last_nanos: AtomicU64::new(0),
+            queue_last_depth: AtomicU64::new(0),
+            queue_slope_milli_per_sec: AtomicI64::new(0),
+            clock_samples: AtomicU64::new(0),
+            clock_position: AtomicU64::new(0),
+            clock_qpc: AtomicU64::new(0),
+            clock_anchor_position: AtomicU64::new(0),
+            clock_anchor_qpc: AtomicU64::new(0),
+            clock_drift_ppm: AtomicI64::new(0),
+            clock_drift_valid: AtomicBool::new(false),
+        }
+    }
 }
 
 /// Lock-free aggregate for opt-in output age measurements.
@@ -201,39 +282,9 @@ pub struct AudioLatencyStats {
     callback_period_total_nanos: AtomicU64,
     callback_jitter_max_nanos: AtomicU64,
     callback_jitter_buckets: [AtomicU64; 64],
-    direction_callback_periods: [AtomicU64; 2],
-    direction_callback_total_nanos: [AtomicU64; 2],
-    direction_callback_jitter_max_nanos: [AtomicU64; 2],
-    direction_callback_jitter_buckets: [[AtomicU64; 64]; 2],
-    direction_max_queue_blocks: [AtomicU64; 2],
-    direction_queue_overflows: [AtomicU64; 2],
-    direction_stale_drops: [AtomicU64; 2],
-    direction_max_endpoint_frames: [AtomicU64; 2],
-    direction_max_endpoint_nanos: [AtomicU64; 2],
-    direction_endpoint_capacity_frames: [AtomicU64; 2],
-    direction_endpoint_capacity_nanos: [AtomicU64; 2],
-    direction_endpoint_samples: [AtomicU64; 2],
-    direction_endpoint_buckets: [[AtomicU64; 64]; 2],
-    direction_stream_latency_nanos: [AtomicU64; 2],
-    direction_stream_latency_valid: [AtomicBool; 2],
-    direction_wake_to_buffer_samples: [AtomicU64; 2],
-    direction_wake_to_buffer_total_nanos: [AtomicU64; 2],
-    direction_wake_to_buffer_max_nanos: [AtomicU64; 2],
-    direction_wake_to_buffer_buckets: [[AtomicU64; 64]; 2],
     direction_max_assembler_frames: AtomicU64,
     direction_max_drainer_frames: AtomicU64,
-    direction_direct_blocks: [AtomicU64; 2],
-    direction_staged_blocks: [AtomicU64; 2],
-    queue_last_nanos: [AtomicU64; 2],
-    queue_last_depth: [AtomicU64; 2],
-    direction_queue_slope_milli_per_sec: [AtomicI64; 2],
-    clock_samples: [AtomicU64; 2],
-    clock_position: [AtomicU64; 2],
-    clock_qpc: [AtomicU64; 2],
-    clock_anchor_position: [AtomicU64; 2],
-    clock_anchor_qpc: [AtomicU64; 2],
-    clock_drift_ppm: [AtomicI64; 2],
-    clock_drift_valid: [AtomicBool; 2],
+    directions: [DirectionLatencyStats; 2],
 }
 
 impl Default for AudioLatencyStats {
@@ -264,45 +315,12 @@ impl Default for AudioLatencyStats {
             callback_period_total_nanos: AtomicU64::new(0),
             callback_jitter_max_nanos: AtomicU64::new(0),
             callback_jitter_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_callback_periods: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_callback_total_nanos: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_callback_jitter_max_nanos: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_callback_jitter_buckets: std::array::from_fn(|_| {
-                std::array::from_fn(|_| AtomicU64::new(0))
-            }),
-            direction_max_queue_blocks: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_queue_overflows: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_stale_drops: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_max_endpoint_frames: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_max_endpoint_nanos: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_endpoint_capacity_frames: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_endpoint_capacity_nanos: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_endpoint_samples: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_endpoint_buckets: std::array::from_fn(|_| {
-                std::array::from_fn(|_| AtomicU64::new(0))
-            }),
-            direction_stream_latency_nanos: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_stream_latency_valid: std::array::from_fn(|_| AtomicBool::new(false)),
-            direction_wake_to_buffer_samples: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_wake_to_buffer_total_nanos: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_wake_to_buffer_max_nanos: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_wake_to_buffer_buckets: std::array::from_fn(|_| {
-                std::array::from_fn(|_| AtomicU64::new(0))
-            }),
             direction_max_assembler_frames: AtomicU64::new(0),
             direction_max_drainer_frames: AtomicU64::new(0),
-            direction_direct_blocks: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_staged_blocks: std::array::from_fn(|_| AtomicU64::new(0)),
-            queue_last_nanos: std::array::from_fn(|_| AtomicU64::new(0)),
-            queue_last_depth: std::array::from_fn(|_| AtomicU64::new(0)),
-            direction_queue_slope_milli_per_sec: std::array::from_fn(|_| AtomicI64::new(0)),
-            clock_samples: std::array::from_fn(|_| AtomicU64::new(0)),
-            clock_position: std::array::from_fn(|_| AtomicU64::new(0)),
-            clock_qpc: std::array::from_fn(|_| AtomicU64::new(0)),
-            clock_anchor_position: std::array::from_fn(|_| AtomicU64::new(0)),
-            clock_anchor_qpc: std::array::from_fn(|_| AtomicU64::new(0)),
-            clock_drift_ppm: std::array::from_fn(|_| AtomicI64::new(0)),
-            clock_drift_valid: std::array::from_fn(|_| AtomicBool::new(false)),
+            directions: [
+                DirectionLatencyStats::default(),
+                DirectionLatencyStats::default(),
+            ],
         }
     }
 }
@@ -459,35 +477,38 @@ impl AudioLatencyStats {
             dropped_full,
             dropped_stale,
         );
-        let index = direction.index();
+        let dir = &self.directions[direction.index()];
         update_max(
-            &self.direction_max_queue_blocks[index],
+            &dir.max_queue_blocks,
             queued_blocks.max(high_water_blocks).min(u64::MAX as usize) as u64,
         );
-        update_max(&self.direction_queue_overflows[index], dropped_full);
-        update_max(&self.direction_stale_drops[index], dropped_stale);
+        update_max(&dir.queue_overflows, dropped_full);
+        update_max(&dir.stale_drops, dropped_stale);
 
         let now = profile_now_nanos();
-        let previous_time = self.queue_last_nanos[index].swap(now, Ordering::Relaxed);
-        let previous_depth = self.queue_last_depth[index].swap(
-            queued_blocks.min(u64::MAX as usize) as u64,
-            Ordering::Relaxed,
-        );
-        if previous_time != 0 {
-            let elapsed = now.saturating_sub(previous_time);
-            // A short interval is dominated by callback jitter. A 50 ms
-            // minimum gives a useful trend while still reacting within a few
-            // audio periods.
-            if elapsed >= 50_000_000 {
-                let delta = queued_blocks as i128 - previous_depth as i128;
-                let slope = delta
-                    .saturating_mul(1_000_000_000_000_i128)
-                    .checked_div(elapsed as i128)
-                    .unwrap_or(0)
-                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
-                    as i64;
-                self.direction_queue_slope_milli_per_sec[index].store(slope, Ordering::Relaxed);
-            }
+        let depth = queued_blocks.min(u64::MAX as usize) as u64;
+        let previous_time = dir.queue_last_nanos.load(Ordering::Relaxed);
+        if previous_time == 0 {
+            dir.queue_last_depth.store(depth, Ordering::Relaxed);
+            dir.queue_last_nanos.store(now, Ordering::Relaxed);
+            return;
+        }
+        let elapsed = now.saturating_sub(previous_time);
+        // A short interval is dominated by callback jitter. Only advance the
+        // anchor once >= 50 ms has elapsed so the slope actually updates at
+        // 5-20 ms callback periods without atomic swap churn on every callback.
+        if elapsed >= 50_000_000 {
+            let previous_depth = dir.queue_last_depth.load(Ordering::Relaxed);
+            let delta = queued_blocks as i128 - previous_depth as i128;
+            let slope = delta
+                .saturating_mul(1_000_000_000_000_i128)
+                .checked_div(elapsed as i128)
+                .unwrap_or(0)
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+            dir.queue_slope_milli_per_sec
+                .store(slope, Ordering::Relaxed);
+            dir.queue_last_depth.store(depth, Ordering::Relaxed);
+            dir.queue_last_nanos.store(now, Ordering::Relaxed);
         }
     }
 
@@ -497,19 +518,10 @@ impl AudioLatencyStats {
             queued_frames.min(u64::MAX as usize) as u64,
         );
         if sample_rate != 0 {
-            let nanos = ((queued_frames as u128) * 1_000_000_000)
-                .div_ceil(u128::from(sample_rate))
-                .min(u128::from(u64::MAX)) as u64;
+            let nanos = frames_to_nanos(queued_frames, sample_rate);
             update_max(&self.max_endpoint_nanos, nanos);
-        }
-        if sample_rate != 0 {
             saturating_add(&self.endpoint_samples, 1);
-            self.endpoint_buckets[latency_bucket(
-                ((queued_frames as u128) * 1_000_000_000)
-                    .div_ceil(u128::from(sample_rate))
-                    .min(u128::from(u64::MAX)) as u64,
-            )]
-            .fetch_add(1, Ordering::Relaxed);
+            self.endpoint_buckets[latency_bucket(nanos)].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -521,9 +533,7 @@ impl AudioLatencyStats {
             capacity_frames.min(u64::MAX as usize) as u64,
         );
         if sample_rate != 0 {
-            let nanos = ((capacity_frames as u128) * 1_000_000_000)
-                .div_ceil(u128::from(sample_rate))
-                .min(u128::from(u64::MAX)) as u64;
+            let nanos = frames_to_nanos(capacity_frames, sample_rate);
             update_max(&self.max_endpoint_capacity_nanos, nanos);
         }
     }
@@ -534,26 +544,19 @@ impl AudioLatencyStats {
         queued_frames: usize,
         sample_rate: u32,
     ) {
-        self.record_endpoint(queued_frames, sample_rate);
-        let index = direction.index();
-        update_max(
-            &self.direction_max_endpoint_frames[index],
-            queued_frames.min(u64::MAX as usize) as u64,
-        );
+        let frames_u64 = queued_frames.min(u64::MAX as usize) as u64;
+        let dir = &self.directions[direction.index()];
+        update_max(&self.max_endpoint_frames, frames_u64);
+        update_max(&dir.max_endpoint_frames, frames_u64);
         if sample_rate != 0 {
-            let nanos = ((queued_frames as u128) * 1_000_000_000)
-                .div_ceil(u128::from(sample_rate))
-                .min(u128::from(u64::MAX)) as u64;
-            update_max(&self.direction_max_endpoint_nanos[index], nanos);
-        }
-        if sample_rate != 0 {
-            saturating_add(&self.direction_endpoint_samples[index], 1);
-            self.direction_endpoint_buckets[index][latency_bucket(
-                ((queued_frames as u128) * 1_000_000_000)
-                    .div_ceil(u128::from(sample_rate))
-                    .min(u128::from(u64::MAX)) as u64,
-            )]
-            .fetch_add(1, Ordering::Relaxed);
+            let nanos = frames_to_nanos(queued_frames, sample_rate);
+            let bucket = latency_bucket(nanos);
+            update_max(&self.max_endpoint_nanos, nanos);
+            saturating_add(&self.endpoint_samples, 1);
+            self.endpoint_buckets[bucket].fetch_add(1, Ordering::Relaxed);
+            update_max(&dir.max_endpoint_nanos, nanos);
+            saturating_add(&dir.endpoint_samples, 1);
+            dir.endpoint_buckets[bucket].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -563,17 +566,14 @@ impl AudioLatencyStats {
         capacity_frames: usize,
         sample_rate: u32,
     ) {
-        self.record_endpoint_capacity(capacity_frames, sample_rate);
-        let index = direction.index();
-        update_max(
-            &self.direction_endpoint_capacity_frames[index],
-            capacity_frames.min(u64::MAX as usize) as u64,
-        );
+        let frames_u64 = capacity_frames.min(u64::MAX as usize) as u64;
+        let dir = &self.directions[direction.index()];
+        update_max(&self.max_endpoint_capacity_frames, frames_u64);
+        update_max(&dir.endpoint_capacity_frames, frames_u64);
         if sample_rate != 0 {
-            let nanos = ((capacity_frames as u128) * 1_000_000_000)
-                .div_ceil(u128::from(sample_rate))
-                .min(u128::from(u64::MAX)) as u64;
-            update_max(&self.direction_endpoint_capacity_nanos[index], nanos);
+            let nanos = frames_to_nanos(capacity_frames, sample_rate);
+            update_max(&self.max_endpoint_capacity_nanos, nanos);
+            update_max(&dir.endpoint_capacity_nanos, nanos);
         }
     }
 
@@ -588,19 +588,18 @@ impl AudioLatencyStats {
         let Some(nanos) = nanos else {
             return;
         };
-        let index = direction.index();
-        self.direction_stream_latency_nanos[index].store(nanos, Ordering::Relaxed);
-        self.direction_stream_latency_valid[index].store(true, Ordering::Release);
+        let dir = &self.directions[direction.index()];
+        dir.stream_latency_nanos.store(nanos, Ordering::Relaxed);
+        dir.stream_latency_valid.store(true, Ordering::Release);
     }
 
     pub fn record_wake_to_buffer_for(&self, direction: AudioDirection, latency: Duration) {
-        let index = direction.index();
+        let dir = &self.directions[direction.index()];
         let nanos = latency.as_nanos().min(u64::MAX as u128) as u64;
-        saturating_add(&self.direction_wake_to_buffer_samples[index], 1);
-        saturating_add(&self.direction_wake_to_buffer_total_nanos[index], nanos);
-        update_max(&self.direction_wake_to_buffer_max_nanos[index], nanos);
-        self.direction_wake_to_buffer_buckets[index][latency_bucket(nanos)]
-            .fetch_add(1, Ordering::Relaxed);
+        saturating_add(&dir.wake_to_buffer_samples, 1);
+        saturating_add(&dir.wake_to_buffer_total_nanos, nanos);
+        update_max(&dir.wake_to_buffer_max_nanos, nanos);
+        dir.wake_to_buffer_buckets[latency_bucket(nanos)].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_assembler_buffered(&self, frames: usize) {
@@ -618,11 +617,11 @@ impl AudioLatencyStats {
     }
 
     pub fn record_block_path(&self, direction: AudioDirection, direct: bool) {
-        let index = direction.index();
+        let dir = &self.directions[direction.index()];
         let counter = if direct {
-            &self.direction_direct_blocks[index]
+            &dir.direct_blocks
         } else {
-            &self.direction_staged_blocks[index]
+            &dir.staged_blocks
         };
         saturating_add(counter, 1);
     }
@@ -644,19 +643,16 @@ impl AudioLatencyStats {
         let actual_nanos = actual.as_nanos().min(u64::MAX as u128) as u64;
         let expected_nanos = expected.as_nanos().min(u64::MAX as u128) as u64;
         let jitter_nanos = actual_nanos.abs_diff(expected_nanos);
+        let bucket = latency_bucket(jitter_nanos);
         saturating_add(&self.callback_periods, 1);
         saturating_add(&self.callback_period_total_nanos, actual_nanos);
         update_max(&self.callback_jitter_max_nanos, jitter_nanos);
-        self.callback_jitter_buckets[latency_bucket(jitter_nanos)].fetch_add(1, Ordering::Relaxed);
-        let index = direction.index();
-        saturating_add(&self.direction_callback_periods[index], 1);
-        saturating_add(&self.direction_callback_total_nanos[index], actual_nanos);
-        update_max(
-            &self.direction_callback_jitter_max_nanos[index],
-            jitter_nanos,
-        );
-        self.direction_callback_jitter_buckets[index][latency_bucket(jitter_nanos)]
-            .fetch_add(1, Ordering::Relaxed);
+        self.callback_jitter_buckets[bucket].fetch_add(1, Ordering::Relaxed);
+        let dir = &self.directions[direction.index()];
+        saturating_add(&dir.callback_periods, 1);
+        saturating_add(&dir.callback_total_nanos, actual_nanos);
+        update_max(&dir.callback_jitter_max_nanos, jitter_nanos);
+        dir.callback_jitter_buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record a device clock sample. `qpc_100ns` is the QPC value returned by
@@ -672,16 +668,17 @@ impl AudioLatencyStats {
         if qpc_100ns == 0 || sample_rate == 0 {
             return;
         }
-        let index = direction.index();
-        self.clock_position[index].store(position_frames, Ordering::Relaxed);
-        self.clock_qpc[index].store(qpc_100ns, Ordering::Relaxed);
-        saturating_add(&self.clock_samples[index], 1);
-        let anchor_qpc = self.clock_anchor_qpc[index].load(Ordering::Relaxed);
-        let anchor_position = self.clock_anchor_position[index].load(Ordering::Relaxed);
+        let dir = &self.directions[direction.index()];
+        dir.clock_position.store(position_frames, Ordering::Relaxed);
+        dir.clock_qpc.store(qpc_100ns, Ordering::Relaxed);
+        saturating_add(&dir.clock_samples, 1);
+        let anchor_qpc = dir.clock_anchor_qpc.load(Ordering::Relaxed);
+        let anchor_position = dir.clock_anchor_position.load(Ordering::Relaxed);
         if anchor_qpc == 0 || qpc_100ns < anchor_qpc || position_frames < anchor_position {
-            self.clock_drift_valid[index].store(false, Ordering::Relaxed);
-            self.clock_anchor_position[index].store(position_frames, Ordering::Relaxed);
-            self.clock_anchor_qpc[index].store(qpc_100ns, Ordering::Relaxed);
+            dir.clock_drift_valid.store(false, Ordering::Relaxed);
+            dir.clock_anchor_position
+                .store(position_frames, Ordering::Relaxed);
+            dir.clock_anchor_qpc.store(qpc_100ns, Ordering::Relaxed);
             return;
         }
         // Estimate over at least one second. Per-period integer frame deltas
@@ -703,11 +700,12 @@ impl AudioLatencyStats {
                 .checked_div(i128::try_from(expected_frames).unwrap_or(i128::MAX))
                 .unwrap_or(0)
                 .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-                self.clock_drift_ppm[index].store(ppm, Ordering::Relaxed);
-                self.clock_drift_valid[index].store(true, Ordering::Relaxed);
+                dir.clock_drift_ppm.store(ppm, Ordering::Relaxed);
+                dir.clock_drift_valid.store(true, Ordering::Relaxed);
             }
-            self.clock_anchor_position[index].store(position_frames, Ordering::Relaxed);
-            self.clock_anchor_qpc[index].store(qpc_100ns, Ordering::Relaxed);
+            dir.clock_anchor_position
+                .store(position_frames, Ordering::Relaxed);
+            dir.clock_anchor_qpc.store(qpc_100ns, Ordering::Relaxed);
         }
     }
 
@@ -775,44 +773,48 @@ impl AudioLatencyStats {
     }
 
     fn direction_snapshot(&self, direction: AudioDirection) -> AudioLatencyDirectionSnapshot {
-        let index = direction.index();
-        let periods = self.direction_callback_periods[index].load(Ordering::Relaxed);
+        let dir = &self.directions[direction.index()];
+        let periods = dir.callback_periods.load(Ordering::Relaxed);
+        let endpoint_samples = dir.endpoint_samples.load(Ordering::Relaxed);
+        let wake_samples = dir.wake_to_buffer_samples.load(Ordering::Relaxed);
+        let direct = dir.direct_blocks.load(Ordering::Relaxed);
+        let staged = dir.staged_blocks.load(Ordering::Relaxed);
+        let total_blocks = direct.saturating_add(staged);
         AudioLatencyDirectionSnapshot {
             callback_periods: periods,
             callback_period_mean: (periods > 0).then(|| {
                 Duration::from_nanos(
-                    self.direction_callback_total_nanos[index]
+                    dir.callback_total_nanos
                         .load(Ordering::Relaxed)
                         .saturating_div(periods),
                 )
             }),
             callback_jitter_max: nonzero_duration(
-                self.direction_callback_jitter_max_nanos[index].load(Ordering::Relaxed),
+                dir.callback_jitter_max_nanos.load(Ordering::Relaxed),
             ),
-            callback_jitter_p50: self.direction_callback_percentile(index, 50, 100),
-            callback_jitter_p95: self.direction_callback_percentile(index, 95, 100),
-            callback_jitter_p99: self.direction_callback_percentile(index, 99, 100),
-            callback_jitter_p999: self.direction_callback_percentile(index, 999, 1000),
-            max_queue_blocks: self.direction_max_queue_blocks[index].load(Ordering::Relaxed)
-                as usize,
-            queue_overflows: self.direction_queue_overflows[index].load(Ordering::Relaxed),
-            stale_drops: self.direction_stale_drops[index].load(Ordering::Relaxed),
-            queue_slope_milli_per_sec: self.direction_queue_slope_milli_per_sec[index]
-                .load(Ordering::Relaxed),
-            max_endpoint_frames: self.direction_max_endpoint_frames[index].load(Ordering::Relaxed)
-                as usize,
-            max_endpoint_latency: nonzero_duration(
-                self.direction_max_endpoint_nanos[index].load(Ordering::Relaxed),
+            callback_jitter_p50: percentile_buckets(&dir.callback_jitter_buckets, periods, 50, 100),
+            callback_jitter_p95: percentile_buckets(&dir.callback_jitter_buckets, periods, 95, 100),
+            callback_jitter_p99: percentile_buckets(&dir.callback_jitter_buckets, periods, 99, 100),
+            callback_jitter_p999: percentile_buckets(
+                &dir.callback_jitter_buckets,
+                periods,
+                999,
+                1000,
             ),
-            endpoint_capacity_frames: self.direction_endpoint_capacity_frames[index]
-                .load(Ordering::Relaxed) as usize,
+            max_queue_blocks: dir.max_queue_blocks.load(Ordering::Relaxed) as usize,
+            queue_overflows: dir.queue_overflows.load(Ordering::Relaxed),
+            stale_drops: dir.stale_drops.load(Ordering::Relaxed),
+            queue_slope_milli_per_sec: dir.queue_slope_milli_per_sec.load(Ordering::Relaxed),
+            max_endpoint_frames: dir.max_endpoint_frames.load(Ordering::Relaxed) as usize,
+            max_endpoint_latency: nonzero_duration(dir.max_endpoint_nanos.load(Ordering::Relaxed)),
+            endpoint_capacity_frames: dir.endpoint_capacity_frames.load(Ordering::Relaxed) as usize,
             endpoint_capacity_latency: nonzero_duration(
-                self.direction_endpoint_capacity_nanos[index].load(Ordering::Relaxed),
+                dir.endpoint_capacity_nanos.load(Ordering::Relaxed),
             ),
-            endpoint_p50: self.direction_endpoint_percentile(index, 50, 100),
-            endpoint_p95: self.direction_endpoint_percentile(index, 95, 100),
-            endpoint_p99: self.direction_endpoint_percentile(index, 99, 100),
-            endpoint_p999: self.direction_endpoint_percentile(index, 999, 1000),
+            endpoint_p50: percentile_buckets(&dir.endpoint_buckets, endpoint_samples, 50, 100),
+            endpoint_p95: percentile_buckets(&dir.endpoint_buckets, endpoint_samples, 95, 100),
+            endpoint_p99: percentile_buckets(&dir.endpoint_buckets, endpoint_samples, 99, 100),
+            endpoint_p999: percentile_buckets(&dir.endpoint_buckets, endpoint_samples, 999, 1000),
             max_assembler_frames: if direction == AudioDirection::Capture {
                 self.direction_max_assembler_frames.load(Ordering::Relaxed) as usize
             } else {
@@ -823,91 +825,54 @@ impl AudioLatencyStats {
             } else {
                 0
             },
-            direct_blocks: self.direction_direct_blocks[index].load(Ordering::Relaxed),
-            staged_blocks: self.direction_staged_blocks[index].load(Ordering::Relaxed),
-            direct_ratio_percent: {
-                let direct = self.direction_direct_blocks[index].load(Ordering::Relaxed);
-                let staged = self.direction_staged_blocks[index].load(Ordering::Relaxed);
-                let total = direct.saturating_add(staged);
-                (total > 0)
-                    .then(|| direct.saturating_mul(100).checked_div(total).unwrap_or(0) as u32)
-            },
-            stream_latency: self.direction_stream_latency_valid[index]
+            direct_blocks: direct,
+            staged_blocks: staged,
+            direct_ratio_percent: (total_blocks > 0).then(|| {
+                direct
+                    .saturating_mul(100)
+                    .checked_div(total_blocks)
+                    .unwrap_or(0) as u32
+            }),
+            stream_latency: dir
+                .stream_latency_valid
                 .load(Ordering::Acquire)
-                .then(|| {
-                    Duration::from_nanos(
-                        self.direction_stream_latency_nanos[index].load(Ordering::Relaxed),
-                    )
-                }),
-            wake_to_buffer_samples: self.direction_wake_to_buffer_samples[index]
-                .load(Ordering::Relaxed),
-            wake_to_buffer_mean: {
-                let samples = self.direction_wake_to_buffer_samples[index].load(Ordering::Relaxed);
-                (samples > 0).then(|| {
-                    Duration::from_nanos(
-                        self.direction_wake_to_buffer_total_nanos[index]
-                            .load(Ordering::Relaxed)
-                            .saturating_div(samples),
-                    )
-                })
-            },
+                .then(|| Duration::from_nanos(dir.stream_latency_nanos.load(Ordering::Relaxed))),
+            wake_to_buffer_samples: wake_samples,
+            wake_to_buffer_mean: (wake_samples > 0).then(|| {
+                Duration::from_nanos(
+                    dir.wake_to_buffer_total_nanos
+                        .load(Ordering::Relaxed)
+                        .saturating_div(wake_samples),
+                )
+            }),
             wake_to_buffer_max: nonzero_duration(
-                self.direction_wake_to_buffer_max_nanos[index].load(Ordering::Relaxed),
+                dir.wake_to_buffer_max_nanos.load(Ordering::Relaxed),
             ),
             wake_to_buffer_p95: percentile_buckets(
-                &self.direction_wake_to_buffer_buckets[index],
-                self.direction_wake_to_buffer_samples[index].load(Ordering::Relaxed),
+                &dir.wake_to_buffer_buckets,
+                wake_samples,
                 95,
                 100,
             ),
             wake_to_buffer_p99: percentile_buckets(
-                &self.direction_wake_to_buffer_buckets[index],
-                self.direction_wake_to_buffer_samples[index].load(Ordering::Relaxed),
+                &dir.wake_to_buffer_buckets,
+                wake_samples,
                 99,
                 100,
             ),
-            clock_samples: self.clock_samples[index].load(Ordering::Relaxed),
-            clock_position_frames: self.clock_position[index].load(Ordering::Relaxed),
-            clock_qpc_100ns: self.clock_qpc[index].load(Ordering::Relaxed),
-            clock_drift_ppm: self.clock_drift_valid[index]
+            clock_samples: dir.clock_samples.load(Ordering::Relaxed),
+            clock_position_frames: dir.clock_position.load(Ordering::Relaxed),
+            clock_qpc_100ns: dir.clock_qpc.load(Ordering::Relaxed),
+            clock_drift_ppm: dir
+                .clock_drift_valid
                 .load(Ordering::Relaxed)
-                .then(|| self.clock_drift_ppm[index].load(Ordering::Relaxed)),
+                .then(|| dir.clock_drift_ppm.load(Ordering::Relaxed)),
         }
-    }
-
-    fn direction_callback_percentile(
-        &self,
-        index: usize,
-        numerator: u64,
-        denominator: u64,
-    ) -> Option<Duration> {
-        let samples = self.direction_callback_periods[index].load(Ordering::Relaxed);
-        percentile_buckets(
-            &self.direction_callback_jitter_buckets[index],
-            samples,
-            numerator,
-            denominator,
-        )
     }
 
     fn endpoint_percentile(&self, numerator: u64, denominator: u64) -> Option<Duration> {
         let samples = self.endpoint_samples.load(Ordering::Relaxed);
         percentile_buckets(&self.endpoint_buckets, samples, numerator, denominator)
-    }
-
-    fn direction_endpoint_percentile(
-        &self,
-        index: usize,
-        numerator: u64,
-        denominator: u64,
-    ) -> Option<Duration> {
-        let samples = self.direction_endpoint_samples[index].load(Ordering::Relaxed);
-        percentile_buckets(
-            &self.direction_endpoint_buckets[index],
-            samples,
-            numerator,
-            denominator,
-        )
     }
 
     fn percentile(&self, samples: u64, numerator: u64, denominator: u64) -> Option<Duration> {
@@ -946,6 +911,12 @@ impl AudioLatencyStats {
         }
         Some(Duration::from_nanos(u64::MAX))
     }
+}
+
+fn frames_to_nanos(frames: usize, sample_rate: u32) -> u64 {
+    ((frames as u128) * 1_000_000_000)
+        .div_ceil(u128::from(sample_rate))
+        .min(u128::from(u64::MAX)) as u64
 }
 
 fn nonzero_duration(nanos: u64) -> Option<Duration> {

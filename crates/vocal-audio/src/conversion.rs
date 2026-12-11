@@ -23,10 +23,26 @@ pub struct StreamingFormatConverter {
     input: AudioFormat,
     output: AudioFormat,
     max_input_frames: usize,
+    history_channels: usize,
     history: Vec<f32>,
     kernel: Vec<f32>,
     taps: usize,
-    position_numerator: u64,
+    phases: usize,
+    exact_phases: bool,
+    step_whole: usize,
+    step_frac: u64,
+    step_den: u64,
+    frame_cursor: usize,
+    frac_rem: u64,
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let rem = a % b;
+        a = b;
+        b = rem;
+    }
+    a.max(1)
 }
 
 impl StreamingFormatConverter {
@@ -50,34 +66,57 @@ impl StreamingFormatConverter {
                 "invalid converter block capacity".into(),
             ));
         }
-        let channels = usize::from(output.channels);
+        // When channel counts differ, `map_channels` mixes to mono and replicates
+        // into every output channel. Keep history single-channel so the FIR runs
+        // once per frame on contiguous samples and replicates on output write.
+        let history_channels = if input.channels == output.channels {
+            usize::from(output.channels)
+        } else {
+            1
+        };
         let taps = TAPS * input.sample_rate.div_ceil(output.sample_rate).max(1) as usize;
-        let mut history = allocate_samples((max_input_frames + taps) * channels)?;
-        history.truncate(taps * channels);
+        let mut history = allocate_samples((max_input_frames + taps) * history_channels)?;
+        history.truncate(taps * history_channels);
+
+        let g = gcd_u64(u64::from(input.sample_rate), u64::from(output.sample_rate));
+        let step_num = u64::from(input.sample_rate) / g;
+        let step_den = u64::from(output.sample_rate) / g;
+        let step_whole = (step_num / step_den) as usize;
+        let step_frac = step_num % step_den;
+        let exact_phases = step_den <= PHASES as u64;
+        let phases = if exact_phases {
+            step_den as usize
+        } else {
+            PHASES
+        };
+
         let mut kernel = Vec::new();
         if input.sample_rate != output.sample_rate {
-            kernel = allocate_samples(PHASES * taps)?;
+            kernel = allocate_samples(phases * taps)?;
             let cutoff =
                 (f64::from(output.sample_rate) / f64::from(input.sample_rate)).min(1.0) * 0.94;
-            for phase in 0..PHASES {
-                let fraction = phase as f64 / PHASES as f64;
+            let half_taps = (taps / 2) as f64;
+            let center_offset = (taps / 2 - 1) as f64;
+            for phase in 0..phases {
+                let fraction = phase as f64 / phases as f64;
                 let row = &mut kernel[phase * taps..(phase + 1) * taps];
                 let mut sum = 0.0;
                 for (tap, value) in row.iter_mut().enumerate() {
-                    let x = tap as f64 - (taps / 2 - 1) as f64 - fraction;
+                    let x = tap as f64 - center_offset - fraction;
                     let sinc = if x.abs() < 1e-12 {
                         cutoff
                     } else {
                         (PI * cutoff * x).sin() / (PI * x)
                     };
                     let window = 0.42
-                        + 0.5 * (PI * x / (taps / 2) as f64).cos()
-                        + 0.08 * (2.0 * PI * x / (taps / 2) as f64).cos();
+                        + 0.5 * (PI * x / half_taps).cos()
+                        + 0.08 * (2.0 * PI * x / half_taps).cos();
                     *value = (sinc * window) as f32;
                     sum += f64::from(*value);
                 }
+                let inv_sum = (1.0 / sum) as f32;
                 for value in row {
-                    *value /= sum as f32;
+                    *value *= inv_sum;
                 }
             }
         }
@@ -85,10 +124,17 @@ impl StreamingFormatConverter {
             input,
             output,
             max_input_frames,
+            history_channels,
             history,
             kernel,
             taps,
-            position_numerator: taps as u64 * u64::from(output.sample_rate),
+            phases,
+            exact_phases,
+            step_whole,
+            step_frac,
+            step_den,
+            frame_cursor: taps,
+            frac_rem: 0,
         })
     }
 
@@ -108,16 +154,27 @@ impl StreamingFormatConverter {
     }
 
     pub fn reset(&mut self) {
-        self.history
-            .resize(self.taps * usize::from(self.output.channels), 0.0);
+        self.history.resize(self.taps * self.history_channels, 0.0);
         self.history.fill(0.0);
-        self.position_numerator = self.taps as u64 * u64::from(self.output.sample_rate);
+        self.frame_cursor = self.taps;
+        self.frac_rem = 0;
     }
 
     /// Reuses caller storage. Capacity must be prepared before starting a worker.
     pub fn process(&mut self, samples: &[f32], output: &mut Vec<f32>) -> Result<(), AudioError> {
+        output.clear();
+        self.process_append(samples, output).map(|_| ())
+    }
+
+    /// Appends converted samples directly into preallocated caller storage
+    /// without clearing existing contents. Returns the number of appended samples.
+    pub fn process_append(
+        &mut self,
+        samples: &[f32],
+        output: &mut Vec<f32>,
+    ) -> Result<usize, AudioError> {
         let input_channels = usize::from(self.input.channels);
-        let channels = usize::from(self.output.channels);
+        let output_channels = usize::from(self.output.channels);
         if !samples.len().is_multiple_of(input_channels) {
             return Err(AudioError::PartialFrame);
         }
@@ -126,42 +183,83 @@ impl StreamingFormatConverter {
                 "converter input exceeds its prepared capacity".into(),
             ));
         }
-        if output.capacity() < self.output_capacity_samples() {
+        if output.capacity().saturating_sub(output.len()) < self.output_capacity_samples() {
             return Err(AudioError::InvalidConfig(
                 "converter output scratch was not preallocated".into(),
             ));
         }
-        output.clear();
+        let start_len = output.len();
         if self.kernel.is_empty() {
-            map_channels(samples, input_channels, channels, output);
-            return Ok(());
+            map_channels(samples, input_channels, output_channels, output);
+            return Ok(output.len() - start_len);
         }
-        map_channels(samples, input_channels, channels, &mut self.history);
-        let frames = self.history.len() / channels;
-        let denominator = u64::from(self.output.sample_rate);
-        while self.position_numerator < frames as u64 * denominator {
-            let center = (self.position_numerator / denominator) as usize - self.taps / 2;
-            let start = center - (self.taps / 2 - 1);
-            let phase =
-                ((self.position_numerator % denominator) * PHASES as u64 / denominator) as usize;
-            let weights = &self.kernel[phase * self.taps..(phase + 1) * self.taps];
-            for channel in 0..channels {
-                let mut value = 0.0;
-                for (tap, weight) in weights.iter().enumerate() {
-                    value += self.history[(start + tap) * channels + channel] * weight;
+        let history_channels = self.history_channels;
+        map_channels(samples, input_channels, history_channels, &mut self.history);
+        let frames = self.history.len() / history_channels;
+        let taps = self.taps;
+        let start_back = taps - 1;
+        while self.frame_cursor < frames {
+            let start = self.frame_cursor - start_back;
+            let phase = if self.exact_phases {
+                self.frac_rem as usize
+            } else {
+                ((self.frac_rem * self.phases as u64) / self.step_den) as usize
+            };
+            let weights = &self.kernel[phase * taps..(phase + 1) * taps];
+            match history_channels {
+                1 => {
+                    let slice = &self.history[start..start + taps];
+                    let mut value = 0.0_f32;
+                    for (&sample, &weight) in slice.iter().zip(weights) {
+                        value += sample * weight;
+                    }
+                    if output_channels == 1 {
+                        output.push(value);
+                    } else {
+                        output.extend(std::iter::repeat_n(value, output_channels));
+                    }
                 }
-                output.push(value);
+                2 => {
+                    let slice = &self.history[start * 2..(start + taps) * 2];
+                    let mut left = 0.0_f32;
+                    let mut right = 0.0_f32;
+                    for (&[p0, p1], &weight) in slice.as_chunks::<2>().0.iter().zip(weights) {
+                        left += p0 * weight;
+                        right += p1 * weight;
+                    }
+                    output.push(left);
+                    output.push(right);
+                }
+                _ => {
+                    let slice =
+                        &self.history[start * history_channels..(start + taps) * history_channels];
+                    let base = output.len();
+                    output.resize(base + history_channels, 0.0);
+                    let out_frame = &mut output[base..base + history_channels];
+                    for (frame, &weight) in slice.chunks_exact(history_channels).zip(weights) {
+                        for (dst, &src) in out_frame.iter_mut().zip(frame) {
+                            *dst += src * weight;
+                        }
+                    }
+                }
             }
-            self.position_numerator += u64::from(self.input.sample_rate);
+            self.frame_cursor += self.step_whole;
+            self.frac_rem += self.step_frac;
+            if self.frac_rem >= self.step_den {
+                self.frac_rem -= self.step_den;
+                self.frame_cursor += 1;
+            }
         }
-        let remove = (self.position_numerator / denominator) as usize;
-        let remove = remove
-            .saturating_sub(self.taps)
-            .min(frames.saturating_sub(self.taps));
-        self.history.copy_within(remove * channels.., 0);
-        self.history.truncate((frames - remove) * channels);
-        self.position_numerator -= remove as u64 * denominator;
-        Ok(())
+        let remove = self
+            .frame_cursor
+            .saturating_sub(taps)
+            .min(frames.saturating_sub(taps));
+        if remove > 0 {
+            self.history.copy_within(remove * history_channels.., 0);
+            self.history.truncate((frames - remove) * history_channels);
+            self.frame_cursor -= remove;
+        }
+        Ok(output.len() - start_len)
     }
 }
 
@@ -173,9 +271,25 @@ fn map_channels(
 ) {
     if input_channels == output_channels {
         output.extend_from_slice(input);
+    } else if input_channels == 1 {
+        for &sample in input {
+            output.extend(std::iter::repeat_n(sample, output_channels));
+        }
+    } else if output_channels == 1 {
+        let inv = 1.0 / input_channels as f32;
+        if input_channels == 2 {
+            for &[l, r] in input.as_chunks::<2>().0 {
+                output.push((l + r) * 0.5);
+            }
+        } else {
+            for frame in input.chunks_exact(input_channels) {
+                output.push(frame.iter().sum::<f32>() * inv);
+            }
+        }
     } else {
+        let inv = 1.0 / input_channels as f32;
         for frame in input.chunks_exact(input_channels) {
-            let mono = frame.iter().sum::<f32>() / input_channels as f32;
+            let mono = frame.iter().sum::<f32>() * inv;
             output.extend(std::iter::repeat_n(mono, output_channels));
         }
     }
@@ -192,8 +306,6 @@ pub struct DuplexWorkerAdapter {
     logical_output_converter: Option<StreamingFormatConverter>,
     logical_output_scratch: Vec<f32>,
     logical_output_format: AudioFormat,
-    input_scratch: Vec<f32>,
-    output_scratch: Vec<f32>,
     batch_samples: usize,
     input_batch: Vec<f32>,
     input_timestamp: AudioTimestamp,
@@ -258,8 +370,6 @@ impl DuplexWorkerAdapter {
             });
         let output_converter =
             StreamingFormatConverter::new(logical_output_format, render.format, output_frames)?;
-        let input_scratch = allocate_samples(input_converter.output_capacity_samples())?;
-        let output_scratch = allocate_samples(output_converter.output_capacity_samples())?;
         let batch_samples = batch_frames
             .checked_mul(usize::from(processing.channels))
             .ok_or_else(|| AudioError::InvalidConfig("batch size overflows usize".into()))?;
@@ -286,8 +396,6 @@ impl DuplexWorkerAdapter {
             processing,
             input_converter,
             output_converter,
-            input_scratch,
-            output_scratch,
             logical_output_converter,
             logical_output_scratch,
             logical_output_format,
@@ -385,14 +493,6 @@ impl DuplexWorkerAdapter {
                 (target / usize::from(self.processing.channels)) as f64
                     / f64::from(self.processing.sample_rate),
             ));
-        if let Some(converter) = &mut self.logical_output_converter {
-            converter.process(&converted, &mut self.logical_output_scratch)?;
-            self.output_converter
-                .process(&self.logical_output_scratch, &mut self.output_scratch)?;
-        } else {
-            self.output_converter
-                .process(&converted, &mut self.output_scratch)?;
-        }
         if self.render_offset > 0 {
             self.pending_render.copy_within(self.render_offset.., 0);
             self.pending_render
@@ -402,7 +502,14 @@ impl DuplexWorkerAdapter {
         if self.pending_render.is_empty() {
             self.render_timestamp = batch_timestamp;
         }
-        self.pending_render.extend_from_slice(&self.output_scratch);
+        if let Some(converter) = &mut self.logical_output_converter {
+            converter.process(&converted, &mut self.logical_output_scratch)?;
+            self.output_converter
+                .process_append(&self.logical_output_scratch, &mut self.pending_render)?;
+        } else {
+            self.output_converter
+                .process_append(&converted, &mut self.pending_render)?;
+        }
         let remaining = schedule
             .timeout
             .map(|timeout| timeout.saturating_sub(started.elapsed()));
@@ -446,17 +553,17 @@ impl DuplexWorkerAdapter {
             self.discontinuity = true;
         }
         self.last_sequence = Some(sequence);
+        let before = self.input_batch.len();
         self.input_converter
-            .process(input.samples(), &mut self.input_scratch)?;
+            .process_append(input.samples(), &mut self.input_batch)?;
         let input_frames = input.samples().len() / usize::from(self.capture.format.channels);
         drop(input);
-        if self.input_scratch.is_empty() {
+        if self.input_batch.len() == before {
             return Ok(input_frames);
         }
-        if self.input_batch.is_empty() {
+        if before == 0 {
             self.input_timestamp = timestamp;
         }
-        self.input_batch.extend_from_slice(&self.input_scratch);
         Ok(input_frames)
     }
 

@@ -217,11 +217,11 @@ fn build_duplex_formats_inner(
     state.set(StreamLifecycle::Starting);
     let callback_state = Arc::clone(&state);
     let callback_error = Arc::new(move |error: cpal::Error| {
-        let message = error.to_string();
-        let first =
-            callback_state.record_fault(crate::AudioFaultKind::Unknown, None, message.clone());
-        if first {
-            logging::fault("cpal", crate::AudioFaultKind::Unknown, None, &message);
+        if let Some(fault) =
+            callback_state
+                .record_fault_lazy(crate::AudioFaultKind::Unknown, None, || error.to_string())
+        {
+            logging::fault("cpal", crate::AudioFaultKind::Unknown, None, &fault.message);
         }
         error_handler(error);
     });

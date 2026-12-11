@@ -513,17 +513,19 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
         },
         speaker_id,
     };
+    // Query current status before checking the config cache so a session in
+    // Error state can retry the same configuration when the user updates settings.
+    let mut pre_status = VfSessionStatus::default();
+    let in_error = unsafe { (api.session_get_status)(instance.session, &mut pre_status) }
+        == VfStatus::Ok
+        && pre_status.state == crate::vf_abi::VfSessionState::Error as i32;
+
     let needs_configure = {
-        let mut last = instance
+        let last = instance
             .last_engine_config
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if last.as_ref() == Some(&engine_key) {
-            false
-        } else {
-            *last = Some(engine_key.clone());
-            true
-        }
+        in_error || last.as_ref() != Some(&engine_key)
     };
     if needs_configure {
         let payload = json!({
@@ -537,16 +539,26 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
             "bypass": bypass,
         });
         if let Ok(c_json) = CString::new(payload.to_string()) {
-            let _ = unsafe { (api.session_configure_async)(instance.session, c_json.as_ptr()) };
+            let rc = unsafe { (api.session_configure_async)(instance.session, c_json.as_ptr()) };
+            if rc == VfStatus::Ok {
+                let mut last = instance
+                    .last_engine_config
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *last = Some(engine_key);
+            }
         }
     }
 
-    // Refresh cached nominal latency for optional timestamp compensation.
+    // Refresh cached nominal latency for optional timestamp compensation,
+    // resetting to 0 when idle or passthrough.
     let mut status = VfSessionStatus::default();
-    if unsafe { (api.session_get_status)(instance.session, &mut status) } == VfStatus::Ok
-        && status.nominal_latency_ms > 0.0
-    {
-        let ns = (status.nominal_latency_ms * 1_000_000.0).round() as u64;
+    if unsafe { (api.session_get_status)(instance.session, &mut status) } == VfStatus::Ok {
+        let ns = if status.nominal_latency_ms > 0.0 {
+            (status.nominal_latency_ms * 1_000_000.0).round() as u64
+        } else {
+            0
+        };
         instance.nominal_latency_ns.store(ns, Ordering::Release);
     }
 }
@@ -642,10 +654,12 @@ fn format_status_banner(data: *mut c_void) -> String {
     let Ok(parsed) = serde_json::from_str::<StatusJsonLite>(&raw) else {
         return raw;
     };
-    if parsed.nominal_latency_ms > 0.0 {
-        let ns = (parsed.nominal_latency_ms * 1_000_000.0).round() as u64;
-        instance.nominal_latency_ns.store(ns, Ordering::Release);
-    }
+    let ns = if parsed.nominal_latency_ms > 0.0 {
+        (parsed.nominal_latency_ms * 1_000_000.0).round() as u64
+    } else {
+        0
+    };
+    instance.nominal_latency_ns.store(ns, Ordering::Release);
 
     let mut lines = Vec::new();
     match parsed.state.as_str() {

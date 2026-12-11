@@ -135,26 +135,29 @@ pub(super) fn probe(
     std::thread::Builder::new()
         .name("vocal-endpoint-probe".into())
         .spawn(move || {
+            struct ComGuard;
+            impl Drop for ComGuard {
+                fn drop(&mut self) {
+                    unsafe { CoUninitialize() };
+                }
+            }
             unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
                 .ok()
                 .map_err(|e| WasapiInitError::windows("Initialize endpoint probe COM", e))?;
-            let result = (|| {
-                let enumerator: IMMDeviceEnumerator =
-                    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-                        .map_err(|e| WasapiInitError::windows("Create MMDeviceEnumerator", e))?;
-                let (capture, capture_id) =
-                    probe_one(&enumerator, eCapture, capture_id.as_deref(), reference)?;
-                let (render, render_id) =
-                    probe_one(&enumerator, eRender, render_id.as_deref(), reference)?;
-                Ok(EndpointPair {
-                    capture,
-                    render,
-                    capture_id,
-                    render_id,
-                })
-            })();
-            unsafe { CoUninitialize() };
-            result
+            let _com_guard = ComGuard;
+            let enumerator: IMMDeviceEnumerator =
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+                    .map_err(|e| WasapiInitError::windows("Create MMDeviceEnumerator", e))?;
+            let (capture, capture_id) =
+                probe_one(&enumerator, eCapture, capture_id.as_deref(), reference)?;
+            let (render, render_id) =
+                probe_one(&enumerator, eRender, render_id.as_deref(), reference)?;
+            Ok(EndpointPair {
+                capture,
+                render,
+                capture_id,
+                render_id,
+            })
         })
         .map_err(|e| WasapiInitError::from(format!("cannot spawn endpoint probe: {e}")))?
         .join()

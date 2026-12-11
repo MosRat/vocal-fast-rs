@@ -246,10 +246,12 @@ impl NativeWasapiStream {
     }
 
     pub(crate) fn shutdown(&mut self) {
-        if matches!(
-            self.state.lifecycle(),
-            StreamLifecycle::Created | StreamLifecycle::Stopped
-        ) {
+        if self.joins.is_none()
+            || matches!(
+                self.state.lifecycle(),
+                StreamLifecycle::Created | StreamLifecycle::Stopped
+            )
+        {
             return;
         }
         self.state.begin_shutdown();
@@ -681,6 +683,13 @@ fn run_capture(
                 record_error(&errors, error.to_string());
                 break 'capture_loop;
             }
+            if frames == 0 {
+                // AUDCLNT_S_BUFFER_EMPTY returns S_OK with frames == 0 and a
+                // null data pointer; release and stop draining immediately so
+                // we never form a slice from a null pointer.
+                let _ = unsafe { capture.ReleaseBuffer(0) };
+                break;
+            }
             let sample_count = frames as usize * config.format.channels as usize;
             if sample_count > silence.len() {
                 let _ = unsafe { capture.ReleaseBuffer(frames) };
@@ -690,6 +699,7 @@ fn run_capture(
                 );
                 break 'capture_loop;
             }
+            let is_silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null();
             let timestamp =
                 packet_timestamp(clock.as_ref(), latency.as_deref(), flags, qpc_position);
             if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
@@ -701,7 +711,7 @@ fn run_capture(
             {
                 match input.try_acquire() {
                     Ok(mut lease) => {
-                        if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                        if is_silent {
                             lease.samples_mut().fill(0.0);
                         } else {
                             let source =
@@ -739,7 +749,7 @@ fn run_capture(
                 }
                 continue;
             }
-            let read_result = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+            let read_result = if is_silent {
                 assembler.push_at(&silence[..sample_count], &mut input, timestamp)
             } else {
                 let samples = unsafe { slice::from_raw_parts(data.cast::<f32>(), sample_count) };

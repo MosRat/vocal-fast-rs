@@ -563,6 +563,15 @@ impl DuplexWorkerAdapter {
         }
         if before == 0 {
             self.input_timestamp = timestamp;
+        } else if timestamp.is_set() {
+            // Re-anchor the batch timestamp to the latest capture block minus
+            // the buffered prefix duration so non-integer resampling ratios
+            // cannot accumulate unbounded timestamp drift across long sessions.
+            let prefix_frames = before / usize::from(self.processing.channels).max(1);
+            let prefix_duration = std::time::Duration::from_secs_f64(
+                prefix_frames as f64 / f64::from(self.processing.sample_rate.max(1)),
+            );
+            self.input_timestamp = timestamp.earlier_by(prefix_duration);
         }
         Ok(input_frames)
     }

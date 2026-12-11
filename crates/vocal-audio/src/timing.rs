@@ -687,21 +687,15 @@ impl AudioLatencyStats {
             && qpc_100ns - anchor_qpc >= 10_000_000
             && position_frames >= anchor_position
         {
-            let frames = u128::from(position_frames - anchor_position);
-            let elapsed_100ns = u128::from(qpc_100ns - anchor_qpc);
-            let expected_frames = elapsed_100ns
-                .saturating_mul(u128::from(sample_rate))
-                .checked_div(10_000_000)
-                .unwrap_or(0);
-            if expected_frames > 0 {
-                let ppm = (i128::try_from(frames).unwrap_or(i128::MAX)
-                    - i128::try_from(expected_frames).unwrap_or(i128::MAX))
-                .saturating_mul(1_000_000)
-                .checked_div(i128::try_from(expected_frames).unwrap_or(i128::MAX))
-                .unwrap_or(0)
-                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-                dir.clock_drift_ppm.store(ppm, Ordering::Relaxed);
-                dir.clock_drift_valid.store(true, Ordering::Relaxed);
+            let frames = (position_frames - anchor_position) as f64;
+            let elapsed_100ns = (qpc_100ns - anchor_qpc) as f64;
+            let expected_frames = elapsed_100ns * f64::from(sample_rate) / 10_000_000.0;
+            if expected_frames > 0.0 {
+                let ppm = ((frames - expected_frames) * 1_000_000.0 / expected_frames).round();
+                if ppm.is_finite() && ppm.abs() <= 2_000.0 {
+                    dir.clock_drift_ppm.store(ppm as i64, Ordering::Relaxed);
+                    dir.clock_drift_valid.store(true, Ordering::Release);
+                }
             }
             dir.clock_anchor_position
                 .store(position_frames, Ordering::Relaxed);
@@ -865,7 +859,7 @@ impl AudioLatencyStats {
             clock_qpc_100ns: dir.clock_qpc.load(Ordering::Relaxed),
             clock_drift_ppm: dir
                 .clock_drift_valid
-                .load(Ordering::Relaxed)
+                .load(Ordering::Acquire)
                 .then(|| dir.clock_drift_ppm.load(Ordering::Relaxed)),
         }
     }

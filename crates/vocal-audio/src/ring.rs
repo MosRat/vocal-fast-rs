@@ -639,6 +639,12 @@ impl AudioConsumer {
         self.primed
     }
 
+    /// Re-arm the prefill cushion after a discontinuity or bypass exit so
+    /// playback waits for the configured margin before resuming.
+    pub fn reset_priming(&mut self) {
+        self.primed = self.inner.prefill_blocks == 0;
+    }
+
     pub fn config(&self) -> StreamConfig {
         self.config
     }

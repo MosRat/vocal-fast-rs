@@ -72,21 +72,16 @@ impl DeviceClockEstimator {
             && qpc_100ns - self.anchor_qpc >= 10_000_000
             && position >= self.anchor_position
         {
-            let elapsed_100ns = u128::from(qpc_100ns - self.anchor_qpc);
-            let expected = elapsed_100ns
-                .saturating_mul(u128::from(sample_rate))
-                .checked_div(10_000_000)
-                .unwrap_or(0);
-            if expected > 0 {
-                let actual = u128::from(position - self.anchor_position);
-                self.drift_ppm = Some(
-                    (i128::try_from(actual).unwrap_or(i128::MAX)
-                        - i128::try_from(expected).unwrap_or(i128::MAX))
-                    .saturating_mul(1_000_000)
-                    .checked_div(i128::try_from(expected).unwrap_or(i128::MAX))
-                    .unwrap_or(0)
-                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
-                );
+            let elapsed_100ns = (qpc_100ns - self.anchor_qpc) as f64;
+            let expected = elapsed_100ns * f64::from(sample_rate) / 10_000_000.0;
+            if expected > 0.0 {
+                let actual = (position - self.anchor_position) as f64;
+                let ppm = ((actual - expected) * 1_000_000.0 / expected).round();
+                // Reject outlier driver/sleep jumps (>2000 ppm) by re-anchoring
+                // without polluting the drift estimate.
+                if ppm.is_finite() && ppm.abs() <= 2_000.0 {
+                    self.drift_ppm = Some(ppm as i64);
+                }
             }
             self.anchor_position = position;
             self.anchor_qpc = qpc_100ns;
@@ -148,10 +143,15 @@ impl AudioDriftController {
         } else if queued_blocks < self.target_queue_blocks && queued_blocks > 0 {
             self.phase_frames -= f64::from(self.sample_rate) * elapsed * 0.0001;
         }
-        if self.phase_frames >= 1.0 {
+        // Bound accumulated slip debt so transient stalls never trigger a long
+        // burst of frame drops/duplications.
+        self.phase_frames = self.phase_frames.clamp(-2.0, 2.0);
+        if self.phase_frames >= 1.0 && queued_blocks > 0 {
             self.phase_frames -= 1.0;
             FrameSlip::Drop
-        } else if self.phase_frames <= -1.0 {
+        } else if self.phase_frames <= -1.0
+            && queued_blocks <= self.target_queue_blocks.saturating_add(2)
+        {
             self.phase_frames += 1.0;
             FrameSlip::Duplicate
         } else {

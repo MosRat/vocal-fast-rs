@@ -264,7 +264,7 @@ fn build_duplex_formats_inner(
                     let offset = Duration::from_secs_f64(
                         offset_frames as f64 / f64::from(config.format.sample_rate),
                     );
-                    clock.now().earlier_by(age.saturating_sub(offset))
+                    clock.now().earlier_by(age).later_by(offset)
                 })
                 .unwrap_or(AudioTimestamp::ZERO);
             let _ = assembler.push_at(data, &mut input_producer, timestamp);

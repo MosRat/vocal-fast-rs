@@ -1,5 +1,5 @@
 //! Stable device controls keep matching compatible with captured CUDA graphs.
-use crate::{CudaBuffer, CudaStream, NativeBuildError, ffi};
+use crate::{CudaBuffer, CudaStream, NativeBuildError, PinnedHostRing, ffi};
 use std::ptr;
 use vocal_types::{AutoPitchConfig, pitch_calibration_frames};
 
@@ -7,35 +7,43 @@ pub(crate) struct DevicePitchMatcher {
     pub scaled: CudaBuffer,
     scratch: CudaBuffer,
     controls: CudaBuffer,
+    controls_host_ring: PinnedHostRing,
     state: CudaBuffer,
     last: (f32, AutoPitchConfig),
 }
 
 impl DevicePitchMatcher {
-    pub fn new(max_frames: usize) -> Result<Self, NativeBuildError> {
+    pub fn new(max_frames: usize, stream: &CudaStream) -> Result<Self, NativeBuildError> {
         let bytes = max_frames
             .checked_mul(4)
             .filter(|&n| n > 0)
             .ok_or_else(|| NativeBuildError::Argument("pitch buffer capacity overflow".into()))?;
         let controls = CudaBuffer::new(12)?;
+        let mut controls_host_ring = PinnedHostRing::new(2, 12)?;
         // Low-level pipeline diagnostics preserve raw F0 by default. Engine
         // adapters explicitly install the shared, enabled-by-default policy.
         let policy = AutoPitchConfig::disabled();
-        controls.upload_f32(&[0., policy.target_hz, 0.])?;
+        controls_host_ring.upload_f32(&controls, &[0., policy.target_hz, 0.], stream)?;
         let state = CudaBuffer::new(8)?;
-        state.zero()?;
+        state.zero_async(stream)?;
         Ok(Self {
             scaled: CudaBuffer::new(bytes)?,
             scratch: CudaBuffer::new(bytes)?,
             controls,
+            controls_host_ring,
             state,
             last: (0., policy),
         })
     }
-    pub fn reset(&self) -> Result<(), NativeBuildError> {
-        self.state.zero()
+    pub fn reset(&self, stream: &CudaStream) -> Result<(), NativeBuildError> {
+        self.state.zero_async(stream)
     }
-    pub fn set(&mut self, manual: f32, policy: AutoPitchConfig) -> Result<(), NativeBuildError> {
+    pub fn set(
+        &mut self,
+        manual: f32,
+        policy: AutoPitchConfig,
+        stream: &CudaStream,
+    ) -> Result<(), NativeBuildError> {
         policy
             .validate()
             .map_err(|e| NativeBuildError::Argument(e.to_string()))?;
@@ -46,10 +54,13 @@ impl DevicePitchMatcher {
         }
         if self.last != (manual, policy) {
             if self.last.1 != policy {
-                self.reset()?;
+                self.reset(stream)?;
             }
-            self.controls
-                .upload_f32(&[f32::from(policy.enabled), policy.target_hz, manual])?;
+            self.controls_host_ring.upload_f32(
+                &self.controls,
+                &[f32::from(policy.enabled), policy.target_hz, manual],
+                stream,
+            )?;
             self.last = (manual, policy);
         }
         Ok(())
@@ -112,10 +123,12 @@ mod tests {
     fn graph_replay_tracks_controls_without_modifying_raw_or_repeating_shift() {
         let stream = CudaStream::new().unwrap();
         for n in [6, 7, 281, 282, 2201, 8193] {
-            let mut matcher = DevicePitchMatcher::new(n).unwrap();
+            let mut matcher = DevicePitchMatcher::new(n, &stream).unwrap();
             let raw = CudaBuffer::new(n * 4).unwrap();
             raw.upload_f32(&vec![0.; n]).unwrap();
-            matcher.set(0., AutoPitchConfig::default()).unwrap();
+            matcher
+                .set(0., AutoPitchConfig::default(), &stream)
+                .unwrap();
             let capture = stream.begin_capture().unwrap();
             matcher.enqueue(&raw, 0, n, true, &stream).unwrap();
             let graph = capture.finish().unwrap();
@@ -139,7 +152,7 @@ mod tests {
                 values[n / 2] = 0.;
                 values[n - 1] = 0.;
                 raw.upload_f32(&values).unwrap();
-                matcher.set(manual, policy).unwrap();
+                matcher.set(manual, policy, &stream).unwrap();
                 graph.launch(&stream).unwrap();
                 stream.synchronize().unwrap();
                 let expected = cpu.resolve(&values, policy, manual, true);
@@ -154,9 +167,11 @@ mod tests {
                 raw.download_f32(&mut actual).unwrap();
                 assert_eq!(actual, values);
             }
-            matcher.reset().unwrap();
+            matcher.reset(&stream).unwrap();
             cpu.reset();
-            matcher.set(0., AutoPitchConfig::default()).unwrap();
+            matcher
+                .set(0., AutoPitchConfig::default(), &stream)
+                .unwrap();
             let values = (0..n)
                 .map(|i| {
                     if i % 3 == 0 {
@@ -181,7 +196,7 @@ mod tests {
             if n == 281 {
                 let begin = crate::timing::CudaEvent::new().unwrap();
                 let end = crate::timing::CudaEvent::new().unwrap();
-                matcher.reset().unwrap();
+                matcher.reset(&stream).unwrap();
                 begin.record(&stream).unwrap();
                 matcher.enqueue(&raw, 0, n, true, &stream).unwrap();
                 end.record(&stream).unwrap();

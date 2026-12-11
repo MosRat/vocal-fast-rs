@@ -28,7 +28,7 @@ template<class F> int guarded(char** error, F&& f) noexcept {
     catch (std::exception const& e) {
         if (error) *error=make_error(e.what());
         return 1;
-    } catch (...) { return 2; }
+    } catch (...) { if (error) *error = make_error("unknown native C++ exception"); return 2; }
 }
 // Keep this ABI object layout identical to the legacy shim's opaque Build
 // handle.  The graph builder owns the host memory until vocal_trt_build_free.
@@ -189,7 +189,7 @@ inline uint16_t float_to_half_bits(float value) noexcept {
     uint32_t exponent = (bits >> 23) & 0xffU;
     uint32_t mantissa = bits & 0x7fffffU;
     if (exponent == 0xffU) {
-        uint16_t payload = static_cast<uint16_t>(mantissa >> 13);
+        if (mantissa == 0U) return static_cast<uint16_t>(sign | 0x7c00U); uint16_t payload = static_cast<uint16_t>(mantissa >> 13);
         return static_cast<uint16_t>(sign | 0x7c00U | (payload ? payload : 1U));
     }
     int32_t e = static_cast<int32_t>(exponent) - 127 + 15;

@@ -73,10 +73,13 @@ impl RvcTrtPipeline {
                         "missing cuFFT frontend plan for {rmvpe_samples} samples"
                     ))
                 })?;
+            let magnitude = self.bindings.rmvpe_magnitude.as_ref().ok_or_else(|| {
+                NativeBuildError::Argument("missing external STFT magnitude buffer".into())
+            })?;
             frontend.enqueue(
                 rmvpe_waveform,
                 rmvpe_samples * std::mem::size_of::<f32>(),
-                &self.bindings.rmvpe_magnitude,
+                magnitude,
                 rmvpe_stream,
             )?;
         }

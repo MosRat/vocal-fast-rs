@@ -907,6 +907,14 @@ impl PinnedHostBuffer {
                 "pinned host allocation returned null handle".into(),
             ))
         } else {
+            // Zero-initialize once at allocation time so forming `&mut [f32]`
+            // over pinned memory in `upload_f32_with` is always sound.
+            unsafe {
+                let ptr = ffi::vocal_cuda_host_ptr(raw) as *mut u8;
+                if !ptr.is_null() {
+                    std::ptr::write_bytes(ptr, 0, bytes);
+                }
+            }
             Ok(Self { raw, bytes })
         }
     }
@@ -1165,6 +1173,21 @@ impl CudaBuffer {
             Err(NativeBuildError::Api(ffi::native_message(
                 error,
                 "cuda memset failed",
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn zero_async(&self, stream: &CudaStream) -> Result<(), NativeBuildError> {
+        let mut error = ptr::null_mut();
+        let code = unsafe {
+            ffi::vocal_cuda_memset_async(self.raw, 0, self.bytes, stream.handle.0, &mut error)
+        };
+        if code != 0 {
+            Err(NativeBuildError::Api(ffi::native_message(
+                error,
+                "cuda memset async failed",
             )))
         } else {
             Ok(())

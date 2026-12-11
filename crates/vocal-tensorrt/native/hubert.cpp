@@ -373,9 +373,11 @@ extern "C" int vocal_trt_build_hubert(
         features->setName("features");
         network->markOutput(*features);
         require(config->addOptimizationProfile(profile) >= 0, "HuBERT add profile");
-        auto* serialized = builder->buildSerializedNetwork(*network, *config);
-        require(serialized, "build HuBERT native graph failed");
-        *out = new Build{serialized};
+        std::unique_ptr<IHostMemory> serialized(builder->buildSerializedNetwork(*network, *config));
+        require(bool(serialized), "build HuBERT native graph failed");
+        auto build = std::make_unique<Build>(Build{serialized.get()});
+        serialized.release();
+        *out = build.release();
     });
 }
 }

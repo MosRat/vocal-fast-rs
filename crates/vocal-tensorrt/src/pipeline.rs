@@ -308,7 +308,7 @@ impl RvcTrtPipeline {
         manual: f32,
         policy: vocal_types::AutoPitchConfig,
     ) -> Result<(), NativeBuildError> {
-        self.pitch_matcher.set(manual, policy)
+        self.pitch_matcher.set(manual, policy, &self.streams.main)
     }
 
     /// Enable intermediate downloads for parity/debug reports. Keep this off
@@ -321,9 +321,9 @@ impl RvcTrtPipeline {
     /// reset performed by the reference realtime workers after a device/model
     /// change and prevents stale pitch context crossing sessions.
     pub fn reset_streaming_state(&mut self) -> Result<(), NativeBuildError> {
-        self.pitch_matcher.reset()?;
-        self.rolling_f0.cache.zero()?;
-        self.rolling_f0.scratch.zero()?;
+        self.pitch_matcher.reset(&self.streams.main)?;
+        self.rolling_f0.cache.zero_async(&self.streams.main)?;
+        self.rolling_f0.scratch.zero_async(&self.streams.main)?;
         self.rolling_f0.initialized = false;
         self.synthesis.last_sid = None;
         self.synthesis.last_p_len = None;

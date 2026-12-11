@@ -1,42 +1,51 @@
 //! Preserve raw content on device for RVC's unvoiced feature protection.
 use std::ptr;
 
-use crate::{CudaBuffer, CudaStream, NativeBuildError, ffi};
+use crate::{CudaBuffer, CudaStream, NativeBuildError, PinnedHostRing, ffi};
 
 pub(crate) struct RetrievalProtection {
     raw: CudaBuffer,
     width: usize,
     amount: CudaBuffer,
+    amount_host_ring: PinnedHostRing,
     last_amount: f32,
 }
 
 impl RetrievalProtection {
-    pub fn new(max_hubert_frames: usize, width: usize) -> Result<Self, NativeBuildError> {
+    pub fn new(
+        max_hubert_frames: usize,
+        width: usize,
+        stream: &CudaStream,
+    ) -> Result<Self, NativeBuildError> {
         let bytes = max_hubert_frames
             .checked_mul(width)
             .and_then(|n| n.checked_mul(4))
             .filter(|n| *n > 0)
             .ok_or_else(|| NativeBuildError::Argument("protection allocation overflow".into()))?;
         let amount = CudaBuffer::new(4)?;
-        amount.upload_f32(&[0.33])?;
+        let mut amount_host_ring = PinnedHostRing::new(2, 4)?;
+        amount_host_ring.upload_f32(&amount, &[0.33], stream)?;
         Ok(Self {
             raw: CudaBuffer::new(bytes)?,
             width,
             amount,
+            amount_host_ring,
             last_amount: 0.33,
         })
     }
 
-    pub fn set_amount(&mut self, value: f32) -> Result<(), NativeBuildError> {
+    pub fn set_amount(&mut self, value: f32, stream: &CudaStream) -> Result<(), NativeBuildError> {
         if !value.is_finite() || !(0.0..=1.0).contains(&value) {
             return Err(NativeBuildError::Argument(
                 "protect must be finite and in [0,1]".into(),
             ));
         }
-        // The graph reads a stable device scalar. Avoid a synchronous upload
-        // on every audio block; update the remembered value only on success.
+        // The graph reads a stable device scalar. Avoid redundant uploads on
+        // every audio block, and enqueue asynchronously on the pipeline's
+        // non-blocking stream to avoid stream-0 data races or stalls.
         if value != self.last_amount {
-            self.amount.upload_f32(&[value])?;
+            self.amount_host_ring
+                .upload_f32(&self.amount, &[value], stream)?;
             self.last_amount = value;
         }
         Ok(())
@@ -117,7 +126,7 @@ mod tests {
         f0.upload_f32(&[0., 100., 0., 100., 0.]).unwrap();
         let ratio = CudaBuffer::new(4).unwrap();
         ratio.upload_f32(&[0.5]).unwrap();
-        let mut protection = RetrievalProtection::new(2, 3).unwrap();
+        let mut protection = RetrievalProtection::new(2, 3, &stream).unwrap();
         protection.save_raw(&raw, 2, &stream).unwrap();
         protection
             .apply(&features, &f0, &ratio, 5, 2, &stream)
@@ -156,20 +165,20 @@ mod tests {
         // Amount is device data, so disabling/re-enabling protection does not
         // require recapturing the graph or replacing any buffer address.
         features.upload_f32(&[10.; 15]).unwrap();
-        protection.set_amount(0.5).unwrap();
+        protection.set_amount(0.5, &stream).unwrap();
         graph.launch(&stream).unwrap();
         stream.synchronize().unwrap();
         features.download_f32(&mut actual).unwrap();
         assert_eq!(actual, vec![10.; 15]);
-        assert!(protection.set_amount(f32::NAN).is_err());
-        protection.set_amount(0.).unwrap();
+        assert!(protection.set_amount(f32::NAN, &stream).is_err());
+        protection.set_amount(0., &stream).unwrap();
         graph.launch(&stream).unwrap();
         stream.synchronize().unwrap();
         features.download_f32(&mut actual).unwrap();
         assert_eq!(&actual[..3], &[1., 2., 3.]);
         for amount in [0.33, 0.5, 1.0, 0.0, 0.33] {
             features.upload_f32(&[10.; 15]).unwrap();
-            protection.set_amount(amount).unwrap();
+            protection.set_amount(amount, &stream).unwrap();
             graph.launch(&stream).unwrap();
             stream.synchronize().unwrap();
             features.download_f32(&mut actual).unwrap();

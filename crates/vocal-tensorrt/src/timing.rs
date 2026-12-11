@@ -15,6 +15,12 @@ impl CudaEvent {
         check(rc, err)?;
         Ok(Self(raw))
     }
+    pub fn new_no_timing() -> Result<Self, NativeBuildError> {
+        let (mut raw, mut err) = (ptr::null_mut(), ptr::null_mut());
+        let rc = unsafe { ffi::vocal_cuda_event_create_no_timing(&mut raw, &mut err) };
+        check(rc, err)?;
+        Ok(Self(raw))
+    }
     pub(crate) fn raw(&self) -> *mut c_void {
         self.0
     }

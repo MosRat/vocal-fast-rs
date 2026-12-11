@@ -74,9 +74,11 @@ extern "C" int vocal_trt_build_rvc_frontend(
         auto pitch = g.cast(g.unary(coarse,UnaryOperation::kROUND),DataType::kINT32);
         g.mark(feats,"feats"); g.mark(pitchf,"pitchf"); g.mark(pitch,"pitch");
         require(bc->addOptimizationProfile(profile)>=0,"add frontend profile");
-        auto mem = b->buildSerializedNetwork(*n,*bc);
-        require(mem,"build frontend failed");
-        *out=new Build{mem};
+        std::unique_ptr<IHostMemory> mem(b->buildSerializedNetwork(*n,*bc));
+        require(bool(mem),"build frontend failed");
+        auto build = std::make_unique<Build>(Build{mem.get()});
+        mem.release();
+        *out = build.release();
     });
 }
 }

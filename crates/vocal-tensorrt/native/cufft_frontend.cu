@@ -40,18 +40,26 @@ __global__ void gather_window(
     frames[linear] = waveform[source] * window[offset];
 }
 
+constexpr int kTile = 32;
+
 __global__ void magnitude_kernel(
     cufftComplex const* spectrum, float* magnitude, int frame_count) {
-    auto linear = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    auto total = frame_count * kBins;
-    if (linear >= total) return;
-    // cuFFT stores one contiguous [frame, bin] row per batch.  Emit the
-    // transposed [bin, frame] matrix expected by the mel GEMM directly, so
-    // TensorRT does not need a separate global-memory transpose.
-    int bin = linear / frame_count;
-    int frame = linear - bin * frame_count;
-    auto value = spectrum[frame * kBins + bin];
-    magnitude[bin * frame_count + frame] = sqrtf(value.x * value.x + value.y * value.y);
+    // 2D shared-memory tiled transpose (+1 column padding avoids bank conflicts):
+    // reads [frame, bin] coalesced across threads.x = bin, computes magnitude
+    // into shared memory, and writes [bin, frame] coalesced across threads.x = frame.
+    __shared__ float tile[kTile][kTile + 1];
+    int in_bin = static_cast<int>(blockIdx.x) * kTile + static_cast<int>(threadIdx.x);
+    int in_frame = static_cast<int>(blockIdx.y) * kTile + static_cast<int>(threadIdx.y);
+    if (in_frame < frame_count && in_bin < kBins) {
+        auto value = spectrum[in_frame * kBins + in_bin];
+        tile[threadIdx.y][threadIdx.x] = sqrtf(value.x * value.x + value.y * value.y);
+    }
+    __syncthreads();
+    int out_frame = static_cast<int>(blockIdx.y) * kTile + static_cast<int>(threadIdx.x);
+    int out_bin = static_cast<int>(blockIdx.x) * kTile + static_cast<int>(threadIdx.y);
+    if (out_bin < kBins && out_frame < frame_count) {
+        magnitude[out_bin * frame_count + out_frame] = tile[threadIdx.x][threadIdx.y];
+    }
 }
 
 inline void cufft_check(cufftResult status, char const* operation) {
@@ -171,8 +179,11 @@ extern "C" int vocal_cufft_frontend_enqueue(
         cufft_check(cufftExecR2C(frontend->plan, frontend->frame_buffer,
                                  frontend->spectrum),
                     "cufftExecR2C");
-        blocks = (frontend->frames * kBins + 255) / 256;
-        magnitude_kernel<<<blocks, 256, 0, frontend->stream>>>(
+        dim3 tile_block(kTile, kTile);
+        dim3 tile_grid(
+            static_cast<unsigned>((kBins + kTile - 1) / kTile),
+            static_cast<unsigned>((frontend->frames + kTile - 1) / kTile));
+        magnitude_kernel<<<tile_grid, tile_block, 0, frontend->stream>>>(
             frontend->spectrum, static_cast<float*>(magnitude->ptr), frontend->frames);
         cuda_check(cudaGetLastError());
     });

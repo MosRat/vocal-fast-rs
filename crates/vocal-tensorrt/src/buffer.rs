@@ -83,7 +83,13 @@ impl DeviceArena {
             .checked_add(ALIGN - 1)
             .map(|n| n & !(ALIGN - 1))
             .ok_or_else(|| NativeBuildError::Argument("device allocation size overflows".into()))?;
-        if aligned_bytes > self.chunk_bytes || self.used + aligned_bytes > self.chunk_bytes {
+        if self.chunks.is_empty()
+            || aligned_bytes > self.chunk_bytes
+            || self
+                .used
+                .checked_add(aligned_bytes)
+                .is_none_or(|n| n > self.chunk_bytes)
+        {
             self.chunks
                 .push(CudaBuffer::new(self.chunk_bytes.max(aligned_bytes))?);
             self.used = 0;

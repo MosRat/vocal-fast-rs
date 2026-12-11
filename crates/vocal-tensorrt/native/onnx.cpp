@@ -68,9 +68,12 @@ static int build_onnx(
         }
         vocal::require(config->addOptimizationProfile(profile) >= 0,
                        "add ONNX optimization profile failed");
-        auto* serialized = builder->buildSerializedNetwork(*network, *config);
-        vocal::require(serialized != nullptr, "buildSerializedNetwork failed");
-        *out = new vocal::Build{serialized};
+        std::unique_ptr<nvinfer1::IHostMemory> serialized(
+            builder->buildSerializedNetwork(*network, *config));
+        vocal::require(bool(serialized), "buildSerializedNetwork failed");
+        auto build = std::make_unique<vocal::Build>(vocal::Build{serialized.get()});
+        serialized.release();
+        *out = build.release();
     });
 }
 

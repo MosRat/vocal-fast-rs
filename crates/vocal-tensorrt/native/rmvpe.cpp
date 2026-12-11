@@ -560,11 +560,6 @@ struct RmvpeGraph {
         auto zero = constant(std::vector<float>(H, 0.0f), rdims({1, H}));
         auto shape = output(n.addShape(*sequence));
         auto len = output(n.addGather(*shape, *integer(1), 0));
-        auto* loop = n.addLoop(); require(loop, "RMVPE GRU loop");
-        auto* iterator = loop->addIterator(*sequence, 1, reverse); require(iterator, "RMVPE GRU iterator");
-        auto* recurrence = loop->addRecurrence(*zero); require(recurrence, "RMVPE GRU recurrence");
-        auto x = output(iterator, reverse ? "rmvpe.gru.reverse.x" : "rmvpe.gru.forward.x");
-        auto h = output(recurrence, reverse ? "rmvpe.gru.reverse.h" : "rmvpe.gru.forward.h");
         auto prefix = std::string("rmvpe.node.356.");
         auto W = parameter(prefix + "W", rdims({2, 3 * H, I}));
         auto R = parameter(prefix + "R", rdims({2, 3 * H, H}));
@@ -573,6 +568,17 @@ struct RmvpeGraph {
         auto wdir = output(n.addGather(*W, *integer(direction), 0));
         auto rdir = output(n.addGather(*R, *integer(direction), 0));
         auto bdir = output(n.addGather(*B, *integer(direction), 0));
+        // Input projection x @ W^T has no recurrence dependence on h: compute
+        // it once as a batched GEMM over all T frames outside the ILoop.
+        auto wdir_3d = reshape(wdir, rdims({1, 3 * H, I}));
+        auto wx_all = output(
+            n.addMatrixMultiply(*sequence, MatrixOperation::kNONE, *wdir_3d, MatrixOperation::kTRANSPOSE),
+            reverse ? "rmvpe.gru.reverse.wx_all" : "rmvpe.gru.forward.wx_all");
+        auto* loop = n.addLoop(); require(loop, "RMVPE GRU loop");
+        auto* iterator = loop->addIterator(*wx_all, 1, reverse); require(iterator, "RMVPE GRU iterator");
+        auto* recurrence = loop->addRecurrence(*zero); require(recurrence, "RMVPE GRU recurrence");
+        auto wx = output(iterator, reverse ? "rmvpe.gru.reverse.wx" : "rmvpe.gru.forward.wx");
+        auto h = output(recurrence, reverse ? "rmvpe.gru.reverse.h" : "rmvpe.gru.forward.h");
         auto slice = [&](T t, int start) {
             auto* l = n.addSlice(*t, rdims({0, start}), rdims({1, H}), rdims({1, 1}));
             require(l, "RMVPE GRU gate slice"); return output(l);
@@ -583,7 +589,6 @@ struct RmvpeGraph {
         };
         auto b_w = bias_slice(bdir, 0);
         auto b_r = bias_slice(bdir, 3 * H);
-        auto wx = output(n.addMatrixMultiply(*x, MatrixOperation::kNONE, *wdir, MatrixOperation::kTRANSPOSE));
         auto rh = output(n.addMatrixMultiply(*h, MatrixOperation::kNONE, *rdir, MatrixOperation::kTRANSPOSE));
 
         // ONNX GRU uses the gate order [z, r, h] (PyTorch's exported
@@ -827,16 +832,10 @@ struct RmvpeGraph {
                 ? 1997.3794084376191f + 20.0f * cls
                 : 0.0f;
         }
-        auto cents_base = constant_fp32(std::move(cents_table), rdims({1,1,368}));
-        std::array<T,3> cents_shape_parts{reshape(integer(1), rdims({1})), shape_dim(salience, 1), reshape(integer(368), rdims({1}))};
-        auto* cents_shape_layer = n.addConcatenation(cents_shape_parts.data(), 3);
-        require(cents_shape_layer, "RMVPE cents shape");
-        cents_shape_layer->setAxis(0);
-        auto cents_tensor = resize_to_shape(cents_base, output(cents_shape_layer));
-        auto flat_cents = reshape(cents_tensor, rdims({1,-1}));
-        auto* cents_gather = n.addGather(*flat_cents, *flat_indices, 1);
+        auto cents_1d = constant_fp32(std::move(cents_table), rdims({368}));
+        auto* cents_gather = n.addGather(*cents_1d, *output(indices), 0);
         require(cents_gather, "RMVPE local-average cents gather");
-        auto local_cents = reshape(output(cents_gather, "rmvpe.decode.local_cents_flat"), rdims({1,-1,9}));
+        auto local_cents = output(cents_gather, "rmvpe.decode.local_cents");
         auto weighted = mul(local_salience, local_cents);
         auto* sum = n.addReduce(*weighted, ReduceOperation::kSUM, 1U << 2, true);
         auto* denom = n.addReduce(*local_salience, ReduceOperation::kSUM, 1U << 2, true);
@@ -846,9 +845,10 @@ struct RmvpeGraph {
                                        constant_fp32({0.6931471805599453f}, rdims({1,1,1}))), UnaryOperation::kEXP),
                              constant_fp32({10.0f}, rdims({1,1,1})));
         frequency = reshape(frequency, rdims({1,-1}));
-        auto* max_layer = n.addReduce(*salience, ReduceOperation::kMAX, 1U << 2, false);
-        require(max_layer, "RMVPE threshold reduce");
-        auto max_value = output(max_layer, "rmvpe.decode.salience_max");
+        // TopK(kMAX, k=1) already produced per-frame salience maxima in output 0.
+        auto top_max = top->getOutput(0);
+        require(top_max != nullptr, "RMVPE salience max missing");
+        auto max_value = reshape(top_max, rdims({1,-1}));
         T threshold_decode = threshold;
         if (precision() != 0)
             threshold_decode = output(n.addCast(*threshold, DataType::kFLOAT),
@@ -906,8 +906,11 @@ extern "C" int vocal_trt_build_rmvpe(
         pitch->setName("pitchf");
         network->markOutput(*pitch);
         require(config->addOptimizationProfile(profile) >= 0, "RMVPE add profile");
-        auto* serialized = builder->buildSerializedNetwork(*network, *config); require(serialized, "build RMVPE native graph failed");
-        *out = new Build{serialized};
+        std::unique_ptr<IHostMemory> serialized(builder->buildSerializedNetwork(*network, *config));
+        require(bool(serialized), "build RMVPE native graph failed");
+        auto build = std::make_unique<Build>(Build{serialized.get()});
+        serialized.release();
+        *out = build.release();
     });
 }
 }

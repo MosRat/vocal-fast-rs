@@ -6,6 +6,25 @@ __device__ __forceinline__ float cached_distance(
     float const* cached, float const* query, float const* row, int dimensions, int lane) {
     if constexpr (Width == 0) {
         return squared_distance_warp(query, row, dimensions, lane);
+    } else if constexpr (Width % 128 == 0) {
+        // Width is 256 or 768 (both multiples of 128 floats = 32 lanes * float4).
+        // Each row starts on a multiple of 256 floats (1024 B) in a 256-byte
+        // aligned cudaMalloc buffer, so float4 loads are naturally 16-byte aligned.
+        auto const* row4 = reinterpret_cast<float4 const*>(row);
+        float value = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < Width / 128; ++i) {
+            float4 v = row4[i * 32 + lane];
+            float d0 = cached[i * 4 + 0] - v.x;
+            float d1 = cached[i * 4 + 1] - v.y;
+            float d2 = cached[i * 4 + 2] - v.z;
+            float d3 = cached[i * 4 + 3] - v.w;
+            value = fmaf(d0, d0, value);
+            value = fmaf(d1, d1, value);
+            value = fmaf(d2, d2, value);
+            value = fmaf(d3, d3, value);
+        }
+        return warp_sum(value);
     } else {
         float value = 0.0f;
         #pragma unroll
@@ -43,7 +62,16 @@ __global__ void blend_ivf_block_kernel(
     // Fixed RVC v1/v2 widths let nvcc keep each lane's query in registers
     // across every centroid/vector, eliminating repeated shared loads.
     float cached[Width == 0 ? 1 : Width / 32];
-    if constexpr (Width != 0) {
+    if constexpr (Width != 0 && Width % 128 == 0) {
+        #pragma unroll
+        for (int i = 0; i < Width / 128; ++i) {
+            int base = (i * 32 + lane) * 4;
+            cached[i * 4 + 0] = query_cache[base + 0];
+            cached[i * 4 + 1] = query_cache[base + 1];
+            cached[i * 4 + 2] = query_cache[base + 2];
+            cached[i * 4 + 3] = query_cache[base + 3];
+        }
+    } else if constexpr (Width != 0) {
         #pragma unroll
         for (int i = 0; i < Width / 32; ++i)
             cached[i] = query_cache[i * 32 + lane];
@@ -86,24 +114,21 @@ __global__ void blend_ivf_block_kernel(
     __syncthreads();
     if (selected_list < 0) return;
 
-    float best_distances[kTopK];
-    int32_t best_rows[kTopK];
-    for (int k = 0; k < kTopK; ++k) {
-        best_distances[k] = 1.0e30f;
-        best_rows[k] = -1;
+    // Maintain each warp's top-k directly in shared memory from lane 0 so the
+    // other 31 lanes do not spill private best_distances/best_rows arrays to
+    // local memory alongside `cached[Width/32]`.
+    if (lane == 0) {
+        for (int k = 0; k < kTopK; ++k) {
+            partial_distances[warp][k] = 1.0e30f;
+            partial_rows[warp][k] = -1;
+        }
     }
     int32_t begin = offsets[selected_list];
     int32_t end = offsets[selected_list + 1];
     for (int32_t row = begin + warp; row < end; row += Warps) {
         float distance = cached_distance<Width>(
             cached, query_cache, vectors + static_cast<size_t>(row) * dimensions, dimensions, lane);
-        if (lane == 0) insert_best(distance, row, best_distances, best_rows);
-    }
-    if (lane == 0) {
-        for (int k = 0; k < kTopK; ++k) {
-            partial_distances[warp][k] = best_distances[k];
-            partial_rows[warp][k] = best_rows[k];
-        }
+        if (lane == 0) insert_best(distance, row, partial_distances[warp], partial_rows[warp]);
     }
     __syncthreads();
     if (threadIdx.x == 0) {

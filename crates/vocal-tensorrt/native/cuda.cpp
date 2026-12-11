@@ -8,6 +8,15 @@ extern "C" int vocal_cuda_event_create(void** out,char** error) noexcept {
         cudaEvent_t e{}; vocal::cuda_check(cudaEventCreate(&e)); *out=e;
     });
 }
+extern "C" int vocal_cuda_event_create_no_timing(void** out,char** error) noexcept {
+    return vocal::guarded(error,[&]{
+        vocal::require(out, "null CUDA event output");
+        *out = nullptr;
+        cudaEvent_t e{};
+        vocal::cuda_check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        *out = e;
+    });
+}
 extern "C" void vocal_cuda_event_free(void* e) noexcept {
     if(e) cudaEventDestroy(static_cast<cudaEvent_t>(e));
 }
@@ -70,7 +79,7 @@ extern "C" int vocal_cuda_graph_begin(
     vocal::Stream* stream, char** error) noexcept {
     return vocal::guarded(error, [&] {
         vocal::require(stream && stream->stream, "invalid CUDA graph stream");
-        vocal::cuda_check(cudaStreamBeginCapture(stream->stream, cudaStreamCaptureModeGlobal));
+        vocal::cuda_check(cudaStreamBeginCapture(stream->stream, cudaStreamCaptureModeThreadLocal));
     });
 }
 
@@ -221,6 +230,16 @@ extern "C" int vocal_cuda_memset(
     return vocal::guarded(error, [&] {
         vocal::require(memory && bytes <= memory->bytes, "invalid CUDA memset range");
         auto status = cudaMemset(memory->ptr, value, bytes);
+        vocal::require(status == cudaSuccess, cudaGetErrorString(status));
+    });
+}
+
+extern "C" int vocal_cuda_memset_async(
+    vocal::Memory* memory, int value, size_t bytes, vocal::Stream* stream, char** error) noexcept {
+    return vocal::guarded(error, [&] {
+        vocal::require(memory && stream && stream->stream && bytes <= memory->bytes,
+                       "invalid async CUDA memset range");
+        auto status = cudaMemsetAsync(memory->ptr, value, bytes, stream->stream);
         vocal::require(status == cudaSuccess, cudaGetErrorString(status));
     });
 }

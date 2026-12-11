@@ -383,10 +383,10 @@ impl RvcTrtPipeline {
         // SAFETY: pipeline-owned buffers cover the configured shapes and remain live through execution.
         unsafe {
             if self.rmvpe_external_stft {
-                rmvpe.set_tensor_address_cached(
-                    "stft_magnitude",
-                    self.bindings.rmvpe_magnitude.device_ptr(),
-                )?;
+                let magnitude = self.bindings.rmvpe_magnitude.as_ref().ok_or_else(|| {
+                    NativeBuildError::Argument("missing external STFT magnitude buffer".into())
+                })?;
+                rmvpe.set_tensor_address_cached("stft_magnitude", magnitude.device_ptr())?;
             } else {
                 rmvpe.set_tensor_address_cached("waveform", rmvpe_waveform)?;
             }

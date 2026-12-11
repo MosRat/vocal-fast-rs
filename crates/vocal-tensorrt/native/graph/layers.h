@@ -79,8 +79,18 @@ struct Layers {
             x=cast(x,DataType::kFLOAT);
         x->setName(name); n.markOutput(*x);
     }
+    struct EncoderAttentionMasks {
+        T allowed_mask{};
+        T rel_k_index{};
+        T rel_k_valid{};
+        T rel_v_columns{};
+        T rel_v_valid{};
+        T zero_scalar{};
+        T neg_inf_scalar{};
+    };
+    EncoderAttentionMasks build_attention_masks(T x, T mask);
     T encoder(T feats,T pitch,T lengths,T rnd,T& mask);
-    T attention(T x,T mask,int layer);
+    T attention(T x,EncoderAttentionMasks const& masks,int layer);
     T flow(T z,T mask,T speaker);
     T decoder(T z,T speaker,T pitchf,T noise);
     T source(T pitchf,T noise);

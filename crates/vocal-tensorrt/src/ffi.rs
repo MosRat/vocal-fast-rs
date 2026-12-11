@@ -78,6 +78,10 @@ unsafe extern "C" {
         callback: Option<unsafe extern "C" fn(i32, *const c_char)>,
     );
     pub(crate) fn vocal_cuda_event_create(out: *mut *mut c_void, error: *mut *mut c_char) -> i32;
+    pub(crate) fn vocal_cuda_event_create_no_timing(
+        out: *mut *mut c_void,
+        error: *mut *mut c_char,
+    ) -> i32;
     pub(crate) fn vocal_cuda_event_free(event: *mut c_void);
     pub(crate) fn vocal_cuda_event_record(
         event: *mut c_void,
@@ -342,6 +346,13 @@ unsafe extern "C" {
         handle: *mut Memory,
         value: i32,
         bytes: usize,
+        error: *mut *mut c_char,
+    ) -> i32;
+    pub(crate) fn vocal_cuda_memset_async(
+        handle: *mut Memory,
+        value: i32,
+        bytes: usize,
+        stream: *mut Stream,
         error: *mut *mut c_char,
     ) -> i32;
     pub(crate) fn vocal_cuda_upload(

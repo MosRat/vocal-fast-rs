@@ -21,7 +21,7 @@ impl RvcTrtPipeline {
             )));
         }
         if let Some(protection) = &mut self.retrieval.protection {
-            protection.set_amount(self.retrieval.protect)?;
+            protection.set_amount(self.retrieval.protect, &self.streams.main)?;
         }
         if let Some(ratio) = self.retrieval.pending_ratio {
             self.input.control_host_ring.upload_f32(

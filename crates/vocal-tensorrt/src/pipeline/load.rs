@@ -173,7 +173,7 @@ impl RvcTrtPipeline {
         // `isStreamCapturable` is queried lazily in `process_inner` because
         // dynamic TensorRT shapes are not concrete at context creation.
         let stage_events = StageEvents {
-            waveform_ready: CudaEvent::new()?,
+            waveform_ready: CudaEvent::new_no_timing()?,
             hubert_start: CudaEvent::new()?,
             hubert_end: CudaEvent::new()?,
             retrieval_start: CudaEvent::new()?,
@@ -212,6 +212,7 @@ impl RvcTrtPipeline {
             Some(RetrievalProtection::new(
                 p.max_hubert_frames as usize,
                 feature_width,
+                &stream,
             )?)
         } else {
             None
@@ -219,8 +220,8 @@ impl RvcTrtPipeline {
         let rmvpe_max_padded_frames = (p.max_pitch_frames as usize).div_ceil(32) * 32;
         let pitch_cache = alloc(RVC_F0_CACHE_FRAMES * 4)?;
         let pitch_cache_scratch = alloc(RVC_F0_CACHE_FRAMES * 4)?;
-        pitch_cache.zero()?;
-        pitch_cache_scratch.zero()?;
+        pitch_cache.zero_async(&stream)?;
+        pitch_cache_scratch.zero_async(&stream)?;
         let debug_buffers = if rmvpe_debug_outputs {
             Some(RmvpeDebugBuffers {
                 mel: alloc(p.max_pitch_frames as usize * 128 * 4)?,
@@ -239,7 +240,9 @@ impl RvcTrtPipeline {
         } else {
             None
         };
-        let pipeline = Self {
+        let pitch_matcher =
+            DevicePitchMatcher::new(p.max_pitch_frames.max(p.max_rvc_frames) as usize, &stream)?;
+        let mut pipeline = Self {
             config,
             profile: p.clone(),
             contexts: StageContexts {
@@ -263,9 +266,9 @@ impl RvcTrtPipeline {
             input: AcousticInputBuffers {
                 waveform: alloc(p.max_samples as usize * 4)?,
                 waveform_host_ring: PinnedHostRing::new(3, p.max_samples as usize * 4)?,
-                // One inference can upload ratio, p_len, return_length and sid.
+                // One inference can upload threshold, ratio, p_len, return_length and sid.
                 // None of those pinned slots may be reused before stream completion.
-                control_host_ring: PinnedHostRing::new(4, std::mem::size_of::<i32>())?,
+                control_host_ring: PinnedHostRing::new(6, std::mem::size_of::<i32>())?,
                 audio_host_ring: PinnedHostRing::new(3, p.max_rvc_frames as usize * up * 4)?,
                 threshold: alloc(4)?,
                 hubert_features: alloc(p.max_hubert_frames as usize * feature_width * 4)?,
@@ -284,12 +287,14 @@ impl RvcTrtPipeline {
                 pitch: 0,
                 streaming_pitch: false,
             },
-            pitch_matcher: DevicePitchMatcher::new(
-                p.max_pitch_frames.max(p.max_rvc_frames) as usize
-            )?,
+            pitch_matcher,
             bindings: StageBuffers {
                 pitchf_raw: alloc(p.max_pitch_frames as usize * 4)?,
-                rmvpe_magnitude: alloc(p.max_pitch_frames as usize * 513 * 4)?,
+                rmvpe_magnitude: if rmvpe_external_stft {
+                    Some(alloc(p.max_pitch_frames as usize * 513 * 4)?)
+                } else {
+                    None
+                },
                 p_len: alloc(4)?,
                 sid: alloc(4)?,
                 feats: alloc(p.max_rvc_frames as usize * feature_width * 4)?,
@@ -329,8 +334,16 @@ impl RvcTrtPipeline {
             },
             graphs: GraphCacheState::new(graph_mode, graph_cache_capacity),
         };
-        pipeline.input.threshold.upload_f32(&[0.03_f32])?;
-        pipeline.retrieval.ratio.upload_f32(&[0.0_f32])?;
+        pipeline.input.control_host_ring.upload_f32(
+            &pipeline.input.threshold,
+            &[0.03_f32],
+            &pipeline.streams.main,
+        )?;
+        pipeline.input.control_host_ring.upload_f32(
+            &pipeline.retrieval.ratio,
+            &[0.0_f32],
+            &pipeline.streams.main,
+        )?;
         Ok(pipeline)
     }
 }

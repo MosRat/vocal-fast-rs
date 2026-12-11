@@ -11,7 +11,7 @@ pub(super) struct AcousticInputBuffers {
 
 pub(super) struct StageBuffers {
     pub(super) pitchf_raw: CudaBuffer,
-    pub(super) rmvpe_magnitude: CudaBuffer,
+    pub(super) rmvpe_magnitude: Option<CudaBuffer>,
     pub(super) p_len: CudaBuffer,
     pub(super) sid: CudaBuffer,
     pub(super) feats: CudaBuffer,

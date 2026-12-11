@@ -124,22 +124,19 @@ pub(crate) fn normalize_pth(
             ));
         }
     }
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(source.len());
     let names = source.keys().cloned().collect::<Vec<_>>();
-    let mut consumed = std::collections::HashSet::new();
     for name in &names {
-        if consumed.contains(name) {
+        if !source.contains_key(name) {
             continue;
         }
         if let Some(base) = name.strip_suffix(".weight_g") {
             let v_name = format!("{base}.weight_v");
-            let g = source.get(name).ok_or_else(|| missing(name))?;
+            let g = source.remove(name).ok_or_else(|| missing(name))?;
             let v = source
-                .get(&v_name)
+                .remove(&v_name)
                 .ok_or_else(|| ModelError::UnsupportedModel(format!("{name} has no {v_name}")))?;
-            let folded = fold_weight_norm(base, g, v)?;
-            consumed.insert(name.clone());
-            consumed.insert(v_name.clone());
+            let folded = fold_weight_norm(base, &g, &v)?;
             entries.push(CanonicalTensor {
                 tensor: folded,
                 source_names: vec![name.clone(), v_name],
@@ -157,7 +154,7 @@ pub(crate) fn normalize_pth(
             continue;
         }
         if name == "enc_p.emb_phone.weight" || name == "dec.m_source.l_linear.weight" {
-            let tensor = source.get(name).ok_or_else(|| missing(name))?;
+            let tensor = source.remove(name).ok_or_else(|| missing(name))?;
             if tensor.shape.len() != 2 {
                 return Err(ModelError::UnsupportedModel(format!(
                     "invalid Linear checkpoint shape for {name}: {:?}",
@@ -167,7 +164,7 @@ pub(crate) fn normalize_pth(
             let (tensor, transform) = if name == "enc_p.emb_phone.weight"
                 && tensor.shape == vec![manifest.feature_dims() as u64, 192]
             {
-                (tensor.clone(), "identity")
+                (tensor, "identity")
             } else if name == "enc_p.emb_phone.weight"
                 && tensor.shape != vec![192, manifest.feature_dims() as u64]
             {
@@ -176,9 +173,8 @@ pub(crate) fn normalize_pth(
                     tensor.shape
                 )));
             } else {
-                (transpose_2d(tensor)?, "transpose2d")
+                (transpose_2d(&tensor)?, "transpose2d")
             };
-            consumed.insert(name.clone());
             entries.push(CanonicalTensor {
                 tensor,
                 source_names: vec![name.clone()],
@@ -191,21 +187,21 @@ pub(crate) fn normalize_pth(
                 "unsupported RVC checkpoint tensor {name}"
             )));
         }
-        consumed.insert(name.clone());
+        let tensor = source.remove(name).ok_or_else(|| missing(name))?;
         entries.push(CanonicalTensor {
-            tensor: source.get(name).ok_or_else(|| missing(name))?.clone(),
+            tensor,
             source_names: vec![name.clone()],
             transform: "identity",
         });
     }
-    if consumed.len() != source.len() {
+    if !source.is_empty() {
         return Err(ModelError::UnsupportedModel(
             "some RVC checkpoint tensors could not be canonicalized".into(),
         ));
     }
-    let tensors = entries.iter().map(|e| e.tensor.clone()).collect::<Vec<_>>();
+    let tensor_refs = entries.iter().map(|e| &e.tensor).collect::<Vec<_>>();
     metadata["rvc_config"] =
-        serde_json::to_value(RvcSynthConfig::from_pth(manifest, &metadata, &tensors)?)?;
+        serde_json::to_value(RvcSynthConfig::from_pth(manifest, &metadata, &tensor_refs)?)?;
     finalize(manifest, metadata, entries)
 }
 
@@ -226,31 +222,28 @@ pub(crate) fn fold_weight_norm(base: &str, g: &Tensor, v: &Tensor) -> Result<Ten
             g.shape, v.shape
         )));
     }
-    let values = to_f32(v)?;
+    let mut values = to_f32(v)?;
     let scales = to_f32(g)?;
-    let stride = values.len() / v.shape[0] as usize;
-    let mut out = vec![0.0; values.len()];
-    for channel in 0..v.shape[0] as usize {
-        let norm = values[channel * stride..(channel + 1) * stride]
-            .iter()
-            .map(|x| x * x)
-            .sum::<f32>()
-            .sqrt();
+    let channels = v.shape[0] as usize;
+    let stride = values.len() / channels;
+    for channel in 0..channels {
+        let slice = &mut values[channel * stride..(channel + 1) * stride];
+        let norm = slice.iter().map(|x| x * x).sum::<f32>().sqrt();
         if !norm.is_finite() || norm == 0.0 {
             return Err(ModelError::UnsupportedModel(format!(
                 "weight normalization has zero or non-finite norm for {base}, channel {channel}"
             )));
         }
-        let scale = scales[channel * scales.len() / v.shape[0] as usize];
-        for i in 0..stride {
-            out[channel * stride + i] = values[channel * stride + i] * scale / norm;
+        let factor = scales[channel * scales.len() / channels] / norm;
+        for value in slice {
+            *value *= factor;
         }
     }
     Ok(Tensor {
         name: format!("{base}.weight"),
         dtype: v.dtype,
         shape: v.shape.clone(),
-        data: from_f32(v.dtype, &out)?,
+        data: from_f32(v.dtype, &values)?,
     })
 }
 

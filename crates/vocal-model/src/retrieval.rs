@@ -1,7 +1,11 @@
 //! Bounded reader for the FAISS Flat-L2 / IVF-Flat-L2 subset used by RVC.
 //! No FAISS runtime or Python is needed. Vectors remain in inverted-list order.
 
-use crate::{ModelError, ModelPackage, TensorDType};
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use crate::{ModelError, ModelLoadConfig, ModelPackage, TensorDType};
 
 #[derive(Clone, Debug)]
 pub struct RetrievalIndex {
@@ -51,6 +55,36 @@ impl RetrievalIndex {
         }
         let index = Self::from_faiss(&tensor.data)?;
         if index.dimensions != package.manifest.feature_dims() {
+            return Err(bad("index feature width does not match the voice model"));
+        }
+        Ok(Some(index))
+    }
+
+    /// Load only the embedded `aux.retrieval.faiss` tensor directly from a VFRM
+    /// cache file on disk without allocating Synth or acoustic weight tensors.
+    pub fn from_vfrm_path(path: impl AsRef<Path>) -> Result<Option<Self>, ModelError> {
+        let path = crate::resolve_model_path(path)?;
+        let load_config = ModelLoadConfig::default();
+        let file = fs::File::open(&path)?;
+        let len = file.metadata()?.len();
+        let mut reader = std::io::BufReader::new(file);
+        let directory = crate::inspection::read_directory(&mut reader, 0, len, &load_config)?;
+        let Some(entry) = directory
+            .tensors
+            .iter()
+            .find(|t| t.name == "aux.retrieval.faiss")
+        else {
+            return Ok(None);
+        };
+        if entry.dtype != TensorDType::U8 || entry.shape != [entry.len] {
+            return Err(bad("expected a byte tensor for aux.retrieval.faiss"));
+        }
+        reader.seek(SeekFrom::Start(entry.offset))?;
+        let mut raw = vec![0_u8; entry.len as usize];
+        reader.read_exact(&mut raw)?;
+        let index = Self::from_faiss(&raw)?;
+        drop(raw);
+        if index.dimensions != directory.manifest.feature_dims() {
             return Err(bad("index feature width does not match the voice model"));
         }
         Ok(Some(index))
@@ -160,7 +194,7 @@ impl RetrievalIndex {
                 let mut seen = vec![false; count];
                 offsets.push(0);
                 for size in sizes {
-                    vectors.extend(r.floats(size * dimensions, false)?);
+                    r.read_floats_into(&mut vectors, size * dimensions, false)?;
                     for _ in 0..size {
                         let id = r.usize()?;
                         if id >= count || seen[id] {
@@ -249,6 +283,17 @@ impl<'a> Reader<'a> {
         Ok((d as usize, count))
     }
     fn floats(&mut self, count: usize, length_prefix: bool) -> Result<Vec<f32>, ModelError> {
+        let mut values = Vec::with_capacity(count);
+        self.read_floats_into(&mut values, count, length_prefix)?;
+        Ok(values)
+    }
+
+    fn read_floats_into(
+        &mut self,
+        dst: &mut Vec<f32>,
+        count: usize,
+        length_prefix: bool,
+    ) -> Result<(), ModelError> {
         if length_prefix && self.usize()? != count {
             return Err(bad("float vector length mismatch"));
         }
@@ -257,16 +302,15 @@ impl<'a> Reader<'a> {
                 .checked_mul(4)
                 .ok_or_else(|| bad("float shape overflow"))?,
         )?;
-        let values: Vec<_> = bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|v| f32::from_le_bytes(*v))
-            .collect();
-        if values.iter().any(|v| !v.is_finite()) {
-            return Err(bad("non-finite vector"));
+        dst.reserve(count);
+        for chunk in bytes.as_chunks::<4>().0 {
+            let value = f32::from_le_bytes(*chunk);
+            if !value.is_finite() {
+                return Err(bad("non-finite vector"));
+            }
+            dst.push(value);
         }
-        Ok(values)
+        Ok(())
     }
 }
 

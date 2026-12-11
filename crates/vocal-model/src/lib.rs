@@ -627,6 +627,41 @@ pub fn load_cache(path: impl AsRef<Path>) -> Result<ModelPackage, ModelError> {
     load_cache_with_config(path, &ModelLoadConfig::default())
 }
 
+/// Read and validate only the VFRM header, manifest, metadata, and canonical
+/// `RvcSynthConfig` without allocating or reading any tensor payload bytes.
+pub fn read_rvc_synth_header(
+    path: impl AsRef<Path>,
+) -> Result<(RvcModelManifest, Value, RvcSynthConfig), ModelError> {
+    let path = resolve_model_path(path)?;
+    let load_config = ModelLoadConfig::default();
+    let file = fs::File::open(&path)?;
+    let len = file.metadata()?.len();
+    let mut input = io::BufReader::new(file);
+    let directory = inspection::read_directory(&mut input, 0, len, &load_config)?;
+    inspection::inspect_directory(
+        &mut input,
+        &directory,
+        &path.display().to_string(),
+        &load_config,
+    )?;
+    if directory
+        .metadata
+        .get("canonical_schema")
+        .and_then(Value::as_str)
+        != Some(RVC_TENSOR_SCHEMA)
+    {
+        return Err(ModelError::UnsupportedModel(
+            "expected canonical rvc-synth-v1 package".into(),
+        ));
+    }
+    let config: RvcSynthConfig =
+        serde_json::from_value(directory.metadata.get("rvc_config").cloned().ok_or_else(
+            || ModelError::InvalidCache("canonical package has no rvc_config".into()),
+        )?)?;
+    rvc_version::validate_feature_metadata(&directory.metadata, directory.manifest.rvc_version()?)?;
+    Ok((directory.manifest, directory.metadata, config))
+}
+
 pub fn load_cache_with_config(
     path: impl AsRef<Path>,
     load_config: &ModelLoadConfig,
@@ -658,6 +693,8 @@ pub(crate) fn load_cache_selected(
         )?;
     }
     let mut tensors = Vec::with_capacity(directory.tensors.len());
+    let mut cursor = input.stream_position()?;
+    let mut pad_buf = [0_u8; 64];
     for entry in directory.tensors {
         if voice_only
             && matches!(
@@ -667,9 +704,21 @@ pub(crate) fn load_cache_selected(
         {
             continue;
         }
-        input.seek(SeekFrom::Start(entry.offset))?;
+        // Avoid calling `seek` on contiguous/64-byte-aligned sequential tensors,
+        // which would otherwise flush `BufReader`'s internal buffer on every tensor.
+        if entry.offset >= cursor && entry.offset - cursor <= pad_buf.len() as u64 {
+            let skip = (entry.offset - cursor) as usize;
+            if skip > 0 {
+                input.read_exact(&mut pad_buf[..skip])?;
+                cursor += skip as u64;
+            }
+        } else if entry.offset != cursor {
+            input.seek(SeekFrom::Start(entry.offset))?;
+            cursor = entry.offset;
+        }
         let mut data = vec![0; entry.len as usize];
         input.read_exact(&mut data)?;
+        cursor += entry.len;
         let tensor = Tensor {
             name: entry.name,
             dtype: entry.dtype,
@@ -773,7 +822,7 @@ fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, ModelError> {
             path.display()
         )));
     }
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(size as usize);
     file.take(limit.saturating_add(1)).read_to_end(&mut data)?;
     if data.len() as u64 > limit {
         return Err(ModelError::InvalidCache(format!(

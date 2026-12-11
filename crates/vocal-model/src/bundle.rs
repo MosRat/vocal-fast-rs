@@ -25,13 +25,12 @@ fn temporary(path: &Path) -> PathBuf {
     ))
 }
 
-fn stream_range(
-    source: &Path,
+fn stream_range_from(
+    input: &mut (impl Read + Seek),
     offset: u64,
     length: u64,
     output: &mut impl Write,
 ) -> Result<(), ModelError> {
-    let mut input = io::BufReader::new(fs::File::open(source)?);
     input.seek(SeekFrom::Start(offset))?;
     if io::copy(&mut input.take(length), output)? != length {
         return Err(ModelError::InvalidCache(
@@ -39,6 +38,16 @@ fn stream_range(
         ));
     }
     Ok(())
+}
+
+fn stream_range(
+    source: &Path,
+    offset: u64,
+    length: u64,
+    output: &mut impl Write,
+) -> Result<(), ModelError> {
+    let mut input = io::BufReader::new(fs::File::open(source)?);
+    stream_range_from(&mut input, offset, length, output)
 }
 
 /// Create a Synth + index + HuBERT + RMVPE container using bounded memory.
@@ -176,7 +185,11 @@ pub fn bundle_rvc_cache(
         for (t, (source, offset, len)) in directory.tensors.iter().zip(sources) {
             let position = out.stream_position()?;
             pad_to(&mut out, t.offset - position)?;
-            stream_range(&source, offset, len, &mut out)?;
+            if source == synth {
+                stream_range_from(&mut input, offset, len, &mut out)?;
+            } else {
+                stream_range(&source, offset, len, &mut out)?;
+            }
         }
         out.flush()?;
         out.get_ref().sync_all()?;

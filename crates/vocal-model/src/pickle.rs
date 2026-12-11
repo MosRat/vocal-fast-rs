@@ -168,7 +168,7 @@ fn materialize_tensor(
     *storage_read_budget = storage_read_budget
         .checked_sub(expected_storage)
         .ok_or_else(|| bad("checkpoint storage read limit exceeded"))?;
-    let mut storage = Vec::new();
+    let mut storage = Vec::with_capacity(expected_storage as usize);
     entry.take(expected_storage + 1).read_to_end(&mut storage)?;
     if storage.len() as u64 != expected_storage {
         return Err(bad(format!(
@@ -187,11 +187,16 @@ fn materialize_tensor(
     }
     let start = view.offset as usize * element_size;
     let len = count as usize * element_size;
+    let data = if start == 0 && len == storage.len() {
+        storage
+    } else {
+        storage[start..start + len].to_vec()
+    };
     Ok(crate::Tensor {
         name,
         dtype: view.storage.dtype,
         shape: view.shape.clone(),
-        data: storage[start..start + len].to_vec(),
+        data,
     })
 }
 

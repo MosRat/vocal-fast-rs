@@ -62,9 +62,10 @@ fn header(input: &mut File) -> Result<([u8; 64], serde_json::Value, Vec<u8>), Mo
     Ok((header, serde_json::from_slice(&json)?, directory))
 }
 
-fn revision(input: &mut File) -> Result<String, ModelError> {
-    let stat = input.metadata()?;
-    let (_, json, _) = header(input)?;
+fn revision_from_parts(
+    stat: &fs::Metadata,
+    json: &serde_json::Value,
+) -> Result<String, ModelError> {
     let mut hash = Sha256::new();
     hash.update(stat.len().to_le_bytes());
     hash.update(
@@ -74,8 +75,14 @@ fn revision(input: &mut File) -> Result<String, ModelError> {
             .as_nanos()
             .to_le_bytes(),
     );
-    hash.update(serde_json::to_vec(&json)?);
+    hash.update(serde_json::to_vec(json)?);
     Ok(format!("{:x}", hash.finalize()))
+}
+
+fn revision(input: &mut File) -> Result<String, ModelError> {
+    let stat = input.metadata()?;
+    let (_, json, _) = header(input)?;
+    revision_from_parts(&stat, &json)
 }
 
 pub fn read_model_metadata(path: impl AsRef<Path>) -> Result<ModelMetadataView, ModelError> {
@@ -90,6 +97,7 @@ pub fn read_model_metadata(path: impl AsRef<Path>) -> Result<ModelMetadataView, 
     };
     let revision = if editable {
         let mut file = File::open(&inspection.path)?;
+        let stat = file.metadata()?;
         let (_, json, _) = header(&mut file)?;
         if let Some(info) = json.pointer("/metadata/libraryInfo") {
             fields.author = info["author"].as_str().unwrap_or_default().into();
@@ -104,7 +112,7 @@ pub fn read_model_metadata(path: impl AsRef<Path>) -> Result<ModelMetadataView, 
                 })
                 .unwrap_or_default();
         }
-        revision(&mut file)?
+        revision_from_parts(&stat, &json)?
     } else {
         String::new()
     };
@@ -143,12 +151,13 @@ pub fn edit_model_metadata(
         return Err(invalid("model display metadata exceeds limits"));
     }
     let mut input = File::open(&path)?;
-    if revision(&mut input)? != expected_revision {
+    let stat = input.metadata()?;
+    let (mut hdr, mut json, mut directory) = header(&mut input)?;
+    if revision_from_parts(&stat, &json)? != expected_revision {
         return Err(invalid(
             "model changed on disk; reload its metadata before saving",
         ));
     }
-    let (mut hdr, mut json, mut directory) = header(&mut input)?;
     json["manifest"]["display_name"] = edit.display_name.into();
     json["manifest"]["source"] = edit.source.into();
     json["manifest"]["notes"] = serde_json::to_value(edit.notes)?;

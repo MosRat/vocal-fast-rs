@@ -137,24 +137,24 @@ pub(crate) fn load_rvc_onnx(
             "ONNX opset is outside the supported RVC export range 13..18".into(),
         ));
     }
-    let graph = model
+    let mut graph = model
         .graph
         .ok_or_else(|| ModelError::UnsupportedModel("ONNX graph is missing".into()))?;
-    let init_names: HashSet<_> = graph.initializers.iter().map(|x| x.name.as_str()).collect();
-    let produced: HashSet<_> = graph
+    let init_names: HashSet<String> = graph.initializers.iter().map(|x| x.name.clone()).collect();
+    let produced: HashSet<&str> = graph
         .nodes
         .iter()
         .flat_map(|n| n.outputs.iter().map(String::as_str))
         .collect();
-    let inputs: Vec<_> = graph
+    let inputs: Vec<&ValueInfoProto> = graph
         .inputs
         .iter()
-        .filter(|x| !produced.contains(x.name.as_str()) && !init_names.contains(x.name.as_str()))
+        .filter(|x| !produced.contains(x.name.as_str()) && !init_names.contains(&x.name))
         .collect();
-    let input_names: HashSet<_> = inputs.iter().map(|x| x.name.as_str()).collect();
+    let input_names: HashSet<&str> = inputs.iter().map(|x| x.name.as_str()).collect();
     validate_operator_set(&graph.nodes)?;
     let mut tensors = Vec::with_capacity(graph.initializers.len());
-    for initializer in &graph.initializers {
+    for initializer in &mut graph.initializers {
         tensors.push(decode_initializer(initializer)?);
     }
     let tensor_names: HashSet<_> = tensors.iter().map(|t| t.name.as_str()).collect();
@@ -201,7 +201,7 @@ pub(crate) fn load_rvc_onnx(
     let entries = canonicalize_initializers(&graph, tensors)?;
     let canonical_tensors = entries
         .iter()
-        .map(|entry| entry.tensor.clone())
+        .map(|entry| &entry.tensor)
         .collect::<Vec<_>>();
     let config = infer_onnx_config(manifest, &graph, &canonical_tensors)?;
     let mut metadata = metadata;
@@ -212,7 +212,7 @@ pub(crate) fn load_rvc_onnx(
 fn infer_onnx_config(
     manifest: &RvcModelManifest,
     graph: &GraphProto,
-    tensors: &[Tensor],
+    tensors: &[&Tensor],
 ) -> Result<RvcSynthConfig, ModelError> {
     let attr = |node: &NodeProto, name: &str| -> Option<Vec<u64>> {
         node.attributes
@@ -714,7 +714,7 @@ fn value_info_json(value: &ValueInfoProto) -> Value {
     json!({"name": value.name, "shape": shape_of(value).unwrap_or_default()})
 }
 
-fn decode_initializer(tensor: &TensorProto) -> Result<Tensor, ModelError> {
+fn decode_initializer(tensor: &mut TensorProto) -> Result<Tensor, ModelError> {
     if tensor.name.is_empty() {
         return Err(ModelError::UnsupportedModel(
             "ONNX initializer has no name".into(),
@@ -752,7 +752,7 @@ fn decode_initializer(tensor: &TensorProto) -> Result<Tensor, ModelError> {
         .try_fold(1_u64, |a, &b| a.checked_mul(b as u64))
         .ok_or_else(|| ModelError::UnsupportedModel("ONNX initializer shape overflows".into()))?;
     let data = if !tensor.raw_data.is_empty() {
-        tensor.raw_data.clone()
+        std::mem::take(&mut tensor.raw_data)
     } else if dtype == TensorDType::F32 {
         tensor
             .float_data

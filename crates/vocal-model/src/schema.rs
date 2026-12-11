@@ -233,7 +233,7 @@ impl RvcSynthConfig {
 
     pub(crate) fn from_onnx_parts(
         manifest: &RvcModelManifest,
-        tensors: &[Tensor],
+        tensors: &[&Tensor],
         upsample_rates: Vec<u64>,
         upsample_kernels: Vec<u64>,
         resblock_dilations: Vec<Vec<u64>>,
@@ -343,7 +343,7 @@ impl RvcSynthConfig {
     pub(crate) fn from_pth(
         manifest: &RvcModelManifest,
         metadata: &Value,
-        tensors: &[Tensor],
+        tensors: &[&Tensor],
     ) -> Result<Self, ModelError> {
         let c = metadata
             .get("config")

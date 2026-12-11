@@ -77,10 +77,10 @@ impl CpuOfflinePipeline {
         config: vocal_cpu::CpuConfig,
     ) -> Result<Self, EngineError> {
         config.validate().map_err(backend_error)?;
-        let package =
-            vocal_model::load_voice_cache_shared(&sources.synth).map_err(backend_error)?;
+        let inspection =
+            vocal_model::inspect_model_artifact(&sources.synth).map_err(backend_error)?;
         Ok(Self {
-            sample_rate: package.manifest.sample_rate,
+            sample_rate: inspection.manifest.sample_rate,
             sources,
             config,
             trace_directory: None,
@@ -179,10 +179,10 @@ impl DirectMlOfflinePipeline {
         sources: OfflineModelSources,
         config: vocal_directml::DirectMlConfig,
     ) -> Result<Self, EngineError> {
-        let package =
-            vocal_model::load_voice_cache_shared(&sources.synth).map_err(backend_error)?;
+        let inspection =
+            vocal_model::inspect_model_artifact(&sources.synth).map_err(backend_error)?;
         Ok(Self {
-            sample_rate: package.manifest.sample_rate,
+            sample_rate: inspection.manifest.sample_rate,
             sources,
             config,
             trace_directory: None,
@@ -217,11 +217,9 @@ impl OfflineVoicePipeline for DirectMlOfflinePipeline {
             config.append_hubert_frame = false;
             config.f0 = vocal_directml::F0Config::FullWindow;
             config.debug_outputs = self.trace_directory.is_some();
-            let package =
-                vocal_model::load_voice_cache_shared(&self.sources.synth).map_err(backend_error)?;
-            let has_index = vocal_model::RetrievalIndex::from_package(&package)
-                .map_err(backend_error)?
-                .is_some();
+            let inspection =
+                vocal_model::inspect_model_artifact(&self.sources.synth).map_err(backend_error)?;
+            let has_index = inspection.components.retrieval.present;
             let sources = vocal_directml::DirectMlSources {
                 synth: self.sources.synth.clone(),
                 hubert: self.sources.hubert.clone(),
@@ -315,9 +313,9 @@ impl TensorRtOfflinePipeline {
         config.build.dispatch_tune = vocal_tensorrt::DispatchTune::Auto;
         config.build.debug_outputs |= config.diagnostics.debug_graph_outputs;
         config.build.rmvpe_debug_outputs |= config.diagnostics.rmvpe_debug_outputs;
-        let package =
-            vocal_model::load_voice_cache_shared(&sources.synth).map_err(backend_error)?;
-        config.build.rvc_version = package.manifest.rvc_version().map_err(backend_error)?;
+        let inspection =
+            vocal_model::inspect_model_artifact(&sources.synth).map_err(backend_error)?;
+        config.build.rvc_version = inspection.manifest.rvc_version().map_err(backend_error)?;
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         "vocal-offline-full-v1".hash(&mut hash);
         // RTX embeds this process-wide NVIDIA setting in serialized plans and
@@ -334,7 +332,7 @@ impl TensorRtOfflinePipeline {
             .map_err(backend_error)?
             .hash(&mut hash);
         Ok(Self {
-            sample_rate: package.manifest.sample_rate,
+            sample_rate: inspection.manifest.sample_rate,
             sources,
             root,
             config,
@@ -358,18 +356,16 @@ impl TensorRtOfflinePipeline {
             .join("tensorrt")
             .join(format!("{:016x}-{samples}", self.fingerprint));
         let manifest = dir.join("pipeline.json");
-        let package =
-            vocal_model::load_voice_cache_shared(&self.sources.synth).map_err(backend_error)?;
+        let (vfrm_manifest, _metadata, synth_config) =
+            vocal_model::read_rvc_synth_header(&self.sources.synth).map_err(backend_error)?;
+        let rvc_version = vfrm_manifest.rvc_version().map_err(backend_error)?;
         let cached = std::fs::read(&manifest)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<RvcTrtPipelineArtifacts>(&bytes).ok())
             .filter(|a| {
                 a.profile.offline
                     && a.profile.max_samples as usize == samples
-                    && package
-                        .manifest
-                        .rvc_version()
-                        .is_ok_and(|v| a.rvc_version == v)
+                    && a.rvc_version == rvc_version
                     && [
                         &a.hubert_plan,
                         &a.rmvpe_plan,
@@ -382,6 +378,8 @@ impl TensorRtOfflinePipeline {
         let artifacts = if let Some(cached) = cached {
             cached
         } else {
+            let package =
+                vocal_model::load_voice_cache_shared(&self.sources.synth).map_err(backend_error)?;
             let profile = RvcTrtProfile::for_offline(samples).map_err(backend_error)?;
             tracing::info!(samples, path = %dir.display(), "building offline TensorRT plans");
             let mut config = self.config.clone();
@@ -403,6 +401,7 @@ impl TensorRtOfflinePipeline {
                 },
             )
             .map_err(backend_error)?;
+            drop(package);
             let temp = manifest.with_extension("json.tmp");
             std::fs::write(
                 &temp,
@@ -412,17 +411,19 @@ impl TensorRtOfflinePipeline {
             std::fs::rename(&temp, &manifest).map_err(backend_error)?;
             artifacts
         };
-        let index = vocal_model::RetrievalIndex::from_package(&package).map_err(backend_error)?;
+        let index = vocal_model::RetrievalIndex::from_vfrm_path(&self.sources.synth)
+            .map_err(backend_error)?;
         let mut diagnostics = self.config.diagnostics.clone();
         diagnostics.debug_intermediates = self.trace_directory.is_some();
         let pipeline = RvcTrtPipeline::load_with_runtime_config_and_retrieval(
             &artifacts,
-            package.validate_rvc_synth().map_err(backend_error)?,
+            synth_config,
             self.config.runtime.clone(),
             diagnostics,
             index.as_ref(),
         )
         .map_err(backend_error)?;
+        drop(index);
         self.pipeline = Some(pipeline);
         Ok(())
     }

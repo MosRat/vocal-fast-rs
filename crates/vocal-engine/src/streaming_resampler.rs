@@ -32,14 +32,29 @@ impl ModelInputResampler {
         })
     }
 
-    pub(crate) fn process(&mut self, mono: &[f32]) -> Result<Vec<f32>, EngineError> {
-        let mut output = Vec::new();
+    pub(crate) fn reset(&mut self) {
+        self.converter.reset();
+        self.scratch.clear();
+    }
+
+    pub(crate) fn process_into(
+        &mut self,
+        mono: &[f32],
+        output: &mut Vec<f32>,
+    ) -> Result<(), EngineError> {
         for chunk in mono.chunks(self.max_frames) {
             self.converter
                 .process(chunk, &mut self.scratch)
                 .map_err(|error| EngineError::InvalidInput(error.to_string()))?;
             output.extend_from_slice(&self.scratch);
         }
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "tensorrt-rtx"))]
+    pub(crate) fn process(&mut self, mono: &[f32]) -> Result<Vec<f32>, EngineError> {
+        let mut output = Vec::new();
+        self.process_into(mono, &mut output)?;
         Ok(output)
     }
 }

@@ -51,6 +51,7 @@ impl GraphStreamConfig {
 #[derive(Default)]
 pub(crate) struct StreamingBackendAdapter {
     input: Option<(AudioFormat, crate::streaming_resampler::ModelInputResampler)>,
+    mono_scratch: Vec<f32>,
 }
 
 #[cfg(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx"))]
@@ -59,6 +60,42 @@ impl StreamingBackendAdapter {
         self.input.as_ref().map(|(format, _)| *format)
     }
 
+    pub(crate) fn reset(&mut self) {
+        if let Some((_, converter)) = &mut self.input {
+            converter.reset();
+        }
+        self.mono_scratch.clear();
+    }
+
+    /// Convert interleaved caller samples to mono and append resampled 16 kHz
+    /// samples directly into `internal_out`, returning the caller frame count
+    /// without per-callback heap allocations.
+    pub(crate) fn input_into(
+        &mut self,
+        format: AudioFormat,
+        samples: &[f32],
+        internal_out: &mut Vec<f32>,
+    ) -> Result<usize, EngineError> {
+        let converter = match &mut self.input {
+            Some((previous, converter)) if *previous == format => converter,
+            slot => {
+                let converter =
+                    crate::streaming_resampler::ModelInputResampler::new(format.sample_rate)?;
+                &mut slot.insert((format, converter)).1
+            }
+        };
+        let channels = format.channels as usize;
+        let frames = samples.len() / channels.max(1);
+        if channels <= 1 {
+            converter.process_into(samples, internal_out)?;
+        } else {
+            to_mono_into(format, samples, &mut self.mono_scratch);
+            converter.process_into(&self.mono_scratch, internal_out)?;
+        }
+        Ok(frames)
+    }
+
+    #[cfg(feature = "tensorrt-rtx")]
     pub(crate) fn input(
         &mut self,
         format: AudioFormat,
@@ -77,6 +114,7 @@ impl StreamingBackendAdapter {
         Ok((mono, internal))
     }
 
+    #[cfg(test)]
     pub(crate) fn output(mono: &[f32], channels: u16) -> Result<Vec<f32>, EngineError> {
         if mono.iter().any(|sample| !sample.is_finite()) {
             return Err(EngineError::BackendUnavailable(
@@ -84,6 +122,39 @@ impl StreamingBackendAdapter {
             ));
         }
         Ok(interleave(mono, channels))
+    }
+
+    pub(crate) fn output_owned(mono: Vec<f32>, channels: u16) -> Result<Vec<f32>, EngineError> {
+        if mono.iter().any(|sample| !sample.is_finite()) {
+            return Err(EngineError::BackendUnavailable(
+                "inference produced non-finite audio".into(),
+            ));
+        }
+        if channels <= 1 {
+            Ok(mono)
+        } else {
+            Ok(interleave(&mono, channels))
+        }
+    }
+}
+
+#[cfg(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx"))]
+fn to_mono_into(format: AudioFormat, samples: &[f32], out: &mut Vec<f32>) {
+    let channels = format.channels as usize;
+    out.clear();
+    if channels == 1 {
+        out.extend_from_slice(samples);
+    } else if channels == 2 {
+        out.reserve(samples.len() / 2);
+        for &[l, r] in samples.as_chunks::<2>().0 {
+            out.push((l + r) * 0.5);
+        }
+    } else {
+        let inv = 1.0 / channels as f32;
+        out.reserve(samples.len() / channels);
+        for frame in samples.chunks_exact(channels) {
+            out.push(frame.iter().sum::<f32>() * inv);
+        }
     }
 }
 
@@ -93,9 +164,10 @@ pub(crate) fn to_mono(format: AudioFormat, samples: &[f32]) -> Vec<f32> {
     if channels == 1 {
         return samples.to_vec();
     }
+    let inv = 1.0 / channels as f32;
     samples
         .chunks_exact(channels)
-        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+        .map(|frame| frame.iter().sum::<f32>() * inv)
         .collect()
 }
 
@@ -103,6 +175,9 @@ pub(crate) fn to_mono(format: AudioFormat, samples: &[f32]) -> Vec<f32> {
 /// count.  Every channel receives the same converted voice signal.
 pub(crate) fn interleave(mono: &[f32], channels: u16) -> Vec<f32> {
     let channels = channels.max(1) as usize;
+    if channels == 1 {
+        return mono.to_vec();
+    }
     let mut output = Vec::with_capacity(mono.len().saturating_mul(channels));
     for &sample in mono {
         output.extend(std::iter::repeat_n(sample, channels));
@@ -142,16 +217,13 @@ fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
-/// A reusable fixed-size internal-rate window for TensorRT profiles.
+/// A reusable fixed-size internal-rate window for neural backends.
 ///
-/// The history contains only real input samples.  Until a complete window is
-/// available, the left side is zero padded; once full, the oldest samples are
-/// discarded in place.  The returned `Vec` is owned by the adapter and is
-/// reused on the next call, so no device buffer is involved in this boundary.
+/// The single pre-zeroed buffer starts filled with silence and shifts in place
+/// as new blocks arrive, avoiding duplicate history + scratch storage.
 pub(crate) struct StreamingWindow {
     target_samples: usize,
-    history: Vec<f32>,
-    scratch: Vec<f32>,
+    buffer: Vec<f32>,
 }
 
 impl StreamingWindow {
@@ -163,8 +235,7 @@ impl StreamingWindow {
         }
         Ok(Self {
             target_samples,
-            history: Vec::with_capacity(target_samples),
-            scratch: Vec::with_capacity(target_samples),
+            buffer: vec![0.0; target_samples],
         })
     }
 
@@ -173,8 +244,7 @@ impl StreamingWindow {
     }
 
     pub(crate) fn reset(&mut self) {
-        self.history.clear();
-        self.scratch.clear();
+        self.buffer.fill(0.0);
     }
 
     pub(crate) fn push(&mut self, samples: &[f32]) -> Result<&[f32], EngineError> {
@@ -190,53 +260,64 @@ impl StreamingWindow {
                 self.target_samples
             )));
         }
-        self.history.extend_from_slice(samples);
-        if self.history.len() > self.target_samples {
-            let keep_from = self.history.len() - self.target_samples;
-            self.history.drain(..keep_from);
-        }
-        self.scratch.clear();
-        self.scratch
-            .resize(self.target_samples.saturating_sub(self.history.len()), 0.0);
-        self.scratch.extend_from_slice(&self.history);
-        Ok(&self.scratch)
+        let shift = samples.len();
+        self.buffer.copy_within(shift.., 0);
+        self.buffer[self.target_samples - shift..].copy_from_slice(samples);
+        Ok(&self.buffer)
     }
 }
 
 /// Buffers the public callback stream until the fixed realtime inference
 /// block is available, and retains generated samples until the next callback
-/// can consume them.  Keeping this state independent of TensorRT makes the
-/// boundary easy to exercise without a CUDA device and gives future streaming
-/// backends the same callback contract.
+/// can consume them. Uses exact fractional error diffusion for non-integer
+/// sample-rate ratios so `pending_output` never drifts or grows unboundedly.
 #[derive(Default)]
 pub(crate) struct RealtimeBufferState {
     pending_internal: Vec<f32>,
-    pending_source: Vec<f32>,
     pending_output: VecDeque<f32>,
+    output_rate_rem: u64,
 }
 
 impl RealtimeBufferState {
-    pub(crate) fn append_input(&mut self, internal: &[f32], source: &[f32]) {
-        self.pending_internal.extend_from_slice(internal);
-        self.pending_source.extend_from_slice(source);
+    #[cfg(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx"))]
+    pub(crate) fn pending_internal_mut(&mut self) -> &mut Vec<f32> {
+        &mut self.pending_internal
     }
 
-    /// Remove one complete internal-rate inference block.  The source-rate
-    /// companion may be shorter by one rounded sample for uncommon rates; in
-    /// that case the available source samples are returned and inference still
-    /// advances on the exact internal block.
-    pub(crate) fn take_input_chunk(
+    #[cfg(test)]
+    pub(crate) fn append_internal(&mut self, internal: &[f32]) {
+        self.pending_internal.extend_from_slice(internal);
+    }
+
+    /// Remove one complete internal-rate inference block into caller scratch,
+    /// avoiding a fresh `Vec` allocation per chunk.
+    pub(crate) fn take_internal_chunk_into(
         &mut self,
         target_internal: usize,
-        target_source: usize,
-    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        dst: &mut Vec<f32>,
+    ) -> bool {
         if target_internal == 0 || self.pending_internal.len() < target_internal {
-            return None;
+            return false;
         }
-        let internal = self.pending_internal.drain(..target_internal).collect();
-        let source_len = target_source.min(self.pending_source.len());
-        let source = self.pending_source.drain(..source_len).collect();
-        Some((internal, source))
+        dst.clear();
+        dst.extend_from_slice(&self.pending_internal[..target_internal]);
+        let remaining = self.pending_internal.len() - target_internal;
+        if remaining > 0 {
+            self.pending_internal.copy_within(target_internal.., 0);
+        }
+        self.pending_internal.truncate(remaining);
+        true
+    }
+
+    /// Compute the exact output frame count for one `internal_len` 16 kHz block
+    /// at `output_rate` with fractional error diffusion, preventing unbounded
+    /// queue growth at non-integer ratios such as 44.1 kHz or 22.05 kHz.
+    #[cfg(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx"))]
+    pub(crate) fn next_output_frames(&mut self, internal_len: usize, output_rate: u32) -> usize {
+        let num = internal_len as u64 * u64::from(output_rate) + self.output_rate_rem;
+        let frames = (num / 16_000) as usize;
+        self.output_rate_rem = num % 16_000;
+        frames
     }
 
     pub(crate) fn append_output(&mut self, output: &[f32]) {
@@ -248,8 +329,19 @@ impl RealtimeBufferState {
     /// reached the fixed inference size.
     pub(crate) fn take_output(&mut self, frames: usize) -> Vec<f32> {
         let mut output = Vec::with_capacity(frames);
-        for _ in 0..frames {
-            output.push(self.pending_output.pop_front().unwrap_or(0.0));
+        let available = self.pending_output.len().min(frames);
+        if available > 0 {
+            let (front, back) = self.pending_output.as_slices();
+            let take_front = front.len().min(available);
+            output.extend_from_slice(&front[..take_front]);
+            let take_back = available - take_front;
+            if take_back > 0 {
+                output.extend_from_slice(&back[..take_back]);
+            }
+            self.pending_output.drain(..available);
+        }
+        if available < frames {
+            output.resize(frames, 0.0);
         }
         output
     }
@@ -260,19 +352,14 @@ impl RealtimeBufferState {
     }
 
     #[cfg(test)]
-    fn pending_source_len(&self) -> usize {
-        self.pending_source.len()
-    }
-
-    #[cfg(test)]
     fn pending_output_len(&self) -> usize {
         self.pending_output.len()
     }
 
     pub(crate) fn reset(&mut self) {
         self.pending_internal.clear();
-        self.pending_source.clear();
         self.pending_output.clear();
+        self.output_rate_rem = 0;
     }
 }
 
@@ -314,28 +401,29 @@ mod tests {
     #[test]
     fn realtime_buffers_wait_for_a_complete_fixed_chunk() {
         let mut buffers = RealtimeBufferState::default();
+        let mut chunk = Vec::new();
         for _ in 0..24 {
-            buffers.append_input(&[1.0; 160], &[2.0; 480]);
-            assert!(buffers.take_input_chunk(4_000, 12_000).is_none());
+            buffers.append_internal(&[1.0; 160]);
+            assert!(!buffers.take_internal_chunk_into(4_000, &mut chunk));
         }
-        buffers.append_input(&[1.0; 160], &[2.0; 480]);
-        let (internal, source) = buffers
-            .take_input_chunk(4_000, 12_000)
-            .expect("25 callbacks form one 4000-sample internal block");
-        assert_eq!(internal.len(), 4_000);
-        assert_eq!(source.len(), 12_000);
+        buffers.append_internal(&[1.0; 160]);
+        assert!(
+            buffers.take_internal_chunk_into(4_000, &mut chunk),
+            "25 callbacks form one 4000-sample internal block"
+        );
+        assert_eq!(chunk.len(), 4_000);
         assert_eq!(buffers.pending_internal_len(), 0);
-        assert_eq!(buffers.pending_source_len(), 0);
     }
 
     #[test]
     fn realtime_buffers_keep_a_partial_tail_until_the_next_chunk() {
         let mut buffers = RealtimeBufferState::default();
-        buffers.append_input(&[1.0; 3_200], &[2.0; 9_600]);
-        assert!(buffers.take_input_chunk(4_000, 12_000).is_none());
+        let mut chunk = Vec::new();
+        buffers.append_internal(&[1.0; 3_200]);
+        assert!(!buffers.take_internal_chunk_into(4_000, &mut chunk));
         assert_eq!(buffers.pending_internal_len(), 3_200);
-        buffers.append_input(&[1.0; 800], &[2.0; 2_400]);
-        assert!(buffers.take_input_chunk(4_000, 12_000).is_some());
+        buffers.append_internal(&[1.0; 800]);
+        assert!(buffers.take_internal_chunk_into(4_000, &mut chunk));
         assert_eq!(buffers.pending_internal_len(), 0);
     }
 
@@ -345,11 +433,10 @@ mod tests {
         buffers.append_output(&[1.0, 2.0]);
         assert_eq!(buffers.take_output(4), vec![1.0, 2.0, 0.0, 0.0]);
         assert_eq!(buffers.pending_output_len(), 0);
-        buffers.append_input(&[1.0], &[2.0]);
+        buffers.append_internal(&[1.0]);
         buffers.append_output(&[3.0]);
         buffers.reset();
         assert_eq!(buffers.pending_internal_len(), 0);
-        assert_eq!(buffers.pending_source_len(), 0);
         assert_eq!(buffers.pending_output_len(), 0);
     }
 

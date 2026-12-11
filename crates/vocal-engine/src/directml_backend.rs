@@ -48,6 +48,7 @@ pub struct DirectMlEngine {
     stream: DirectMlStreamConfig,
     window: StreamingWindow,
     buffers: RealtimeBufferState,
+    chunk_scratch: Vec<f32>,
     joiner: StreamingOutputJoiner,
     warmup_remaining: usize,
     speaker: usize,
@@ -79,19 +80,21 @@ impl DirectMlEngine {
         model
             .validate()
             .map_err(|e| EngineError::InvalidConfig(e.to_string()))?;
-        let package =
-            vocal_model::load_voice_cache_shared(&sources.synth).map_err(backend_error)?;
+        let inspection =
+            vocal_model::inspect_model_artifact(&sources.synth).map_err(backend_error)?;
         let selected_version =
             vocal_model::RvcVersion::from_labels(&model.version, &model.architecture)
                 .map_err(backend_error)?;
-        let package_version = package.manifest.rvc_version().map_err(backend_error)?;
+        let package_version = inspection.manifest.rvc_version().map_err(backend_error)?;
         if selected_version != package_version {
             return Err(EngineError::InvalidConfig(
                 "DirectML Synth package and selected model disagree on RVC v1/v2 feature contract"
                     .into(),
             ));
         }
-        if package.manifest.id != model.id || package.manifest.sample_rate != model.sample_rate {
+        if inspection.manifest.id != model.id
+            || inspection.manifest.sample_rate != model.sample_rate
+        {
             return Err(EngineError::InvalidConfig(
                 "DML Synth package does not match selected model".into(),
             ));
@@ -118,11 +121,13 @@ impl DirectMlEngine {
             stream.crossfade_samples_16k,
             stream.sola_search_samples_16k,
         );
+        let chunk_capacity = stream.chunk_samples_16k;
         Ok(Self {
             pipeline,
             stream,
             window,
             buffers: RealtimeBufferState::default(),
+            chunk_scratch: Vec::with_capacity(chunk_capacity),
             joiner,
             warmup_remaining,
             speaker,
@@ -154,7 +159,7 @@ impl DirectMlEngine {
             0
         };
         self.last_gpu_ms = None;
-        self.adapter = StreamingBackendAdapter::default();
+        self.adapter.reset();
 
         self.status.ready();
         Ok(())
@@ -164,6 +169,7 @@ impl DirectMlEngine {
         &mut self,
         format: AudioFormat,
         internal: &[f32],
+        frames: usize,
         config: ConversionConfig,
     ) -> Result<Vec<f32>, EngineError> {
         let wave = self.window.push(internal)?;
@@ -180,7 +186,6 @@ impl DirectMlEngine {
             .process(wave, &controls)
             .map_err(backend_error)?;
         self.last_gpu_ms = Some(result.gpu_ms);
-        let frames = crate::pipeline::resampled_len(internal.len(), 16000, format.sample_rate);
         if self.warmup_remaining > 0 {
             self.warmup_remaining -= 1;
             return Ok(vec![0.; frames]);
@@ -228,24 +233,28 @@ impl DirectMlEngine {
                 self.stream.sola_search_samples_16k,
             );
         }
-        let (mono, internal) = self.adapter.input(format, samples)?;
-        self.buffers.append_input(&internal, &mono);
-        let source_chunk = crate::pipeline::resampled_len(
-            self.stream.chunk_samples_16k,
-            16000,
-            format.sample_rate,
-        );
-        while let Some((internal, _source)) = self
+        let input_frames =
+            self.adapter
+                .input_into(format, samples, self.buffers.pending_internal_mut())?;
+        let chunk_16k = self.stream.chunk_samples_16k;
+        while self
             .buffers
-            .take_input_chunk(self.stream.chunk_samples_16k, source_chunk)
+            .take_internal_chunk_into(chunk_16k, &mut self.chunk_scratch)
         {
-            let output = self.infer(format, &internal, config)?;
+            let frames = self
+                .buffers
+                .next_output_frames(self.chunk_scratch.len(), format.sample_rate);
+            let chunk = std::mem::take(&mut self.chunk_scratch);
+            let output = self.infer(format, &chunk, frames, config);
+            self.chunk_scratch = chunk;
+            let output = output?;
             self.buffers.append_output(&output);
         }
-        let output = self.buffers.take_output(mono.len());
-        let samples = StreamingBackendAdapter::output(&output, format.channels)?;
-        self.metrics.input_frames += mono.len() as u64;
-        self.metrics.output_frames += output.len() as u64;
+        let output = self.buffers.take_output(input_frames);
+        let output_frames = output.len() as u64;
+        let samples = StreamingBackendAdapter::output_owned(output, format.channels)?;
+        self.metrics.input_frames += input_frames as u64;
+        self.metrics.output_frames += output_frames;
         self.metrics.processing_micros += started.elapsed().as_micros() as u64;
         Ok(AudioChunk {
             format,

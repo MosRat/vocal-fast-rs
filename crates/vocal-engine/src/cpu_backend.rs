@@ -16,6 +16,7 @@ pub struct CpuEngine {
     stream: CpuStreamConfig,
     window: StreamingWindow,
     buffers: RealtimeBufferState,
+    chunk_scratch: Vec<f32>,
     joiner: StreamingOutputJoiner,
     speaker: usize,
     warmup: usize,
@@ -103,12 +104,12 @@ impl CpuEngine {
         model
             .validate()
             .map_err(|e| EngineError::InvalidConfig(e.to_string()))?;
-        let package = vocal_model::load_voice_cache_shared(&sources.synth).map_err(cpu_error)?;
-        let c = package.validate_rvc_synth().map_err(cpu_error)?;
+        let (manifest, _metadata, c) =
+            vocal_model::read_rvc_synth_header(&sources.synth).map_err(cpu_error)?;
         let selected_version =
             vocal_model::RvcVersion::from_labels(&model.version, &model.architecture)
                 .map_err(cpu_error)?;
-        let package_version = package.manifest.rvc_version().map_err(cpu_error)?;
+        let package_version = manifest.rvc_version().map_err(cpu_error)?;
         if selected_version != package_version
             || c.feature_width as usize != selected_version.feature_width()
         {
@@ -117,7 +118,7 @@ impl CpuEngine {
                     .into(),
             ));
         }
-        if package.manifest.id != model.id
+        if manifest.id != model.id
             || c.sample_rate != model.sample_rate
             || speaker >= c.speakers as usize
         {
@@ -125,7 +126,6 @@ impl CpuEngine {
                 "CPU graph sources or speaker do not match the selected model".into(),
             ));
         }
-        drop(package);
         let pipeline = match recipe {
             Some(recipe) => CpuPipeline::from_sources_quantized(sources, config, recipe),
             None => CpuPipeline::from_sources(sources, config),
@@ -153,6 +153,7 @@ impl CpuEngine {
         } else {
             0
         };
+        let chunk_capacity = stream.chunk_samples_16k;
         Ok(Self {
             window: StreamingWindow::new(pipeline.config.window_samples)?,
             joiner: StreamingOutputJoiner::new(
@@ -165,6 +166,7 @@ impl CpuEngine {
             speaker,
             warmup,
             buffers: RealtimeBufferState::default(),
+            chunk_scratch: Vec::with_capacity(chunk_capacity),
             adapter: StreamingBackendAdapter::default(),
             status: EngineStatus {
                 state: EngineLifecycle::Ready,
@@ -193,18 +195,18 @@ impl CpuEngine {
                 self.stream.sola_search_samples_16k,
             );
         }
-        let (mono, internal) = self.adapter.input(format, samples)?;
-        self.buffers.append_input(&internal, &mono);
-        let source_chunk = crate::pipeline::resampled_len(
-            self.stream.chunk_samples_16k,
-            16000,
-            format.sample_rate,
-        );
-        while let Some((internal, _source)) = self
+        let input_frames =
+            self.adapter
+                .input_into(format, samples, self.buffers.pending_internal_mut())?;
+        let chunk_16k = self.stream.chunk_samples_16k;
+        while self
             .buffers
-            .take_input_chunk(self.stream.chunk_samples_16k, source_chunk)
+            .take_internal_chunk_into(chunk_16k, &mut self.chunk_scratch)
         {
-            let wave = self.window.push(&internal)?;
+            let source_chunk = self
+                .buffers
+                .next_output_frames(self.chunk_scratch.len(), format.sample_rate);
+            let wave = self.window.push(&self.chunk_scratch)?;
             let result = self
                 .pipeline
                 .process(wave, conversion, self.speaker, false)
@@ -252,10 +254,11 @@ impl CpuEngine {
             };
             self.buffers.append_output(&output);
         }
-        let output = self.buffers.take_output(mono.len());
-        let samples = StreamingBackendAdapter::output(&output, format.channels)?;
-        self.metrics.input_frames += mono.len() as u64;
-        self.metrics.output_frames += output.len() as u64;
+        let output = self.buffers.take_output(input_frames);
+        let output_frames = output.len() as u64;
+        let samples = StreamingBackendAdapter::output_owned(output, format.channels)?;
+        self.metrics.input_frames += input_frames as u64;
+        self.metrics.output_frames += output_frames;
         self.metrics.processing_micros += start.elapsed().as_micros() as u64;
         Ok(AudioChunk {
             format,
@@ -274,7 +277,7 @@ impl InferenceEngine for CpuEngine {
         self.buffers.reset();
         self.joiner.reset();
 
-        self.adapter = StreamingBackendAdapter::default();
+        self.adapter.reset();
         self.warmup = if self.stream.warmup {
             self.pipeline
                 .config

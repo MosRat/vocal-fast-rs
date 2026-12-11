@@ -5,10 +5,14 @@
 //! the VFRM schema and pipeline manifest, converting interleaved audio to the
 //! fixed internal window, and restoring the caller's format and duration.
 
+use std::borrow::Cow;
 use std::time::Instant;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-use vocal_model::{ModelPackage, RetrievalIndex, RvcSynthConfig, load_voice_cache_shared};
+use vocal_model::{ModelPackage, RetrievalIndex, RvcSynthConfig, read_rvc_synth_header};
 use vocal_types::{AudioChunk, AudioFormat, ConversionConfig, LatencyMetrics, ModelDescriptor};
 
 use crate::{
@@ -87,13 +91,22 @@ impl TensorRtBackendConfig {
     }
 }
 
+enum RetrievalReloadSource {
+    None,
+    /// Reload FAISS index directly from disk only when an idle pipeline reload
+    /// occurs, avoiding 150-600 MiB of permanent steady-state host RAM retention.
+    VfrmPath(PathBuf),
+    /// Fallback for synthetic in-memory packages constructed without a file path.
+    InMemory(RetrievalIndex),
+}
+
 /// A streaming engine backed by HuBERT, RMVPE, the native frontend, and the
 /// native Synth graph.  All CUDA state remains inside `RvcTrtPipeline`; this
 /// type is `Send` and can be moved into the runtime's worker thread.
 pub struct TensorRtEngine {
-    dump_directory: Option<std::path::PathBuf>,
+    dump_directory: Option<PathBuf>,
     pipeline: RvcTrtPipeline,
-    retrieval: Option<RetrievalIndex>,
+    retrieval_source: RetrievalReloadSource,
     window: StreamingWindow,
     synth_config: RvcSynthConfig,
     model_sample_rate: u32,
@@ -105,6 +118,7 @@ pub struct TensorRtEngine {
     realtime_config: RvcRealtimeConfig,
     stream_config: RvcRealtimeConfig,
     realtime_buffers: RealtimeBufferState,
+    chunk_scratch: Vec<f32>,
     adapter: StreamingBackendAdapter,
 }
 
@@ -125,9 +139,49 @@ impl TensorRtEngine {
             .validate()
             .map_err(|error| EngineError::InvalidConfig(error.to_string()))?;
         let artifacts = read_artifacts(&backend.artifacts_path)?;
-        let package = load_voice_cache_shared(&backend.model_package_path)
-            .map_err(|error| backend_error("load VFRM package", error))?;
-        Self::from_package_and_artifacts(model, &package, artifacts, backend)
+        // Read only the VFRM directory header + FAISS retrieval tensor so
+        // cached TensorRT plans never deserialize 200+ MiB of Synth weights.
+        let (manifest, _metadata, synth_config) =
+            read_rvc_synth_header(&backend.model_package_path)
+                .map_err(|error| backend_error("validate VFRM Synth header", error))?;
+        let selected_version =
+            vocal_model::RvcVersion::from_labels(&model.version, &model.architecture)
+                .map_err(|error| EngineError::InvalidConfig(error.to_string()))?;
+        let package_version = manifest
+            .rvc_version()
+            .map_err(|error| backend_error("validate VFRM RVC version", error))?;
+        if selected_version != package_version || selected_version != artifacts.rvc_version {
+            return Err(EngineError::InvalidConfig(
+                "TensorRT artifacts, Synth package, and selected model disagree on RVC v1/v2 feature contract".into(),
+            ));
+        }
+        if manifest.id != model.id {
+            return Err(EngineError::InvalidConfig(format!(
+                "VFRM package id {} does not match selected model {}",
+                manifest.id, model.id
+            )));
+        }
+        if synth_config.sample_rate != model.sample_rate {
+            return Err(EngineError::InvalidConfig(format!(
+                "Synth sample rate {} does not match model descriptor {}",
+                synth_config.sample_rate, model.sample_rate
+            )));
+        }
+        let retrieval = RetrievalIndex::from_vfrm_path(&backend.model_package_path)
+            .map_err(|error| backend_error("load FAISS retrieval index", error))?;
+        let retrieval_source = if retrieval.is_some() {
+            RetrievalReloadSource::VfrmPath(backend.model_package_path.clone())
+        } else {
+            RetrievalReloadSource::None
+        };
+        Self::finish_init(
+            model,
+            synth_config,
+            artifacts,
+            backend,
+            retrieval,
+            retrieval_source,
+        )
     }
 
     /// Construct from a package already owned by the runtime model loader.
@@ -140,15 +194,6 @@ impl TensorRtEngine {
         backend: TensorRtBackendConfig,
     ) -> Result<Self, EngineError> {
         let artifacts = read_artifacts(&backend.artifacts_path)?;
-        Self::from_package_and_artifacts(model, package, artifacts, backend)
-    }
-
-    fn from_package_and_artifacts(
-        model: ModelDescriptor,
-        package: &ModelPackage,
-        artifacts: RvcTrtPipelineArtifacts,
-        backend: TensorRtBackendConfig,
-    ) -> Result<Self, EngineError> {
         let synth_config = package
             .validate_rvc_synth()
             .map_err(|error| backend_error("validate VFRM Synth package", error))?;
@@ -178,17 +223,44 @@ impl TensorRtEngine {
         }
         let retrieval = RetrievalIndex::from_package(package)
             .map_err(|error| backend_error("load FAISS retrieval index", error))?;
+        let retrieval_source = if retrieval.is_none() {
+            RetrievalReloadSource::None
+        } else if !backend.model_package_path.as_os_str().is_empty() {
+            RetrievalReloadSource::VfrmPath(backend.model_package_path.clone())
+        } else {
+            RetrievalReloadSource::InMemory(retrieval.clone().unwrap())
+        };
+        Self::finish_init(
+            model,
+            synth_config,
+            artifacts,
+            backend,
+            retrieval,
+            retrieval_source,
+        )
+    }
+
+    fn finish_init(
+        model: ModelDescriptor,
+        synth_config: RvcSynthConfig,
+        artifacts: RvcTrtPipelineArtifacts,
+        backend: TensorRtBackendConfig,
+        retrieval: Option<RetrievalIndex>,
+        retrieval_source: RetrievalReloadSource,
+    ) -> Result<Self, EngineError> {
         validate_speaker(backend.speaker_id, &synth_config)?;
         let window_samples = backend
             .window_samples
             .unwrap_or_else(|| artifacts.profile.opt_samples.max(1) as usize);
         validate_window(&artifacts, window_samples)?;
         let pipeline = load_pipeline(&artifacts, &synth_config, &backend, retrieval.as_ref())?;
+        // GPU now owns the retrieval vectors; drop host copy immediately.
+        drop(retrieval);
         let window = StreamingWindow::new(window_samples)?;
         let realtime_config = realtime_config_for_window(window_samples);
         Ok(Self {
             pipeline,
-            retrieval,
+            retrieval_source,
             window,
             synth_config,
             model_sample_rate: model.sample_rate,
@@ -207,6 +279,7 @@ impl TensorRtEngine {
             realtime_config,
             stream_config: realtime_config,
             realtime_buffers: RealtimeBufferState::default(),
+            chunk_scratch: Vec::with_capacity(realtime_config.chunk_samples_16k),
             dump_directory: std::env::var_os("VOCAL_TRT_DUMP_STREAM_BLOCKS").map(Into::into),
             adapter: StreamingBackendAdapter::default(),
         })
@@ -222,7 +295,7 @@ impl TensorRtEngine {
         self.realtime_buffers.reset();
 
         self.last_timings = None;
-        self.adapter = StreamingBackendAdapter::default();
+        self.adapter.reset();
         self.status.ready();
         Ok(())
     }
@@ -278,12 +351,19 @@ impl TensorRtEngine {
             .window_samples
             .unwrap_or_else(|| artifacts.profile.opt_samples.max(1) as usize);
         validate_window(&artifacts, window_samples)?;
-        let pipeline = load_pipeline(
-            &artifacts,
-            &self.synth_config,
-            &backend,
-            self.retrieval.as_ref(),
-        )?;
+        let loaded_retrieval = match &self.retrieval_source {
+            RetrievalReloadSource::None => None,
+            RetrievalReloadSource::VfrmPath(path) => RetrievalIndex::from_vfrm_path(path)
+                .map_err(|error| backend_error("reload FAISS retrieval index", error))?,
+            RetrievalReloadSource::InMemory(_) => None,
+        };
+        let retrieval_ref = match (&self.retrieval_source, &loaded_retrieval) {
+            (RetrievalReloadSource::InMemory(index), _) => Some(index),
+            (_, Some(index)) => Some(index),
+            _ => None,
+        };
+        let pipeline = load_pipeline(&artifacts, &self.synth_config, &backend, retrieval_ref)?;
+        drop(loaded_retrieval);
         let window = StreamingWindow::new(window_samples)?;
         let realtime_config = realtime_config_for_window(window_samples);
         let joiner = StreamingOutputJoiner::new(
@@ -301,7 +381,7 @@ impl TensorRtEngine {
 
             self.speaker_id = backend.speaker_id;
             self.last_timings = None;
-            self.adapter = StreamingBackendAdapter::default();
+            self.adapter.reset();
             self.status.ready();
         }))
     }
@@ -331,33 +411,51 @@ impl TensorRtEngine {
             self.reset()?;
         }
         let started = Instant::now();
-        let (mono, internal) = self.adapter.input(format, samples)?;
-        let output_mono = if self.pipeline.config.uses_f0 {
-            self.realtime_buffers.append_input(&internal, &mono);
+        let (input_frames, output_mono) = if self.pipeline.config.uses_f0 {
+            let input_frames = self.adapter.input_into(
+                format,
+                samples,
+                self.realtime_buffers.pending_internal_mut(),
+            )?;
             let target_internal = self.stream_config.chunk_samples_16k.max(160);
-            let target_source =
-                crate::pipeline::resampled_len(target_internal, 16_000, format.sample_rate);
             let mut chunk_count = 0usize;
-            while let Some((chunk_internal, _chunk_source)) = self
+            while self
                 .realtime_buffers
-                .take_input_chunk(target_internal, target_source)
+                .take_internal_chunk_into(target_internal, &mut self.chunk_scratch)
             {
+                let block_frames = self
+                    .realtime_buffers
+                    .next_output_frames(self.chunk_scratch.len(), format.sample_rate);
+                let chunk = std::mem::take(&mut self.chunk_scratch);
                 let converted = self.infer_realtime_chunk(
                     format,
-                    &chunk_internal,
+                    &chunk,
+                    block_frames,
                     sequence.saturating_add(chunk_count as u64),
                     config,
-                )?;
+                );
+                self.chunk_scratch = chunk;
+                let converted = converted?;
                 self.realtime_buffers.append_output(&converted);
                 chunk_count = chunk_count.saturating_add(1);
             }
-            self.realtime_buffers.take_output(mono.len())
+            (
+                input_frames,
+                self.realtime_buffers.take_output(input_frames),
+            )
         } else {
-            self.infer_non_realtime_chunk(format, &internal, &mono, sequence, config)?
+            let (mono, internal) = self.adapter.input(format, samples)?;
+            let input_frames = mono.len();
+            let output_mono =
+                self.infer_non_realtime_chunk(format, &internal, &mono, sequence, config)?;
+            (input_frames, output_mono)
         };
-        let samples = StreamingBackendAdapter::output(&output_mono, format.channels)?;
         let frames = output_mono.len() as u64;
-        self.metrics.input_frames = self.metrics.input_frames.saturating_add(mono.len() as u64);
+        let samples = StreamingBackendAdapter::output_owned(output_mono, format.channels)?;
+        self.metrics.input_frames = self
+            .metrics
+            .input_frames
+            .saturating_add(input_frames as u64);
         self.metrics.output_frames = self.metrics.output_frames.saturating_add(frames);
         self.metrics.processing_micros = self
             .metrics
@@ -374,6 +472,7 @@ impl TensorRtEngine {
         &mut self,
         format: AudioFormat,
         internal: &[f32],
+        block_frames: usize,
         sequence: u64,
         config: ConversionConfig,
     ) -> Result<Vec<f32>, EngineError> {
@@ -384,8 +483,6 @@ impl TensorRtEngine {
             .process_realtime(window, self.speaker_id, advance_frames)
             .map_err(|error| backend_error("TensorRT inference", error))?;
         self.last_timings = Some(output.timings);
-        let block_frames =
-            crate::pipeline::resampled_len(internal.len(), 16_000, format.sample_rate);
         // New Synth plans crop after the encoder and already return the
         // publishable tail. Legacy plans return the complete decode and still
         // need the host-side skip_head crop. Length is the ABI-compatible
@@ -403,7 +500,7 @@ impl TensorRtEngine {
                     )
                 })?,
         );
-        let model_audio = if output.audio.len() >= full_audio_samples {
+        let model_audio: Cow<'_, [f32]> = if output.audio.len() >= full_audio_samples {
             crop_realtime_audio(
                 &output.audio,
                 output.rvc_frames,
@@ -411,7 +508,7 @@ impl TensorRtEngine {
                 full_audio_samples / output.rvc_frames.max(1),
             )
         } else {
-            output.audio
+            Cow::Borrowed(&output.audio)
         };
         // Missing startup history is already represented by left-padded
         // silence. Publishing the valid tail preserves the first utterance.
@@ -442,9 +539,7 @@ impl TensorRtEngine {
                 self.stream_config.sola_search_samples_16k,
             );
         }
-        let needed = self.output_joiner.required_samples(block_frames);
-        let extended = head_with_length(&converted, needed);
-        Ok(self.output_joiner.process(&extended, block_frames))
+        Ok(self.output_joiner.process(&converted, block_frames))
     }
 
     fn infer_non_realtime_chunk(
@@ -589,33 +684,27 @@ fn realtime_config_for_window(window_samples: usize) -> RvcRealtimeConfig {
     }
 }
 
-fn crop_realtime_audio(
-    audio: &[f32],
+fn crop_realtime_audio<'a>(
+    audio: &'a [f32],
     rvc_frames: usize,
     realtime: RvcRealtimeConfig,
     upsample: usize,
-) -> Vec<f32> {
+) -> Cow<'a, [f32]> {
     let skip_head = realtime.extra_samples_16k / 160;
     let return_frames = rvc_frames.saturating_sub(skip_head).max(1);
     let start = rvc_frames
         .saturating_sub(return_frames)
         .saturating_mul(upsample);
     let expected = return_frames.saturating_mul(upsample);
+    if start + expected <= audio.len() {
+        return Cow::Borrowed(&audio[start..start + expected]);
+    }
     let mut output = vec![0.0; expected];
     if start < audio.len() {
         let copied = (audio.len() - start).min(expected);
         output[..copied].copy_from_slice(&audio[start..start + copied]);
     }
-    output
-}
-
-fn head_with_length(samples: &[f32], frames: usize) -> Vec<f32> {
-    if samples.len() >= frames {
-        return samples[..frames].to_vec();
-    }
-    let mut output = samples.to_vec();
-    output.resize(frames, 0.0);
-    output
+    Cow::Owned(output)
 }
 
 fn load_pipeline(

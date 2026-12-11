@@ -94,19 +94,6 @@ impl FeatureMatrix {
             data,
         }
     }
-
-    fn blend_rows(&mut self, other: &Self, ratio: f32) -> Result<(), EngineError> {
-        if self.frames != other.frames || self.dims != other.dims {
-            return Err(EngineError::InvalidInput(
-                "feature blend shape mismatch".into(),
-            ));
-        }
-        let ratio = ratio.clamp(0.0, 1.0);
-        for (left, right) in self.data.iter_mut().zip(&other.data) {
-            *left = *left * (1.0 - ratio) + *right * ratio;
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -357,12 +344,12 @@ impl RvcPipeline {
             self.config.target_sample_rate,
         );
         if synthesized.len() > target_pad.saturating_mul(2) {
-            synthesized = synthesized[target_pad..synthesized.len() - target_pad].to_vec();
+            let kept = synthesized.len() - target_pad * 2;
+            synthesized.copy_within(target_pad..target_pad + kept, 0);
+            synthesized.truncate(kept);
         }
         if conversion.rms_mix_rate < 1.0 {
-            let source_at_target =
-                resample_linear(&source, HUBERT_SAMPLE_RATE, self.config.target_sample_rate);
-            change_rms(&source_at_target, &mut synthesized, conversion.rms_mix_rate);
+            change_rms(&source, &mut synthesized, conversion.rms_mix_rate);
         }
         let output = resample_linear(
             &synthesized,
@@ -504,36 +491,47 @@ impl FeatureIndex for InMemoryFeatureIndex {
             return Ok(());
         }
         let k = self.neighbours.min(self.vectors.frames);
-        let mut replacement = vec![0.0; features.data.len()];
+        let dims = features.dims;
+        let mut nearest = Vec::<(f32, usize)>::with_capacity(self.vectors.frames);
+        let mut blended = vec![0.0_f32; dims];
+        let keep_ratio = 1.0 - ratio;
         for frame in 0..features.frames {
             let query = features.row(frame);
-            let mut nearest: Vec<(f32, usize)> = (0..self.vectors.frames)
-                .map(|candidate| {
-                    let distance = query
-                        .iter()
-                        .zip(self.vectors.row(candidate))
-                        .map(|(a, b)| (a - b) * (a - b))
-                        .sum::<f32>();
-                    (distance, candidate)
-                })
-                .collect();
-            nearest.sort_by(|left, right| left.0.total_cmp(&right.0));
-            let nearest = &nearest[..k];
-            let mut weight_sum = 0.0;
-            for (distance, candidate) in nearest {
-                let weight = 1.0 / (distance.max(1e-6));
+            nearest.clear();
+            for candidate in 0..self.vectors.frames {
+                let distance = query
+                    .iter()
+                    .zip(self.vectors.row(candidate))
+                    .map(|(&a, &b)| {
+                        let d = a - b;
+                        d * d
+                    })
+                    .sum::<f32>();
+                nearest.push((distance, candidate));
+            }
+            let top_k = if k < nearest.len() {
+                nearest.select_nth_unstable_by(k - 1, |l, r| l.0.total_cmp(&r.0));
+                &nearest[..k]
+            } else {
+                &nearest[..]
+            };
+            blended.fill(0.0);
+            let mut weight_sum = 0.0_f32;
+            for &(distance, candidate) in top_k {
+                let weight = 1.0 / distance.max(1e-6);
                 weight_sum += weight;
-                for dim in 0..features.dims {
-                    replacement[frame * features.dims + dim] +=
-                        self.vectors.data[candidate * features.dims + dim] * weight;
+                let row = self.vectors.row(candidate);
+                for (dst, &val) in blended.iter_mut().zip(row) {
+                    *dst += val * weight;
                 }
             }
-            for dim in 0..features.dims {
-                replacement[frame * features.dims + dim] /= weight_sum.max(1e-6);
+            let inv_weight = 1.0 / weight_sum.max(1e-6);
+            let out_row = &mut features.data[frame * dims..(frame + 1) * dims];
+            for (dst, &val) in out_row.iter_mut().zip(&blended) {
+                *dst = *dst * keep_ratio + (val * inv_weight) * ratio;
             }
         }
-        let replacement = FeatureMatrix::new(features.frames, features.dims, replacement)?;
-        features.blend_rows(&replacement, ratio)
+        Ok(())
     }
 }
 
@@ -624,10 +622,12 @@ fn f0_to_coarse(f0: f32) -> i32 {
     if f0 <= 0.0 {
         return 1;
     }
-    let min_mel = 1127.0_f32 * (1.0_f32 + 50.0_f32 / 700.0_f32).ln();
-    let max_mel = 1127.0_f32 * (1.0_f32 + 1100.0_f32 / 700.0_f32).ln();
+    // 1127 * ln(1 + 50/700) and 1127 * ln(1 + 1100/700)
+    const MIN_MEL: f32 = 77.743_29;
+    const MAX_MEL: f32 = 1_064.426_6;
+    const INV_MEL_RANGE: f32 = 254.0 / (MAX_MEL - MIN_MEL);
     let mel = 1127.0_f32 * (1.0_f32 + f0 / 700.0_f32).ln();
-    (((mel - min_mel) * 254.0 / (max_mel - min_mel) + 1.0).round()).clamp(1.0, 255.0) as i32
+    (((mel - MIN_MEL) * INV_MEL_RANGE + 1.0).round()).clamp(1.0, 255.0) as i32
 }
 
 fn change_rms(source: &[f32], output: &mut [f32], rate: f32) {

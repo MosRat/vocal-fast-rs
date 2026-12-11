@@ -194,6 +194,13 @@ fn segment_cuts(audio: &[f64], config: &AlignedOfflineConfig) -> Vec<usize> {
         return Vec::new();
     }
     let padded = reflect_pad(audio, HOP / 2);
+    let mut prefix = Vec::with_capacity(padded.len() + 1);
+    prefix.push(0.0_f64);
+    let mut running = 0.0_f64;
+    for &sample in &padded {
+        running += sample;
+        prefix.push(running);
+    }
     let query = config.query_seconds * RATE;
     (config.center_seconds * RATE..audio.len())
         .step_by(config.center_seconds * RATE)
@@ -201,7 +208,7 @@ fn segment_cuts(audio: &[f64], config: &AlignedOfflineConfig) -> Vec<usize> {
             let mut best = center - query;
             let mut minimum = f64::INFINITY;
             for i in center - query..(center + query).min(audio.len()) {
-                let sum = padded[i..i + HOP].iter().sum::<f64>().abs();
+                let sum = (prefix[i + HOP] - prefix[i]).abs();
                 if sum < minimum {
                     minimum = sum;
                     best = i;
@@ -268,17 +275,41 @@ fn highpass(input: &[f32]) -> Vec<f64> {
     let initial = extended[0];
     filter(&mut extended, initial);
     extended.reverse();
-    extended[edge..edge + input.len()].to_vec()
+    extended.copy_within(edge..edge + input.len(), 0);
+    extended.truncate(input.len());
+    extended
 }
 
 fn mix_envelope(source: &[f64], output: &mut [f32], rate: usize, mix: f32) {
-    fn envelope(audio: &[f64], rate: usize) -> Vec<f32> {
-        (0..=audio.len() / (rate / 2))
+    fn envelope_f64(audio: &[f64], rate: usize) -> Vec<f32> {
+        let half = rate / 2;
+        let inv_rate = 1.0 / rate as f64;
+        (0..=audio.len() / half)
             .map(|i| {
-                let center = i * (rate / 2);
-                let start = center.saturating_sub(rate / 2);
-                let end = (center + rate / 2).min(audio.len());
-                (audio[start..end].iter().map(|x| x * x).sum::<f64>() / rate as f64).sqrt() as f32
+                let center = i * half;
+                let start = center.saturating_sub(half);
+                let end = (center + half).min(audio.len());
+                (audio[start..end].iter().map(|x| x * x).sum::<f64>() * inv_rate).sqrt() as f32
+            })
+            .collect()
+    }
+    fn envelope_f32(audio: &[f32], rate: usize) -> Vec<f32> {
+        let half = rate / 2;
+        let inv_rate = 1.0 / rate as f64;
+        (0..=audio.len() / half)
+            .map(|i| {
+                let center = i * half;
+                let start = center.saturating_sub(half);
+                let end = (center + half).min(audio.len());
+                (audio[start..end]
+                    .iter()
+                    .map(|&x| {
+                        let v = f64::from(x);
+                        v * v
+                    })
+                    .sum::<f64>()
+                    * inv_rate)
+                    .sqrt() as f32
             })
             .collect()
     }
@@ -288,11 +319,12 @@ fn mix_envelope(source: &[f64], output: &mut [f32], rate: usize, mix: f32) {
         let right = (left + 1).min(values.len() - 1);
         values[left] + (values[right] - values[left]) * (position - left as f64) as f32
     }
-    let src = envelope(source, RATE);
-    let dst = envelope(&output.iter().map(|x| *x as f64).collect::<Vec<_>>(), rate);
+    let src = envelope_f64(source, RATE);
+    let dst = envelope_f32(output, rate);
     let len = output.len();
+    let exponent = 1. - mix;
     for (i, x) in output.iter_mut().enumerate() {
-        *x *= at(&src, i, len).powf(1. - mix) * at(&dst, i, len).max(1e-6).powf(mix - 1.);
+        *x *= (at(&src, i, len) / at(&dst, i, len).max(1e-6)).powf(exponent);
     }
 }
 

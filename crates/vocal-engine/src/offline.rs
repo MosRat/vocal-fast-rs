@@ -196,13 +196,14 @@ pub fn run_offline<P: OfflinePipeline + ?Sized>(
     }
 
     let output = joiner.finish();
+    let output_samples = output.len();
     let metrics = pipeline.metrics();
     Ok((
-        output.clone(),
+        output,
         OfflineRunReport {
             backend: pipeline.backend_kind(),
             input_samples: input.len(),
-            output_samples: output.len(),
+            output_samples,
             windows,
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
             metrics,
@@ -219,14 +220,29 @@ struct OfflineJoiner {
     output: Vec<f32>,
     crossfade_samples: usize,
     sola_search_samples: usize,
+    fade_lut: Vec<f32>,
 }
 
 impl OfflineJoiner {
     fn new(crossfade_samples: usize, sola_search_samples: usize) -> Self {
+        let fade_lut = if crossfade_samples == 0 {
+            Vec::new()
+        } else if crossfade_samples == 1 {
+            vec![1.0]
+        } else {
+            let scale = 0.5 * std::f32::consts::PI / (crossfade_samples - 1) as f32;
+            (0..crossfade_samples)
+                .map(|i| {
+                    let s = (i as f32 * scale).sin();
+                    s * s
+                })
+                .collect()
+        };
         Self {
             output: Vec::new(),
             crossfade_samples,
             sola_search_samples,
+            fade_lut,
         }
     }
 
@@ -258,28 +274,33 @@ impl OfflineJoiner {
             max_offset,
         );
 
-        // Keep a fixed block length after SOLA. When the selected candidate is
-        // shifted forward, repeat the final sample for the short tail.
-        let mut aligned = Vec::with_capacity(block.len());
-        for index in 0..block.len() {
-            aligned.push(block[(index + offset).min(block.len() - 1)]);
+        let prev_start = self.output.len() - overlap;
+        let out_start = self.output.len();
+        self.output.reserve(block.len());
+        let copy_len = block.len().saturating_sub(offset);
+        self.output
+            .extend_from_slice(&block[offset..offset + copy_len]);
+        if copy_len < block.len() {
+            let tail = *block.last().unwrap_or(&0.0);
+            self.output
+                .extend(std::iter::repeat_n(tail, block.len() - copy_len));
         }
-
+        let use_lut = overlap == self.fade_lut.len();
         for index in 0..overlap {
-            let phase = if overlap <= 1 {
+            let fade_in = if use_lut {
+                self.fade_lut[index]
+            } else if overlap <= 1 {
                 1.0
             } else {
-                index as f32 / (overlap - 1) as f32
+                let phase = index as f32 / (overlap - 1) as f32;
+                let s = (0.5 * std::f32::consts::PI * phase).sin();
+                s * s
             };
-            let fade_in = (0.5 * std::f32::consts::PI * phase).sin().powi(2);
             let fade_out = 1.0 - fade_in;
-            let previous = self.output[self.output.len() - overlap + index];
-            aligned[index] = previous * fade_out + aligned[index] * fade_in;
+            let previous = self.output[prev_start + index];
+            self.output[out_start + index] =
+                previous * fade_out + self.output[out_start + index] * fade_in;
         }
-        // The backend block already represents one playback interval. Apply
-        // the blend to its prefix and append the complete interval; removing
-        // the overlap here would shorten the offline result on every window.
-        self.output.extend_from_slice(&aligned);
     }
 
     fn finish(self) -> Vec<f32> {
@@ -299,16 +320,37 @@ fn find_sola_offset(previous: &[f32], block: &[f32], overlap: usize, max_offset:
         return 0;
     }
 
+    let active_len = max_offset + overlap;
+    let mut prefix = Vec::with_capacity(active_len + 1);
+    prefix.push(0.0_f64);
+    let mut running = 0.0_f64;
+    for &sample in &block[..active_len] {
+        let v = f64::from(sample);
+        running += v * v;
+        prefix.push(running);
+    }
+
     let mut best_offset = 0usize;
     let mut best_score = f64::NEG_INFINITY;
     for offset in 0..=max_offset {
         let candidate = &block[offset..offset + overlap];
-        let mut numerator = 0.0f64;
-        let mut candidate_energy = 0.0f64;
-        for (&left, &right) in previous.iter().zip(candidate) {
-            numerator += f64::from(left) * f64::from(right);
-            candidate_energy += f64::from(right) * f64::from(right);
+        let mut s0 = 0.0_f32;
+        let mut s1 = 0.0_f32;
+        let mut s2 = 0.0_f32;
+        let mut s3 = 0.0_f32;
+        let (pc, prem) = previous.as_chunks::<4>();
+        let (cc, crem) = candidate.as_chunks::<4>();
+        for (&[a0, a1, a2, a3], &[b0, b1, b2, b3]) in pc.iter().zip(cc) {
+            s0 += a0 * b0;
+            s1 += a1 * b1;
+            s2 += a2 * b2;
+            s3 += a3 * b3;
         }
+        let mut numerator = f64::from(s0) + f64::from(s1) + f64::from(s2) + f64::from(s3);
+        for (&left, &right) in prem.iter().zip(crem) {
+            numerator += f64::from(left) * f64::from(right);
+        }
+        let candidate_energy = (prefix[offset + overlap] - prefix[offset]).max(0.0);
         let denominator = (previous_energy * candidate_energy).sqrt().max(1e-12);
         let score = numerator / denominator;
         if score > best_score {

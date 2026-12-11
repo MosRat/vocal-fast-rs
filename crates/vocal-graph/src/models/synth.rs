@@ -19,39 +19,50 @@ impl SharedAttentionMasks {
         let neg_inf = g.scalar(-1e4, Precision::Fp32);
         let (rel_k_indices, rel_v_indices) = if c.relative_heads > 0 {
             let mut indices = Vec::with_capacity(h * t * t);
-            let mut valid_k = Vec::with_capacity(h * t * t);
+            let mut valid_k = Vec::with_capacity(t * t);
+            for row in 0..t {
+                for col in 0..t {
+                    let delta = col as i32 - row as i32 + w as i32;
+                    valid_k.push(if (0..r as i32).contains(&delta) {
+                        1.
+                    } else {
+                        0.
+                    });
+                }
+            }
             for _ in 0..h {
                 for row in 0..t {
                     for col in 0..t {
                         let delta = col as i32 - row as i32 + w as i32;
                         indices.push(delta.clamp(0, r as i32 - 1));
-                        valid_k.push(if (0..r as i32).contains(&delta) {
-                            1.
-                        } else {
-                            0.
-                        });
                     }
                 }
             }
             let mut columns = Vec::with_capacity(h * t * r);
-            let mut valid_v = Vec::with_capacity(h * t * r);
+            let mut valid_v = Vec::with_capacity(t * r);
+            for row in 0..t {
+                for k in 0..r {
+                    let col = row as i32 + k as i32 - w as i32;
+                    valid_v.push(if (0..t as i32).contains(&col) { 1. } else { 0. });
+                }
+            }
             for _ in 0..h {
                 for row in 0..t {
                     for k in 0..r {
                         let col = row as i32 + k as i32 - w as i32;
                         columns.push(col.clamp(0, t as i32 - 1));
-                        valid_v.push(if (0..t as i32).contains(&col) { 1. } else { 0. });
                     }
                 }
             }
             (
                 Some((
                     g.integers(&indices, &[h, t, t]),
-                    g.constant(&valid_k, &[h, t, t], Precision::Fp32),
+                    // Broadcast [1, t, t] across heads instead of replicating valid_k h times.
+                    g.constant(&valid_k, &[1, t, t], Precision::Fp32),
                 )),
                 Some((
                     g.integers(&columns, &[h, t, r]),
-                    g.constant(&valid_v, &[h, t, r], Precision::Fp32),
+                    g.constant(&valid_v, &[1, t, r], Precision::Fp32),
                 )),
             )
         } else {
@@ -343,10 +354,16 @@ fn source(
         ),
         DType::F32,
     );
-    let indices = (0..frames * up)
-        .map(|i| (i / up) as i32)
-        .collect::<Vec<_>>();
-    let uv = g.gather(&uv, &g.integers(&indices, &[frames * up]), 2);
+    // Nearest-neighbor upsample by `up` via [1, 1, frames, 1] + zeros[1, 1, 1, up]
+    // broadcast instead of embedding a [frames * up] i32 gather index table.
+    let zeros = vec![0.0_f32; up];
+    let uv = g.reshape(
+        &g.add(
+            &g.reshape(&uv, &[1, 1, frames, 1]),
+            &g.constant(&zeros, &[1, 1, 1, up], Precision::Fp32),
+        ),
+        &[1, 1, frames * up],
+    );
     let amplitude = g.add(
         &g.scale(&uv, 0.003),
         &g.scale(&g.sub(&g.scalar(1., Precision::Fp32), &uv), 0.1 / 3.),
@@ -385,7 +402,7 @@ fn decode(
         Conv1dOptions::default(),
     )?;
     let mut x = g.add(&pre, &cond);
-    if p.synth_decoder == Precision::Fp16 {
+    if p.synth_decoder == Precision::Fp16 && (p.synth_input_scale - 1.0).abs() > f32::EPSILON {
         x = g.scale(&x, p.synth_input_scale);
     }
     let harmonic = if c.uses_f0 {

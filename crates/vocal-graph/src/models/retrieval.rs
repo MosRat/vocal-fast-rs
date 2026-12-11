@@ -1,15 +1,31 @@
 use super::*;
 use vocal_model::RetrievalIndex;
 
-fn distances(g: &GraphBuilder, query: &Tensor, vectors: &Tensor) -> Tensor {
-    let q = g.reduce(Op::Sum, &g.mul(query, query), &[1]);
-    let v = g.transpose(&g.reduce(Op::Sum, &g.mul(vectors, vectors), &[1]), &[1, 0]);
+fn precomputed_norms(data: &[f32], width: usize) -> Vec<f32> {
+    data.chunks_exact(width)
+        .map(|row| row.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() as f32)
+        .collect()
+}
+
+fn distances_with_norms(
+    g: &GraphBuilder,
+    query: &Tensor,
+    qnorm: Option<&Tensor>,
+    vectors: &Tensor,
+    vnorms_row: &Tensor,
+) -> Tensor {
     let dot = g.scale(&g.matmul(query, vectors, true), 2.);
-    g.binary(
-        Op::Max,
-        &g.sub(&g.add(&q, &v), &dot),
-        &g.scalar(0., Precision::Fp32),
-    )
+    if let Some(q) = qnorm {
+        g.binary(
+            Op::Max,
+            &g.sub(&g.add(q, vnorms_row), &dot),
+            &g.scalar(0., Precision::Fp32),
+        )
+    } else {
+        // Centroid argmin only needs ordering across centroids; adding qnorm
+        // shifts every centroid equally and is unnecessary.
+        g.sub(vnorms_row, &dot)
+    }
 }
 pub fn retrieval(
     g: &GraphBuilder,
@@ -51,10 +67,11 @@ pub fn retrieval(
                     .into(),
             )),
         };
+    let qnorm = g.reduce(Op::Sum, &g.mul(&q, &q), &[1]);
     let (scores, candidates_map) = if sparse {
-        sparse_scores(g, &q, &vectors, index, capacity)
+        sparse_scores(g, &q, &qnorm, &vectors, index, capacity)
     } else {
-        (dense_scores(g, &q, &vectors, index), None)
+        (dense_scores(g, &q, &qnorm, &vectors, index), None)
     };
     tracing::info!(
         sparse,
@@ -116,6 +133,7 @@ pub fn retrieval(
 fn sparse_scores(
     g: &GraphBuilder,
     q: &Tensor,
+    qnorm: &Tensor,
     vectors: &Tensor,
     index: &RetrievalIndex,
     capacity: usize,
@@ -124,7 +142,17 @@ fn sparse_scores(
     let width = index.dimensions();
     let candidates = capacity * index.nprobe();
     let centroids = g.constant(index.centroids(), &[index.nlist(), width], Precision::Fp32);
-    let probes = g.topk(&distances(g, q, &centroids), index.nprobe(), false, true);
+    let centroid_norms = g.constant(
+        &precomputed_norms(index.centroids(), width),
+        &[1, index.nlist()],
+        Precision::Fp32,
+    );
+    let probes = g.topk(
+        &distances_with_norms(g, q, None, &centroids, &centroid_norms),
+        index.nprobe(),
+        false,
+        true,
+    );
     let mut table = vec![0; index.nlist() * capacity];
     let mut valid = vec![0.; table.len()];
     for list in 0..index.nlist() {
@@ -150,24 +178,19 @@ fn sparse_scores(
     let bank = g.gather(vectors, &ids, 0);
     // Norms depend only on weights. Compute once with F64 accumulation and
     // gather a small scalar table, avoiding another full candidate-bank pass.
-    let norms = index
-        .vectors()
-        .chunks_exact(width)
-        .map(|row| row.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() as f32)
-        .collect::<Vec<_>>();
+    let norms = precomputed_norms(index.vectors(), width);
     let norms = g.gather(
         &g.constant(&norms, &[index.len()], Precision::Fp32),
         &ids,
         0,
     );
-    let qnorm = g.reduce(Op::Sum, &g.mul(q, q), &[1]);
     let dot = g.reshape(
         &g.matmul(&g.reshape(q, &[frames, 1, width]), &bank, true),
         &[frames, candidates],
     );
     let scores = g.binary(
         Op::Max,
-        &g.sub(&g.add(&qnorm, &norms), &g.scale(&dot, 2.)),
+        &g.sub(&g.add(qnorm, &norms), &g.scale(&dot, 2.)),
         &g.scalar(0., Precision::Fp32),
     );
     let scores = g.select(
@@ -178,13 +201,34 @@ fn sparse_scores(
     (scores, Some(ids))
 }
 
-fn dense_scores(g: &GraphBuilder, q: &Tensor, vectors: &Tensor, index: &RetrievalIndex) -> Tensor {
+fn dense_scores(
+    g: &GraphBuilder,
+    q: &Tensor,
+    qnorm: &Tensor,
+    vectors: &Tensor,
+    index: &RetrievalIndex,
+) -> Tensor {
     let count = index.len();
     let width = index.dimensions();
-    let mut scores = distances(g, q, vectors);
+    let vector_norms = g.constant(
+        &precomputed_norms(index.vectors(), width),
+        &[1, count],
+        Precision::Fp32,
+    );
+    let mut scores = distances_with_norms(g, q, Some(qnorm), vectors, &vector_norms);
     if index.nlist() > 1 {
         let centroids = g.constant(index.centroids(), &[index.nlist(), width], Precision::Fp32);
-        let probes = g.topk(&distances(g, q, &centroids), index.nprobe(), false, true);
+        let centroid_norms = g.constant(
+            &precomputed_norms(index.centroids(), width),
+            &[1, index.nlist()],
+            Precision::Fp32,
+        );
+        let probes = g.topk(
+            &distances_with_norms(g, q, None, &centroids, &centroid_norms),
+            index.nprobe(),
+            false,
+            true,
+        );
         let mut list_ids = vec![0; count];
         for list in 0..index.nlist() {
             list_ids[index.offsets()[list] as usize..index.offsets()[list + 1] as usize]

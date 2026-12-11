@@ -267,6 +267,8 @@ impl RemoteControl for VoicemeeterRemote {
         let selected_wdm = self.read_string("Bus[0].device.wdm").ok().flatten();
         let selected_ks = self.read_string("Bus[0].device.ks").ok().flatten();
         let selected_asio = self.read_string("Bus[0].device.asio").ok().flatten();
+        // Pass 1: exact driver-specific parameter match so a multi-driver
+        // endpoint never resolves to the wrong driver that appears earlier.
         for output in outputs {
             let selected = match output.driver {
                 A1Driver::Mme => selected_mme.as_deref(),
@@ -274,9 +276,14 @@ impl RemoteControl for VoicemeeterRemote {
                 A1Driver::Ks => selected_ks.as_deref(),
                 A1Driver::Asio => selected_asio.as_deref(),
             };
-            if selected.is_some_and(|selected| selected.trim().eq_ignore_ascii_case(&output.name))
-                || output.name.eq_ignore_ascii_case(&name)
-            {
+            if selected.is_some_and(|selected| selected.trim().eq_ignore_ascii_case(&output.name)) {
+                return Ok(Some(output.clone()));
+            }
+        }
+        // Pass 2: fallback to generic Bus[0].device.name only when no
+        // driver-specific match succeeded.
+        for output in outputs {
+            if output.name.eq_ignore_ascii_case(&name) {
                 return Ok(Some(output.clone()));
             }
         }

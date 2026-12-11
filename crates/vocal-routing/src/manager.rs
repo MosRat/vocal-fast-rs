@@ -66,16 +66,35 @@ impl RoutingManager {
             .take()
             .ok_or_else(|| RoutingError::Worker("routing worker already stopped".into()))?;
         let (sender, receiver) = mpsc::channel();
-        let worker = thread::Builder::new()
+        let factory_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(factory)));
+        let worker_factory = std::sync::Arc::clone(&factory_slot);
+        let worker = match thread::Builder::new()
             .name("vocal-routing".into())
             .spawn(move || {
+                let Some(factory) = worker_factory
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                else {
+                    return;
+                };
                 let mut controller = factory();
                 while let Ok(Message::Run(job)) = receiver.recv() {
                     job(&mut controller);
                 }
                 // Controller and Remote DLL are dropped here, before the thread ends.
-            })
-            .map_err(|e| RoutingError::Worker(e.to_string()))?;
+            }) {
+            Ok(worker) => worker,
+            Err(e) => {
+                // Restore factory so a transient thread-spawn failure does not
+                // permanently brick the routing manager.
+                slot.factory = factory_slot
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take();
+                return Err(RoutingError::Worker(e.to_string()));
+            }
+        };
         slot.sender = Some(sender.clone());
         slot.worker = Some(worker);
         Ok(sender)

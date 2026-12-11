@@ -244,8 +244,8 @@ fn build_plan(
     let edition = remote.edition()?;
     require_banana(edition)?;
     remote.refresh()?;
-    let a1_before = remote.a1_device()?;
     let outputs = remote.output_devices()?;
+    let a1_before = remote.a1_device_with_outputs(&outputs)?;
     let a1_target = request
         .a1_device_id
         .as_deref()

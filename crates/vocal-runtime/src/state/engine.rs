@@ -2,19 +2,19 @@ use crate::{
     RuntimeBackend, RuntimeConfig,
     error::{RuntimeError, RuntimeResult},
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use vocal_engine::{
     EngineConfig, EngineReloadConfig, InferenceEngine, TensorRtReloadConfig, create_engine,
 };
-use vocal_model::ModelPackage;
 use vocal_types::ModelDescriptor;
 
 pub(super) fn create_runtime_engine(
     config: &RuntimeConfig,
     descriptor: &ModelDescriptor,
-    package: Option<&ModelPackage>,
+    model_path: Option<&Path>,
+    is_canonical_rvc: bool,
 ) -> RuntimeResult<Box<dyn InferenceEngine>> {
-    let engine = build_runtime_engine(config, descriptor, package)?;
+    let engine = build_runtime_engine(config, descriptor, model_path, is_canonical_rvc)?;
     engine.validate_config(config.conversion)?;
     Ok(engine)
 }
@@ -42,31 +42,24 @@ pub(super) fn engine_reload_config(config: &RuntimeConfig) -> RuntimeResult<Engi
 fn build_runtime_engine(
     config: &RuntimeConfig,
     descriptor: &ModelDescriptor,
-    #[allow(unused_variables)] package: Option<&ModelPackage>,
+    #[allow(unused_variables)] model_path: Option<&Path>,
+    is_canonical_rvc: bool,
 ) -> RuntimeResult<Box<dyn InferenceEngine>> {
     #[cfg(not(feature = "cpu-graph"))]
-    if config.backend == RuntimeBackend::RvcCpu
-        && package.is_some_and(|p| {
-            p.metadata["canonical_schema"].as_str() == Some(vocal_model::RVC_TENSOR_SCHEMA)
-        })
-    {
+    if config.backend == RuntimeBackend::RvcCpu && is_canonical_rvc {
         return Err(RuntimeError::Config(
             "CPU model inference requires the cpu-graph feature".into(),
         ));
     }
     #[cfg(feature = "cpu-graph")]
-    if config.backend == RuntimeBackend::RvcCpu
-        && package.is_some_and(|p| {
-            p.metadata["canonical_schema"].as_str() == Some(vocal_model::RVC_TENSOR_SCHEMA)
-        })
-    {
+    if config.backend == RuntimeBackend::RvcCpu && is_canonical_rvc {
         return crate::cpu::create(config, descriptor);
     }
     if config.backend == RuntimeBackend::TensorRtRtx {
         crate::detect_processing_backends().ensure_available(config.backend)?;
         #[cfg(feature = "tensorrt-rtx")]
         {
-            let package = package.ok_or_else(|| {
+            let model_path = model_path.ok_or_else(|| {
                 RuntimeError::Config("TensorRT backend requires a loaded VFRM model package".into())
             })?;
             let artifacts_path = config.tensorrt_artifacts().ok_or_else(|| {
@@ -87,16 +80,16 @@ fn build_runtime_engine(
                     gui.graph_mode
                 )));
             }
-            let trt = vocal_engine::TensorRtBackendConfig::for_package(
-                PathBuf::from(artifacts_path),
-                config.speaker_id,
-                config.tensorrt_window(),
-                trt_config.runtime,
-                trt_config.diagnostics,
-            );
-            return Ok(Box::new(vocal_engine::TensorRtEngine::from_package(
+            let trt = vocal_engine::TensorRtBackendConfig {
+                artifacts_path: PathBuf::from(artifacts_path),
+                model_package_path: model_path.to_path_buf(),
+                speaker_id: config.speaker_id,
+                window_samples: config.tensorrt_window(),
+                runtime: trt_config.runtime,
+                diagnostics: trt_config.diagnostics,
+            };
+            return Ok(Box::new(vocal_engine::TensorRtEngine::from_backend_config(
                 descriptor.clone(),
-                package,
                 trt,
             )?));
         }

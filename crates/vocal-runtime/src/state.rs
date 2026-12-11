@@ -6,9 +6,7 @@ use std::{path::Path, sync::Arc};
 
 use serde::Serialize;
 use vocal_engine::{EngineStatus, InferenceEngine};
-use vocal_model::{
-    ModelArtifactKind, ModelLoader, ModelPackage, RvcModelManifest, resolve_model_path,
-};
+use vocal_model::{ModelArtifactKind, ModelLoader, RvcModelManifest, resolve_model_path};
 use vocal_types::{AudioChunk, LatencyMetrics, LifecycleState, ModelDescriptor};
 
 use crate::{
@@ -159,15 +157,16 @@ struct RuntimeInner {
     last_config_update: ConfigUpdateKind,
     model: Option<ModelSummary>,
     descriptor: Option<ModelDescriptor>,
-    /// Canonical path of the package currently resident in `model_package`.
+    /// Canonical path of the currently loaded model artifact.
     /// `RuntimeConfig::model_path` is the persisted selection and may point
     /// at a pending replacement, so it must not be used to decide whether an
     /// existing TensorRT engine is compatible with newly published plans.
     loaded_model_path: Option<String>,
-    /// Keep the parsed package alive while its engine is selected. The model
-    /// cache is weak by design, so this strong reference lets controllers
-    /// share parsed packages without re-reading the file.
-    model_package: Option<Arc<ModelPackage>>,
+    /// Whether the loaded model uses the canonical `rvc-synth-v1` schema.
+    /// Avoiding a retained `Arc<ModelPackage>` prevents pinning 150-500+ MiB
+    /// of duplicate weights and raw FAISS bytes in host RAM for the lifetime
+    /// of the session.
+    model_is_canonical_rvc: bool,
     /// The control actor owns this engine while no audio model worker is
     /// running. During an active stream ownership moves to that worker.
     engine: Option<Box<dyn InferenceEngine>>,
@@ -199,6 +198,14 @@ impl Drop for ActorThread {
     }
 }
 
+struct ActorAliveGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ActorAliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Thread-safe handle for the runtime control actor.
 ///
 /// Calls enqueue bounded commands and wait for a typed reply. The actor is the
@@ -207,6 +214,13 @@ impl Drop for ActorThread {
 #[derive(Clone)]
 pub struct RuntimeContext {
     control: std::sync::mpsc::SyncSender<RuntimeCommand>,
+    /// Lock-free / non-blocking snapshot cache published by the control actor
+    /// after every state mutation so UI polls never stall behind multi-second
+    /// model loads or backend compilations.
+    snapshot_cache: Arc<std::sync::RwLock<Arc<RuntimeSnapshot>>>,
+    /// Cleared automatically when the control actor exits or panics so
+    /// non-blocking `snapshot()` calls still report `ControlClosed`.
+    actor_alive: Arc<std::sync::atomic::AtomicBool>,
     // Field order closes the last sender before joining its receiver.
     _actor: Arc<ActorThread>,
 }
@@ -225,7 +239,7 @@ impl RuntimeContext {
             model: None,
             descriptor: None,
             loaded_model_path: None,
-            model_package: None,
+            model_is_canonical_rvc: false,
             engine: None,
             engine_config: None,
             worker_status: None,
@@ -236,12 +250,20 @@ impl RuntimeContext {
             config_store: None,
             collect_memory: false,
         };
+        let snapshot_cache = Arc::new(std::sync::RwLock::new(Arc::new(state.snapshot())));
+        let actor_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive_guard = ActorAliveGuard(Arc::clone(&actor_alive));
         let thread = std::thread::Builder::new()
             .name("vocal-runtime-control".into())
-            .spawn(move || runtime_actor(commands, &mut state))
+            .spawn(move || {
+                let _guard = alive_guard;
+                runtime_actor(commands, &mut state);
+            })
             .map_err(|error| RuntimeError::ControlClosed(error.to_string()))?;
         Ok(Self {
             control,
+            snapshot_cache,
+            actor_alive,
             _actor: Arc::new(ActorThread(Some(thread))),
         })
     }
@@ -252,9 +274,13 @@ impl RuntimeContext {
         F: FnOnce(&mut RuntimeInner) -> RuntimeResult<T> + Send + 'static,
     {
         let (reply, result) = std::sync::mpsc::sync_channel(1);
+        let snapshot_cache = Arc::clone(&self.snapshot_cache);
         self.control
             .send(Box::new(move |state| {
                 let outcome = command(state);
+                if let Ok(mut cached) = snapshot_cache.write() {
+                    *cached = Arc::new(state.snapshot());
+                }
                 // The command has dropped temporary/candidate resources. A
                 // load/unload reply promises this reclamation is complete,
                 // rather than racing the GUI's completed-state notification.
@@ -292,7 +318,16 @@ impl RuntimeContext {
     }
 
     pub fn snapshot(&self) -> RuntimeResult<RuntimeSnapshot> {
-        self.request(|state| Ok(state.snapshot()))
+        if !self.actor_alive.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(RuntimeError::ControlClosed(
+                "runtime control actor stopped".into(),
+            ));
+        }
+        let guard = self
+            .snapshot_cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok((**guard).clone())
     }
 
     pub fn persisted_model_path(&self) -> RuntimeResult<Option<String>> {
@@ -656,7 +691,12 @@ impl RuntimeInner {
             self.descriptor
                 .as_ref()
                 .map(|descriptor| {
-                    create_runtime_engine(&config, descriptor, self.model_package.as_deref())
+                    create_runtime_engine(
+                        &config,
+                        descriptor,
+                        self.loaded_model_path.as_deref().map(Path::new),
+                        self.model_is_canonical_rvc,
+                    )
                 })
                 .transpose()?
         } else {
@@ -801,7 +841,7 @@ impl RuntimeInner {
         self.model = None;
         self.descriptor = None;
         self.loaded_model_path = None;
-        self.model_package = None;
+        self.model_is_canonical_rvc = false;
         self.config = config;
         self.metrics = LatencyMetrics::default();
         self.config_revision = self.config_revision.saturating_add(1);
@@ -860,7 +900,7 @@ impl RuntimeInner {
         let result = (|| {
             descriptor.validate()?;
             let config = self.config.clone();
-            let engine = create_runtime_engine(&config, &descriptor, None)?;
+            let engine = create_runtime_engine(&config, &descriptor, None, false)?;
             if let Some(store) = &self.config_store {
                 let mut persisted = config.clone();
                 persisted.model_path = None;
@@ -871,7 +911,7 @@ impl RuntimeInner {
             self.model = Some(ModelSummary::from_descriptor(&descriptor));
             self.descriptor = Some(descriptor);
             self.loaded_model_path = None;
-            self.model_package = None;
+            self.model_is_canonical_rvc = false;
             self.engine = Some(engine);
             self.engine_config = Some(self.config.clone());
             self.worker_status = None;
@@ -976,7 +1016,8 @@ impl RuntimeInner {
             let engine = match create_runtime_engine(
                 &self.config,
                 descriptor,
-                self.model_package.as_deref(),
+                self.loaded_model_path.as_deref().map(Path::new),
+                self.model_is_canonical_rvc,
             ) {
                 Ok(engine) => engine,
                 Err(error) => {
@@ -1046,8 +1087,7 @@ impl RuntimeInner {
                 "model path does not exist: {path}"
             )));
         }
-        let mut loader = ModelLoader::new(Default::default())?;
-        let (package, manifest) = if input
+        let (manifest, is_canonical_rvc) = if input
             .extension()
             .and_then(|value| value.to_str())
             .is_some_and(|value| {
@@ -1059,18 +1099,24 @@ impl RuntimeInner {
                     "select a voice model; this file contains only acoustic weights".into(),
                 ));
             }
-            let package = loader.load_voice_cache_shared(&input)?;
-            (package.clone(), package.manifest.clone())
+            // Validate only the VFRM directory header rather than loading
+            // hundreds of MiB of Synth weights and raw FAISS bytes into RAM.
+            let is_canonical_rvc = vocal_model::read_rvc_synth_header(&input).is_ok();
+            (inspection.manifest, is_canonical_rvc)
         } else {
+            let mut loader = ModelLoader::new(Default::default())?;
             let manifest = loader.load_manifest(&input)?;
             let root = input.parent().unwrap_or_else(|| Path::new("."));
-            let package = Arc::new(loader.load_rvc_directory(root, manifest.clone())?);
-            (package, manifest)
+            let package = loader.load_rvc_directory(root, manifest.clone())?;
+            let is_canonical_rvc = package.metadata["canonical_schema"].as_str()
+                == Some(vocal_model::RVC_TENSOR_SCHEMA);
+            (manifest, is_canonical_rvc)
         };
         let descriptor = manifest.descriptor();
         config.model_path = Some(input.display().to_string());
         let pending_plans =
             config.backend == RuntimeBackend::TensorRtRtx && config.tensorrt_artifacts().is_none();
+        self.collect_memory = true;
         let engine = if pending_plans {
             crate::detect_processing_backends().ensure_available(config.backend)?;
             None
@@ -1078,7 +1124,8 @@ impl RuntimeInner {
             Some(create_runtime_engine(
                 &config,
                 &descriptor,
-                Some(package.as_ref()),
+                Some(input.as_path()),
+                is_canonical_rvc,
             )?)
         };
         if let Some(store) = &self.config_store {
@@ -1089,7 +1136,7 @@ impl RuntimeInner {
         self.model = Some(ModelSummary::from(&manifest));
         self.descriptor = Some(descriptor);
         self.loaded_model_path = Some(input.display().to_string());
-        self.model_package = Some(package);
+        self.model_is_canonical_rvc = is_canonical_rvc;
         self.engine = engine;
         self.engine_config = self.engine.as_ref().map(|_| self.config.clone());
         self.worker_status = None;

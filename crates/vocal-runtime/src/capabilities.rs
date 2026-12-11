@@ -97,9 +97,15 @@ impl ProcessingBackendCatalog {
     }
 }
 
-/// The engine currently uses CUDA device zero. Probe that same device, rather
-/// than recommending a second GPU the engine would never actually select.
-pub fn detect_processing_backends() -> ProcessingBackendCatalog {
+static BACKEND_CATALOG_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<Option<ProcessingBackendCatalog>>,
+> = std::sync::OnceLock::new();
+
+fn backend_catalog_cache() -> &'static std::sync::RwLock<Option<ProcessingBackendCatalog>> {
+    BACKEND_CATALOG_CACHE.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+fn probe_processing_backends() -> ProcessingBackendCatalog {
     let mut result = tensor_rt_catalog();
     #[cfg(feature = "directml")]
     let dml = vocal_directml::enumerate_adapters()
@@ -127,6 +133,35 @@ pub fn detect_processing_backends() -> ProcessingBackendCatalog {
         Err("This application was built without DirectML support".into());
     add_directml(&mut result, dml);
     result
+}
+
+/// The engine currently uses CUDA device zero. Probe that same device, rather
+/// than recommending a second GPU the engine would never actually select.
+///
+/// Results are cached process-wide to avoid repeatedly initializing CUDA and
+/// D3D12/DirectML devices on every load, start, or UI refresh. Call
+/// [`refresh_processing_backends`] to force a fresh hardware probe.
+pub fn detect_processing_backends() -> ProcessingBackendCatalog {
+    let cache = backend_catalog_cache();
+    if let Ok(guard) = cache.read()
+        && let Some(catalog) = guard.as_ref()
+    {
+        return catalog.clone();
+    }
+    let probed = probe_processing_backends();
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some(probed.clone());
+    }
+    probed
+}
+
+/// Force a fresh GPU/CUDA/DirectML hardware probe and update the process-wide cache.
+pub fn refresh_processing_backends() -> ProcessingBackendCatalog {
+    let probed = probe_processing_backends();
+    if let Ok(mut guard) = backend_catalog_cache().write() {
+        *guard = Some(probed.clone());
+    }
+    probed
 }
 
 /// Targeted preparation probe: no D3D12/DirectML devices are created when only

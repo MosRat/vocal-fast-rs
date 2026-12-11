@@ -26,6 +26,7 @@ mod state;
 pub use capabilities::{
     BackendAvailability, CpuCapabilities, ProcessingBackendCatalog, ProcessingDevice,
     ProcessingDeviceKind, detect_processing_backends, detect_tensor_rt_backend,
+    refresh_processing_backends,
 };
 pub use config::{
     ConfigStore, ConfigUpdateKind, DeviceConfig, ModelBackendSelection,

@@ -187,10 +187,10 @@ impl DependencyManager {
         };
         self.publish(status.clone());
         let service = self.clone();
-        std::thread::Builder::new()
+        let job_id = status.job_id;
+        let spawn = std::thread::Builder::new()
             .name("model-dependencies".into())
             .spawn(move || {
-                let job_id = status.job_id;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     execute(
                         &request,
@@ -234,8 +234,16 @@ impl DependencyManager {
                         state.error = Some(error);
                     }
                 });
-            })
-            .map_err(|error| LibraryError::new("internal", error.to_string()))?;
+            });
+        if let Err(error) = spawn {
+            let err = LibraryError::new("internal", error.to_string());
+            self.update(job_id, |state| {
+                state.phase = DependencyPhase::Failed;
+                state.message = err.message.clone();
+                state.error = Some(err.clone());
+            });
+            return Err(err);
+        }
         Ok(self.status())
     }
 
@@ -471,6 +479,8 @@ fn download_shared(
     r: Option<PathBuf>,
 ) -> LibraryResult<PathBuf> {
     let cache = shared_root.join(".downloads");
+    let h_status = dependency_status("hubert", h, None);
+    let r_status = dependency_status("rmvpe", r, None);
     let downloaded = download(
         &client()?,
         repository,
@@ -481,8 +491,8 @@ fn download_shared(
             let _ = progress(
                 DependencyPhase::Downloading,
                 format!("Downloading {}", entry.path),
-                dependency_status("hubert", h.clone(), None),
-                dependency_status("rmvpe", r.clone(), None),
+                h_status.clone(),
+                r_status.clone(),
                 bytes,
                 total,
             );
@@ -505,8 +515,12 @@ fn download_shared(
         }
         let temp = output.with_extension(format!("tmp-{}.vfrm", std::process::id()));
         let _ = fs::remove_file(&temp);
-        fs::copy(&downloaded, &temp)?;
-        File::open(&temp)?.sync_all()?;
+        // Prefer hard-linking to avoid duplicating ~740 MB on the same volume,
+        // falling back to copy + write-handle sync across volumes.
+        if fs::hard_link(&downloaded, &temp).is_err() {
+            fs::copy(&downloaded, &temp)?;
+            fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
+        }
         fs::rename(temp, &output)?;
     }
     if kind == "hubert" {
@@ -584,9 +598,9 @@ fn bound_model_path(
     let h = shared.0.path.as_ref()?;
     let r = shared.1.path.as_ref()?;
     let mut hash = Sha256::new();
-    hash.update(file_hash(model).ok()?.finalize());
-    hash.update(file_hash(h).ok()?.finalize());
-    hash.update(file_hash(r).ok()?.finalize());
+    hash.update(file_hash_cached(model).ok()?);
+    hash.update(file_hash_cached(h).ok()?);
+    hash.update(file_hash_cached(r).ok()?);
     let digest = hash.finalize();
     let bound = root.join("bound");
     let _ = fs::create_dir_all(&bound);
@@ -598,8 +612,26 @@ fn valid_complete(path: &Path) -> bool {
         .is_ok_and(|inspection| inspection.components.automatic_tensor_rt)
 }
 
-fn file_hash(path: &Path) -> LibraryResult<Sha256> {
-    let mut input = File::open(path)?;
+type FileHashKey = (PathBuf, u64, u128);
+
+fn file_hash_cached(path: &Path) -> LibraryResult<[u8; 32]> {
+    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<FileHashKey, [u8; 32]>>> =
+        std::sync::OnceLock::new();
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let stat = fs::metadata(&canonical)?;
+    let mtime_nanos = stat
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let key = (canonical.clone(), stat.len(), mtime_nanos);
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&digest) = guard.get(&key)
+    {
+        return Ok(digest);
+    }
+    let mut input = File::open(&canonical)?;
     let mut hash = Sha256::new();
     let mut bytes = [0; 128 * 1024];
     loop {
@@ -609,7 +641,14 @@ fn file_hash(path: &Path) -> LibraryResult<Sha256> {
         }
         hash.update(&bytes[..count]);
     }
-    Ok(hash)
+    let digest: [u8; 32] = hash.finalize().into();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(key, digest);
+    }
+    Ok(digest)
 }
 
 #[cfg(test)]

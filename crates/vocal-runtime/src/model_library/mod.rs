@@ -191,18 +191,32 @@ pub(crate) fn validate_relative(path: &str) -> LibraryResult<()> {
 }
 
 pub(crate) fn client() -> LibraryResult<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
-        .user_agent("vocal-fast/0.1 model-library")
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(60))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 10 {
-                attempt.error("too many redirects")
-            } else if attempt.url().scheme() != "https" {
-                attempt.error("model download requires HTTPS")
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()?)
+    static SHARED_CLIENT: std::sync::OnceLock<Result<reqwest::blocking::Client, String>> =
+        std::sync::OnceLock::new();
+    let cached = SHARED_CLIENT.get_or_init(|| {
+        reqwest::blocking::Client::builder()
+            .user_agent("vocal-fast/0.1 model-library")
+            .connect_timeout(std::time::Duration::from_secs(15))
+            // Keep TCP alive and avoid a short total request timeout so 378 MB
+            // shared acoustic downloads never abort mid-transfer on moderate
+            // connections; short API metadata requests set per-request timeouts
+            // if needed.
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .timeout(None)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    attempt.error("too many redirects")
+                } else if attempt.url().scheme() != "https" {
+                    attempt.error("model download requires HTTPS")
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .build()
+            .map_err(|error| error.to_string())
+    });
+    match cached {
+        Ok(client) => Ok(client.clone()),
+        Err(error) => Err(LibraryError::new("network", error.clone())),
+    }
 }

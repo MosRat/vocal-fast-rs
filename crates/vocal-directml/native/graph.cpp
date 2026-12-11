@@ -94,7 +94,8 @@ E apply(Node const &n, std::vector<E> const &tensors, dml::Graph &graph,
     return reshape(a, wanted, result.options.contiguous_views != 0);
   case 3: {
     auto src = sizes(a);
-    auto stride = dense(src);
+    auto desc = a.Impl()->GetOutputDesc();
+    auto stride = desc.strides ? *desc.strides : dense(src);
     dml::TensorStrides perm;
     for (size_t i = 0; i < n.rank; ++i)
       perm.push_back(stride[attr(i)]);

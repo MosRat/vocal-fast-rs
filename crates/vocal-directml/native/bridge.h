@@ -37,9 +37,7 @@ template <class F> int guarded(char **error, F &&fn) noexcept {
         std::memcpy(*error, e.what(), n);
     }
     return 1;
-  } catch (...) {
-    return 2;
-  }
+  } catch (...) { if (error) { char const *msg = "unknown native C++ exception"; size_t n = std::strlen(msg) + 1; *error = static_cast<char *>(std::malloc(n)); if (*error) std::memcpy(*error, msg, n); } return 2; }
 }
 struct Node {
   uint32_t op, dtype, rank, shape[8];

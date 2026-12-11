@@ -116,7 +116,7 @@ impl DirectMlOfflineGraph {
             || !(0. ..=1.).contains(&controls.index_ratio)
             || (controls.index_ratio > 0. && self.index.is_none())
             || !controls.protect.is_finite()
-            || !(0. ..=0.5).contains(&controls.protect)
+            || !(0. ..=1.).contains(&controls.protect)
         {
             return Err(DirectMlError::Config(
                 "invalid offline waveform or controls".into(),
@@ -154,10 +154,10 @@ impl DirectMlOfflineGraph {
         gpu_timings += timings.gpu_timings;
         drop(graph);
 
-        let mut features = raw.clone();
-        if let Some(index) = &self.index
+        let features: std::borrow::Cow<'_, [f32]> = if let Some(index) = &self.index
             && controls.index_ratio > 0.
         {
+            let mut blended = raw.clone();
             let batch = self.hubert_frames.min(128);
             let build = Instant::now();
             let mut graph = self
@@ -167,7 +167,7 @@ impl DirectMlOfflineGraph {
             preparation_ms += build.elapsed().as_secs_f64() * 1000.;
             let ratio = controls.index_ratio.to_le_bytes();
             let mut query = vec![0.; batch * c.feature_width as usize];
-            for rows in features.chunks_mut(query.len()) {
+            for rows in blended.chunks_mut(query.len()) {
                 query.fill(0.);
                 query[..rows.len()].copy_from_slice(rows);
                 let (result, timings) = graph.run_f32(
@@ -177,7 +177,10 @@ impl DirectMlOfflineGraph {
                 rows.copy_from_slice(&result[..rows.len()]);
                 gpu_timings += timings.gpu_timings;
             }
-        }
+            std::borrow::Cow::Owned(blended)
+        } else {
+            std::borrow::Cow::Borrowed(&raw)
+        };
         let mut rnd = vec![0.; self.frames * self.latent_channels];
         let mut noise = vec![0.; self.frames * upsample];
         fill_normal(&mut rnd, &mut self.seed);
@@ -276,11 +279,11 @@ impl DirectMlOfflineGraph {
                 &[effective_pitch - controls.pitch_semitones],
             );
             for (name, values) in [
-                ("hubert_raw", &raw),
-                ("hubert_features", &features),
-                ("rmvpe_pitchf", &f0),
-                ("synth_random", &rnd),
-                ("synth_noise", &noise),
+                ("hubert_raw", raw.as_slice()),
+                ("hubert_features", features.as_ref()),
+                ("rmvpe_pitchf", f0.as_slice()),
+                ("synth_random", rnd.as_slice()),
+                ("synth_noise", noise.as_slice()),
             ] {
                 debug.push_f32(name, values);
             }

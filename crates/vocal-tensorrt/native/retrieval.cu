@@ -14,7 +14,6 @@ struct RetrievalGpuIndex {
     float* centroids{};
     int32_t* offsets{};
     float* vectors{};
-    int32_t* ids{};
 };
 
 namespace {
@@ -24,7 +23,6 @@ void free_index(RetrievalGpuIndex* index) noexcept {
     if (index->centroids) cudaFree(index->centroids);
     if (index->offsets) cudaFree(index->offsets);
     if (index->vectors) cudaFree(index->vectors);
-    if (index->ids) cudaFree(index->ids);
     delete index;
 }
 
@@ -79,8 +77,6 @@ extern "C" int vocal_faiss_gpu_create(
                        offset_count * sizeof(int32_t));
             alloc_copy(reinterpret_cast<void**>(&index->vectors), vectors,
                        vector_value_count * sizeof(float));
-            alloc_copy(reinterpret_cast<void**>(&index->ids), ids,
-                       id_count * sizeof(int32_t));
         } catch (...) {
             vocal::free_index(index);
             throw;

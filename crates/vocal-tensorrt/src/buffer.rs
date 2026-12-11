@@ -73,19 +73,24 @@ impl DeviceArena {
         })
     }
     pub fn alloc(&mut self, bytes: usize) -> Result<DeviceSlice, NativeBuildError> {
+        const ALIGN: usize = 256;
         if bytes == 0 {
             return Err(NativeBuildError::Argument(
                 "device allocation is zero".into(),
             ));
         }
-        if bytes > self.chunk_bytes || self.used + bytes > self.chunk_bytes {
+        let aligned_bytes = bytes
+            .checked_add(ALIGN - 1)
+            .map(|n| n & !(ALIGN - 1))
+            .ok_or_else(|| NativeBuildError::Argument("device allocation size overflows".into()))?;
+        if aligned_bytes > self.chunk_bytes || self.used + aligned_bytes > self.chunk_bytes {
             self.chunks
-                .push(CudaBuffer::new(self.chunk_bytes.max(bytes))?);
+                .push(CudaBuffer::new(self.chunk_bytes.max(aligned_bytes))?);
             self.used = 0;
         }
         let base = self.chunks.last().expect("chunk was created").device_ptr();
         let ptr = unsafe { (base as *mut u8).add(self.used) as *mut c_void };
-        self.used += bytes;
+        self.used += aligned_bytes;
         Ok(DeviceSlice { ptr, bytes })
     }
     pub fn chunks(&self) -> usize {

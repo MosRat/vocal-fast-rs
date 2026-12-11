@@ -1,4 +1,4 @@
-use crate::{CudaBuffer, NativeBuildError, PinnedHostRing};
+use crate::{CudaBuffer, CudaStream, NativeBuildError, PinnedHostRing};
 
 pub(super) struct AcousticInputBuffers {
     pub(super) waveform: CudaBuffer,
@@ -38,12 +38,15 @@ pub(super) struct SynthState {
     pub(super) synth_return_length: CudaBuffer,
     pub(super) synth_tail_controls: bool,
     pub(super) synth_tail_mode: bool,
-    // Reused host staging for the Synth stochastic latent/source inputs.
-    // RVC samples both tensors from a standard normal distribution on every
-    // inference; keeping the vectors allocated avoids allocator churn while
-    // the PRNG state advances between callbacks.
-    pub(super) host_rnd_active: Vec<f32>,
-    pub(super) host_noise: Vec<f32>,
+    // Pinned host staging rings for Synth stochastic latent/source inputs so
+    // excitation uploads run asynchronously on `streams.main` with zero
+    // pageable staging copy or default-stream synchronization stall.
+    pub(super) rnd_host_ring: PinnedHostRing,
+    pub(super) noise_host_ring: Option<PinnedHostRing>,
+    pub(super) last_rnd_slot: usize,
+    pub(super) last_rnd_len: usize,
+    pub(super) last_noise_slot: usize,
+    pub(super) last_noise_len: usize,
     pub(super) random_state: u64,
     pub(super) last_sid: Option<i32>,
     pub(super) last_p_len: Option<i32>,
@@ -57,17 +60,43 @@ impl SynthState {
         synth_frames: usize,
         up: usize,
         uses_f0: bool,
+        stream: &CudaStream,
     ) -> Result<(), NativeBuildError> {
-        self.host_rnd_active
-            .resize(latent.saturating_mul(synth_frames), 0.0);
-        fill_standard_normal(&mut self.host_rnd_active, &mut self.random_state);
-        self.rnd.upload_f32(&self.host_rnd_active)?;
-        if uses_f0 {
-            self.host_noise.resize(synth_frames.saturating_mul(up), 0.0);
-            fill_standard_normal(&mut self.host_noise, &mut self.random_state);
-            self.nsf_noise.upload_f32(&self.host_noise)?;
+        let rnd_count = latent.saturating_mul(synth_frames);
+        let state = &mut self.random_state;
+        self.last_rnd_slot =
+            self.rnd_host_ring
+                .upload_f32_with(&self.rnd, rnd_count, stream, |dst| {
+                    fill_standard_normal(dst, state);
+                })?;
+        self.last_rnd_len = rnd_count;
+        if uses_f0 && let Some(noise_ring) = &mut self.noise_host_ring {
+            let noise_count = synth_frames.saturating_mul(up);
+            self.last_noise_slot =
+                noise_ring.upload_f32_with(&self.nsf_noise, noise_count, stream, |dst| {
+                    fill_standard_normal(dst, state);
+                })?;
+            self.last_noise_len = noise_count;
         }
         Ok(())
+    }
+
+    pub(super) fn snapshot_last_rnd(&self) -> Result<Vec<f32>, NativeBuildError> {
+        let mut out = vec![0.0_f32; self.last_rnd_len];
+        if !out.is_empty() {
+            self.rnd_host_ring.copy_f32(self.last_rnd_slot, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    pub(super) fn snapshot_last_noise(&self) -> Result<Vec<f32>, NativeBuildError> {
+        let mut out = vec![0.0_f32; self.last_noise_len];
+        if !out.is_empty()
+            && let Some(noise_ring) = &self.noise_host_ring
+        {
+            noise_ring.copy_f32(self.last_noise_slot, &mut out)?;
+        }
+        Ok(out)
     }
 }
 

@@ -105,6 +105,7 @@ struct PipelineShapeKey {
 }
 
 struct StageEvents {
+    waveform_ready: CudaEvent,
     hubert_start: CudaEvent,
     hubert_end: CudaEvent,
     retrieval_start: CudaEvent,
@@ -202,29 +203,31 @@ struct BindingShapes {
     key: Option<PipelineShapeKey>,
 }
 
-// Rust drops fields in declaration order. Keep these CUDA resource groups in teardown order.
+// Rust drops fields in declaration order (top to bottom). Keep CUDA resource
+// groups in strict teardown order: graphs -> cuFFT -> TensorRT contexts ->
+// events & device buffers -> CUDA streams last.
 pub struct RvcTrtPipeline {
     pub config: RvcSynthConfig,
     pub profile: RvcTrtProfile,
+    graphs: GraphCacheState,
+    cufft_frontends: Vec<(usize, CufftFrontend)>,
     contexts: StageContexts,
+    stage_events: StageEvents,
+    input: AcousticInputBuffers,
+    retrieval: RetrievalState,
+    pitch_matcher: DevicePitchMatcher,
+    bindings: StageBuffers,
+    debug_buffers: Option<RmvpeDebugBuffers>,
+    rolling_f0: RollingF0State,
+    synthesis: SynthState,
     streams: StageStreams,
     runtime_config: PipelineRuntimeConfig,
     diagnostics: DiagnosticsConfig,
     rmvpe_external_stft: bool,
-    cufft_frontends: Vec<(usize, CufftFrontend)>,
-    stage_events: StageEvents,
-    input: AcousticInputBuffers,
-    retrieval: RetrievalState,
     active: ActiveFrames,
-    pitch_matcher: DevicePitchMatcher,
-    bindings: StageBuffers,
-    debug_buffers: RmvpeDebugBuffers,
-    rolling_f0: RollingF0State,
-    synthesis: SynthState,
     debug_intermediates: bool,
     rmvpe_debug_outputs: bool,
     shapes: BindingShapes,
-    graphs: GraphCacheState,
 }
 
 impl RvcTrtPipeline {

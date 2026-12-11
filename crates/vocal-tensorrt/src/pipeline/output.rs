@@ -129,26 +129,27 @@ impl RvcTrtPipeline {
                 .copied()
                 .map(i32::from_le_bytes)
                 .collect();
-            let (rmvpe_mel, rmvpe_bottleneck, rmvpe_unet, rmvpe_gru, rmvpe_logits) =
-                if self.rmvpe_debug_outputs {
-                    let bottleneck_frames = pitch_frames.div_ceil(32);
-                    let padded_pitch_frames = bottleneck_frames * 32;
-                    let mel = download(&self.debug_buffers.mel, pitch_frames * 128)?;
-                    let bottleneck =
-                        download(&self.debug_buffers.bottleneck, 512 * bottleneck_frames * 4)?;
-                    let unet = download(&self.debug_buffers.unet, padded_pitch_frames * 16 * 128)?;
-                    let gru = download(&self.debug_buffers.gru, padded_pitch_frames * 512)?;
-                    let logits = download(&self.debug_buffers.logits, padded_pitch_frames * 360)?;
-                    (
-                        Some(mel),
-                        Some(bottleneck),
-                        Some(unet),
-                        Some(gru),
-                        Some(logits),
-                    )
-                } else {
-                    (None, None, None, None, None)
-                };
+            let (rmvpe_mel, rmvpe_bottleneck, rmvpe_unet, rmvpe_gru, rmvpe_logits) = if self
+                .rmvpe_debug_outputs
+                && let Some(debug_buffers) = &self.debug_buffers
+            {
+                let bottleneck_frames = pitch_frames.div_ceil(32);
+                let padded_pitch_frames = bottleneck_frames * 32;
+                let mel = download(&debug_buffers.mel, pitch_frames * 128)?;
+                let bottleneck = download(&debug_buffers.bottleneck, 512 * bottleneck_frames * 4)?;
+                let unet = download(&debug_buffers.unet, padded_pitch_frames * 16 * 128)?;
+                let gru = download(&debug_buffers.gru, padded_pitch_frames * 512)?;
+                let logits = download(&debug_buffers.logits, padded_pitch_frames * 360)?;
+                (
+                    Some(mel),
+                    Some(bottleneck),
+                    Some(unet),
+                    Some(gru),
+                    Some(logits),
+                )
+            } else {
+                (None, None, None, None, None)
+            };
             (
                 Some(features),
                 Some(rvc_features),
@@ -186,11 +187,16 @@ impl RvcTrtPipeline {
             pitchf,
             aligned_pitchf,
             pitch,
-            synth_random: self
-                .debug_intermediates
-                .then(|| self.synthesis.host_rnd_active.clone()),
-            synth_noise: (self.debug_intermediates && self.config.uses_f0)
-                .then(|| self.synthesis.host_noise.clone()),
+            synth_random: if self.debug_intermediates {
+                Some(self.synthesis.snapshot_last_rnd()?)
+            } else {
+                None
+            },
+            synth_noise: if self.debug_intermediates && self.config.uses_f0 {
+                Some(self.synthesis.snapshot_last_noise()?)
+            } else {
+                None
+            },
             valid_synth_frames,
             synth_skip_head: if self.synthesis.synth_tail_mode {
                 synth_skip_head

@@ -29,10 +29,19 @@ impl RvcTrtPipeline {
         rmvpe_waveform: *const std::ffi::c_void,
     ) -> Result<(), NativeBuildError> {
         let trace = self.diagnostics.trace;
-        // Parallel acoustics are enabled only in native graph mode. Wait for the
-        // owner stream to finish uploading before either acoustic stream reads it.
+        // Parallel acoustics are enabled only in native graph mode. Use GPU-side
+        // event dependencies (`cudaStreamWaitEvent`) so the host thread never
+        // stalls synchronizing streams mid-frame.
         let (hubert_stream, rmvpe_stream) = if self.streams.parallel_acoustic {
-            self.streams.main.synchronize()?;
+            self.stage_events
+                .waveform_ready
+                .record(&self.streams.main)?;
+            self.streams
+                .hubert
+                .wait_event(&self.stage_events.waveform_ready)?;
+            self.streams
+                .rmvpe
+                .wait_event(&self.stage_events.waveform_ready)?;
             (&self.streams.hubert, &self.streams.rmvpe)
         } else {
             (&self.streams.main, &self.streams.main)
@@ -43,7 +52,7 @@ impl RvcTrtPipeline {
         }
         self.contexts
             .hubert
-            .enqueue_named(hubert_stream, Some("rvc.hubert"))?;
+            .enqueue_named(hubert_stream, Some(c"rvc.hubert"))?;
         if self.retrieval.index.is_some() {
             self.stage_events.retrieval_start.record(hubert_stream)?;
         }
@@ -77,11 +86,11 @@ impl RvcTrtPipeline {
         if streaming_f0 && rmvpe_samples == RMVPE_REALTIME_SAMPLES {
             self.contexts
                 .rmvpe_realtime
-                .enqueue_named(rmvpe_stream, Some("rvc.rmvpe.realtime"))?;
+                .enqueue_named(rmvpe_stream, Some(c"rvc.rmvpe.realtime"))?;
         } else {
             self.contexts
                 .rmvpe_full
-                .enqueue_named(rmvpe_stream, Some("rvc.rmvpe.full"))?;
+                .enqueue_named(rmvpe_stream, Some(c"rvc.rmvpe.full"))?;
         }
         self.stage_events.rmvpe_end.record(rmvpe_stream)?;
         if trace {
@@ -94,10 +103,17 @@ impl RvcTrtPipeline {
                 advance_frames,
                 rmvpe_stream,
             )?;
+            if self.streams.parallel_acoustic {
+                // Re-record `rmvpe_end` after `rolling_f0.append` so `main`
+                // waits for the rolling F0 cache update before `pitch_matcher`.
+                self.stage_events.rmvpe_end.record(rmvpe_stream)?;
+            }
         }
         if self.streams.parallel_acoustic {
-            hubert_stream.synchronize()?;
-            rmvpe_stream.synchronize()?;
+            self.streams
+                .main
+                .wait_event(&self.stage_events.hubert_end)?;
+            self.streams.main.wait_event(&self.stage_events.rmvpe_end)?;
         }
         Ok(())
     }
@@ -129,7 +145,7 @@ impl RvcTrtPipeline {
         }
         self.contexts
             .frontend
-            .enqueue_named(&self.streams.main, Some("rvc.frontend"))?;
+            .enqueue_named(&self.streams.main, Some(c"rvc.frontend"))?;
         self.enqueue_retrieval_protection()?;
         self.stage_events.frontend_end.record(&self.streams.main)?;
         self.stage_events.synth_start.record(&self.streams.main)?;
@@ -138,7 +154,7 @@ impl RvcTrtPipeline {
         }
         self.contexts
             .synth
-            .enqueue_named(&self.streams.main, Some("rvc.synth"))?;
+            .enqueue_named(&self.streams.main, Some(c"rvc.synth"))?;
         self.stage_events.synth_end.record(&self.streams.main)?;
         if trace {
             tracing::trace!(target: "vocal_tensorrt", "trt trace: all enqueued");

@@ -173,6 +173,7 @@ impl RvcTrtPipeline {
         // `isStreamCapturable` is queried lazily in `process_inner` because
         // dynamic TensorRT shapes are not concrete at context creation.
         let stage_events = StageEvents {
+            waveform_ready: CudaEvent::new()?,
             hubert_start: CudaEvent::new()?,
             hubert_end: CudaEvent::new()?,
             retrieval_start: CudaEvent::new()?,
@@ -220,6 +221,24 @@ impl RvcTrtPipeline {
         let pitch_cache_scratch = alloc(RVC_F0_CACHE_FRAMES * 4)?;
         pitch_cache.zero()?;
         pitch_cache_scratch.zero()?;
+        let debug_buffers = if rmvpe_debug_outputs {
+            Some(RmvpeDebugBuffers {
+                mel: alloc(p.max_pitch_frames as usize * 128 * 4)?,
+                bottleneck: alloc(512 * (rmvpe_max_padded_frames / 32) * 4 * 4)?,
+                unet: alloc(rmvpe_max_padded_frames * 16 * 128 * 4)?,
+                gru: alloc(rmvpe_max_padded_frames * 512 * 4)?,
+                logits: alloc(rmvpe_max_padded_frames * 360 * 4)?,
+            })
+        } else {
+            None
+        };
+        let rnd_bytes = (latent * p.max_rvc_frames as usize * 4).max(4);
+        let noise_bytes = (p.max_rvc_frames as usize * up * 4).max(4);
+        let noise_host_ring = if config.uses_f0 {
+            Some(PinnedHostRing::new(2, noise_bytes)?)
+        } else {
+            None
+        };
         let pipeline = Self {
             config,
             profile: p.clone(),
@@ -277,27 +296,25 @@ impl RvcTrtPipeline {
                 pitch: alloc(p.max_rvc_frames as usize * 4)?,
                 pitchf: alloc(p.max_rvc_frames as usize * 4)?,
             },
-            debug_buffers: RmvpeDebugBuffers {
-                mel: alloc(p.max_pitch_frames as usize * 128 * 4)?,
-                bottleneck: alloc(512 * (rmvpe_max_padded_frames / 32) * 4 * 4)?,
-                unet: alloc(rmvpe_max_padded_frames * 16 * 128 * 4)?,
-                gru: alloc(rmvpe_max_padded_frames * 512 * 4)?,
-                logits: alloc(rmvpe_max_padded_frames * 360 * 4)?,
-            },
+            debug_buffers,
             rolling_f0: RollingF0State {
                 cache: pitch_cache,
                 scratch: pitch_cache_scratch,
                 initialized: false,
             },
             synthesis: SynthState {
-                rnd: alloc(latent * p.max_rvc_frames as usize * 4)?,
-                nsf_noise: alloc(p.max_rvc_frames as usize * up * 4)?,
+                rnd: alloc(rnd_bytes)?,
+                nsf_noise: alloc(noise_bytes)?,
                 audio: alloc(p.max_rvc_frames as usize * up * 4)?,
                 synth_return_length: alloc(4)?,
                 synth_tail_controls,
                 synth_tail_mode: artifacts.synth_tail_mode,
-                host_rnd_active: Vec::with_capacity(latent * p.max_rvc_frames as usize),
-                host_noise: Vec::with_capacity(p.max_rvc_frames as usize * up),
+                rnd_host_ring: PinnedHostRing::new(2, rnd_bytes)?,
+                noise_host_ring,
+                last_rnd_slot: 0,
+                last_rnd_len: 0,
+                last_noise_slot: 0,
+                last_noise_len: 0,
                 random_state: SYNTH_RANDOM_SEED,
                 last_sid: None,
                 last_p_len: None,

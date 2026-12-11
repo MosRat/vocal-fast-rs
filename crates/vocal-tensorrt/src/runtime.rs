@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    ffi::CStr,
     fs,
     os::raw::c_void,
     path::{Path, PathBuf},
@@ -497,7 +498,7 @@ impl OwnedContext {
     pub fn enqueue_named(
         &mut self,
         stream: &CudaStream,
-        range_name: Option<&str>,
+        range_name: Option<&CStr>,
     ) -> Result<(), NativeBuildError> {
         self.execution.enqueue_named(stream, range_name)
     }
@@ -548,7 +549,7 @@ impl Context<'_> {
     pub fn enqueue_named(
         &mut self,
         stream: &CudaStream,
-        range_name: Option<&str>,
+        range_name: Option<&CStr>,
     ) -> Result<(), NativeBuildError> {
         self.execution.enqueue_named(stream, range_name)
     }
@@ -630,15 +631,14 @@ impl ExecutionContext {
     fn enqueue_named(
         &mut self,
         stream: &CudaStream,
-        range_name: Option<&str>,
+        range_name: Option<&CStr>,
     ) -> Result<(), NativeBuildError> {
-        let range_name = range_name.map(crate::cstring).transpose()?;
         let mut error = ptr::null_mut();
         let code = unsafe {
             ffi::vocal_trt_enqueue_named(
                 self.raw,
                 stream.device_ptr(),
-                range_name.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                range_name.map_or(ptr::null(), CStr::as_ptr),
                 &mut error,
             )
         };
@@ -733,6 +733,23 @@ impl CudaStream {
             Err(NativeBuildError::Api(ffi::native_message(
                 error,
                 "cuda stream synchronize failed",
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn wait_event(
+        &self,
+        event: &crate::timing::CudaEvent,
+    ) -> Result<(), NativeBuildError> {
+        let mut error = ptr::null_mut();
+        let code =
+            unsafe { ffi::vocal_cuda_stream_wait_event(self.handle.0, event.raw(), &mut error) };
+        if code != 0 {
+            Err(NativeBuildError::Api(ffi::native_message(
+                error,
+                "cuda stream wait_event failed",
             )))
         } else {
             Ok(())
@@ -1004,6 +1021,49 @@ impl PinnedHostRing {
         let slot = &mut self.slots[index];
         slot.copy_from_f32(data)?;
         destination.upload_async_pinned(slot, std::mem::size_of_val(data), stream)
+    }
+
+    /// Fill the next pinned slot directly in place and enqueue an async H2D
+    /// transfer on `stream`, avoiding intermediate pageable host staging.
+    pub fn upload_f32_with(
+        &mut self,
+        destination: &CudaBuffer,
+        count: usize,
+        stream: &CudaStream,
+        fill: impl FnOnce(&mut [f32]),
+    ) -> Result<usize, NativeBuildError> {
+        if !cfg!(target_endian = "little") {
+            return Err(NativeBuildError::Argument(
+                "pinned host f32 staging requires a little-endian host".into(),
+            ));
+        }
+        let bytes = count
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| {
+                NativeBuildError::Argument("pinned host upload size overflows".into())
+            })?;
+        let index = self.next;
+        self.next = (self.next + 1) % self.slots.len();
+        let slot = &mut self.slots[index];
+        if bytes > slot.bytes {
+            return Err(NativeBuildError::Argument(
+                "pinned host upload exceeds allocation".into(),
+            ));
+        }
+        if count > 0 {
+            // SAFETY: `cudaHostAlloc` returns page-aligned host memory with at
+            // least `slot.bytes >= bytes` writable bytes, and `&mut self`
+            // guarantees exclusive host access to this slot before enqueueing.
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    ffi::vocal_cuda_host_ptr(slot.raw) as *mut f32,
+                    count,
+                )
+            };
+            fill(slice);
+        }
+        destination.upload_async_pinned(slot, bytes, stream)?;
+        Ok(index)
     }
 
     /// Copy a small control payload into pinned memory and enqueue it on the

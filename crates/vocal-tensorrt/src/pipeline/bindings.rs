@@ -245,6 +245,7 @@ impl RvcTrtPipeline {
             synth_frames,
             up,
             self.config.uses_f0,
+            &self.streams.main,
         )?;
         // SAFETY: pipeline-owned buffers cover the configured shapes and remain live through execution.
         unsafe {
@@ -392,27 +393,25 @@ impl RvcTrtPipeline {
             rmvpe.set_tensor_address_cached("threshold", self.input.threshold.device_ptr())?;
             rmvpe.set_tensor_address_cached("pitchf", self.bindings.pitchf_raw.device_ptr())?;
         }
-        if self.rmvpe_debug_outputs {
+        if self.rmvpe_debug_outputs
+            && let Some(debug_buffers) = &self.debug_buffers
+        {
             unsafe {
-                rmvpe.set_tensor_address_cached(
-                    "rmvpe_debug_mel",
-                    self.debug_buffers.mel.device_ptr(),
-                )?;
+                rmvpe
+                    .set_tensor_address_cached("rmvpe_debug_mel", debug_buffers.mel.device_ptr())?;
                 rmvpe.set_tensor_address_cached(
                     "rmvpe_debug_bottleneck",
-                    self.debug_buffers.bottleneck.device_ptr(),
+                    debug_buffers.bottleneck.device_ptr(),
                 )?;
                 rmvpe.set_tensor_address_cached(
                     "rmvpe_debug_unet",
-                    self.debug_buffers.unet.device_ptr(),
+                    debug_buffers.unet.device_ptr(),
                 )?;
-                rmvpe.set_tensor_address_cached(
-                    "rmvpe_debug_gru",
-                    self.debug_buffers.gru.device_ptr(),
-                )?;
+                rmvpe
+                    .set_tensor_address_cached("rmvpe_debug_gru", debug_buffers.gru.device_ptr())?;
                 rmvpe.set_tensor_address_cached(
                     "rmvpe_debug_logits",
-                    self.debug_buffers.logits.device_ptr(),
+                    debug_buffers.logits.device_ptr(),
                 )?;
             }
             if trace {

@@ -30,12 +30,20 @@ extern "C" int vocal_cuda_stream_create(
         vocal::require(out, "null CUDA stream output");
         *out = nullptr;
         auto* stream = new vocal::Stream{};
-        auto status = cudaStreamCreate(&stream->stream);
+        auto status = cudaStreamCreateWithFlags(&stream->stream, cudaStreamNonBlocking);
         if (status != cudaSuccess) {
             delete stream;
             throw std::runtime_error(cudaGetErrorString(status));
         }
         *out = stream;
+    });
+}
+
+extern "C" int vocal_cuda_stream_wait_event(
+    vocal::Stream* stream, void* event, char** error) noexcept {
+    return vocal::guarded(error, [&] {
+        vocal::require(stream && stream->stream && event, "invalid CUDA stream wait_event arguments");
+        vocal::cuda_check(cudaStreamWaitEvent(stream->stream, static_cast<cudaEvent_t>(event), 0));
     });
 }
 

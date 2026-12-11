@@ -15,6 +15,9 @@ impl CudaEvent {
         check(rc, err)?;
         Ok(Self(raw))
     }
+    pub(crate) fn raw(&self) -> *mut c_void {
+        self.0
+    }
     pub fn record(&self, stream: &CudaStream) -> Result<(), NativeBuildError> {
         let mut err = ptr::null_mut();
         let rc = unsafe { ffi::vocal_cuda_event_record(self.0, stream.device_ptr(), &mut err) };

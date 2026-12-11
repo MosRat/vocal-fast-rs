@@ -288,6 +288,11 @@ unsafe extern "C" {
     pub(crate) fn vocal_cuda_stream_destroy(handle: *mut Stream);
     pub(crate) fn vocal_cuda_stream_sync(handle: *mut Stream, error: *mut *mut c_char) -> i32;
     pub(crate) fn vocal_cuda_stream_ptr(handle: *mut Stream) -> *mut c_void;
+    pub(crate) fn vocal_cuda_stream_wait_event(
+        stream: *mut Stream,
+        event: *mut c_void,
+        error: *mut *mut c_char,
+    ) -> i32;
     pub(crate) fn vocal_cuda_graph_begin(stream: *mut Stream, error: *mut *mut c_char) -> i32;
     pub(crate) fn vocal_cuda_graph_end(
         stream: *mut Stream,

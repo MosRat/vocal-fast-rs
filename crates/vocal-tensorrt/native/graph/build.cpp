@@ -226,7 +226,8 @@ extern "C" int vocal_trt_build_rvc(Config const* c,Weight const* weights,size_t 
                         std::ostringstream stream; stream << std::hex << options->synth_w8a8_conv2_mask; return stream.str();
                     }() +
                     ", dispatch=" + std::to_string(options->dispatch_tune));
-        auto result=new Build();
+        struct BuildDeleter { void operator()(Build* p) const noexcept { if (p) { delete p->mem; delete p; } } };
+        std::unique_ptr<Build, BuildDeleter> result(new Build());
         result->mem=b->buildSerializedNetwork(*n,*bc);
         require(result->mem,"buildSerializedNetwork RVC failed");
         if(timing_cache) {
@@ -249,7 +250,7 @@ extern "C" int vocal_trt_build_rvc(Config const* c,Weight const* weights,size_t 
                             timing_cache_path);
             }
         }
-        *out=result;
+        *out=result.release();
     });
 }
 }

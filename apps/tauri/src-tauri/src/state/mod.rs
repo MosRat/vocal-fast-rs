@@ -25,10 +25,8 @@ struct RuntimeState {
     audio: Option<AudioSession>,
     reap_scheduled: bool,
     last_error: Option<ErrorReport>,
-    startup: Arc<StartupTracker>,
     pending_restore: Option<PendingModelRestore>,
     tensorrt_pipeline: TensorRtPipelineStatus,
-    preparation: Arc<PreparationTracker>,
 }
 
 struct PendingModelRestore {
@@ -69,10 +67,8 @@ impl AppState {
                 audio: None,
                 reap_scheduled: false,
                 last_error: None,
-                startup: startup.clone(),
                 pending_restore: None,
                 tensorrt_pipeline: TensorRtPipelineStatus::default(),
-                preparation: preparation.clone(),
             })),
             command_lock: Arc::new(Mutex::new(())),
             events,

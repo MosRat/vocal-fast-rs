@@ -152,10 +152,19 @@ impl EventSink {
         }
 
         let sequence = self.next_sequence();
-        let event = event.with_sequence(sequence);
+        let mut event = Some(event.with_sequence(sequence));
         let mut failed = Vec::new();
-        for (label, id, channel) in channels {
-            if let Err(error) = channel.send(event.clone()) {
+        let mut iter = channels.into_iter().peekable();
+        while let Some((label, id, channel)) = iter.next() {
+            let payload = if iter.peek().is_some() {
+                event
+                    .as_ref()
+                    .expect("event present while subscribers remain")
+                    .clone()
+            } else {
+                event.take().expect("event present for final subscriber")
+            };
+            if let Err(error) = channel.send(payload) {
                 tracing::debug!(target: "vocal.gui", subscriber = %label, error = %error, "removing closed event channel");
                 failed.push((label, id));
             }

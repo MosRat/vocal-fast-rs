@@ -49,10 +49,19 @@ pub async fn restore_saved_model(
 }
 
 #[tauri::command]
-pub async fn list_processing_backends() -> GuiResult<vocal_runtime::ProcessingBackendCatalog> {
-    tauri::async_runtime::spawn_blocking(vocal_runtime::detect_processing_backends)
-        .await
-        .map_err(|error| crate::error::GuiError::Internal(error.to_string()))
+pub async fn list_processing_backends(
+    refresh: Option<bool>,
+) -> GuiResult<vocal_runtime::ProcessingBackendCatalog> {
+    let refresh = refresh.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        if refresh {
+            vocal_runtime::refresh_processing_backends()
+        } else {
+            vocal_runtime::detect_processing_backends()
+        }
+    })
+    .await
+    .map_err(|error| crate::error::GuiError::Internal(error.to_string()))
 }
 
 #[tauri::command]

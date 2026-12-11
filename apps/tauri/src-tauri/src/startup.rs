@@ -221,8 +221,11 @@ pub fn initialize(
                             .resolved_model_path
                             .map(|value| value.display().to_string())
                             .unwrap_or_else(|| path.clone());
-                        let resolved_inspection = vocal_model::inspect_model_artifact(&resolved)
-                            .unwrap_or(inspection);
+                        let resolved_inspection = if resolved == *path {
+                            inspection
+                        } else {
+                            vocal_model::inspect_model_artifact(&resolved).unwrap_or(inspection)
+                        };
                         Some(StartupModel {
                             path: resolved,
                             summary: ModelSummary::from(&resolved_inspection.manifest),

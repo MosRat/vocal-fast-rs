@@ -82,14 +82,16 @@ pub async fn inspect_model_dependencies(
 }
 
 #[tauri::command]
-pub fn start_model_dependency_install(
+pub async fn start_model_dependency_install(
     state: State<'_, AppState>,
     request: ModelDependencyRequest,
 ) -> GuiResult<ModelDependencyStatus> {
-    state
-        .model_dependencies
-        .start(request)
-        .map_err(GuiError::ModelLibrary)
+    let manager = state.model_dependencies.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.start(request).map_err(GuiError::ModelLibrary)
+    })
+    .await
+    .map_err(|error| GuiError::Internal(error.to_string()))?
 }
 
 #[tauri::command]

@@ -398,9 +398,7 @@ pub fn uninstall_obs_plugin(target: &InstallTarget) -> Result<UninstallOutcome, 
 #[cfg(windows)]
 pub fn run_elevated_helper(exe: &Path, args: &[String]) -> Result<(), ObsInstallError> {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, INFINITE, WaitForSingleObject,
-    };
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
     };
@@ -415,13 +413,7 @@ pub fn run_elevated_helper(exe: &Path, args: &[String]) -> Result<(), ObsInstall
         .collect();
     let joined_args = args
         .iter()
-        .map(|arg| {
-            if arg.contains(' ') || arg.contains('"') {
-                format!("\"{}\"", arg.replace('"', "\\\""))
-            } else {
-                arg.clone()
-            }
-        })
+        .map(|arg| quote_windows_arg(arg))
         .collect::<Vec<_>>()
         .join(" ");
     let params: Vec<u16> = joined_args.encode_utf16().chain(Some(0)).collect();
@@ -442,11 +434,25 @@ pub fn run_elevated_helper(exe: &Path, args: &[String]) -> Result<(), ObsInstall
         )));
     }
     if !info.hProcess.is_null() {
+        const TIMEOUT_MS: u32 = 5 * 60 * 1000;
+        let wait_rc = unsafe { WaitForSingleObject(info.hProcess, TIMEOUT_MS) };
         let mut exit_code: u32 = 0;
-        unsafe {
-            WaitForSingleObject(info.hProcess, INFINITE);
-            let _ = GetExitCodeProcess(info.hProcess, &mut exit_code);
-            CloseHandle(info.hProcess);
+        let got_exit = if wait_rc == 0 {
+            unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) != 0 }
+        } else {
+            false
+        };
+        unsafe { CloseHandle(info.hProcess) };
+        if wait_rc != 0 {
+            return Err(ObsInstallError::ElevationFailed(format!(
+                "timed out or failed waiting for elevated helper (wait_rc={wait_rc})"
+            )));
+        }
+        if !got_exit {
+            return Err(ObsInstallError::ElevationFailed(format!(
+                "GetExitCodeProcess failed: {}",
+                io::Error::last_os_error()
+            )));
         }
         if exit_code != 0 {
             return Err(ObsInstallError::ElevationFailed(format!(
@@ -455,6 +461,43 @@ pub fn run_elevated_helper(exe: &Path, args: &[String]) -> Result<(), ObsInstall
         }
     }
     Ok(())
+}
+
+/// Escape one command-line argument according to Windows `CommandLineToArgvW`
+/// rules, including doubling backslashes that immediately precede quotes or the
+/// closing quote.
+#[cfg(windows)]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..backslashes * 2 + 1 {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(not(windows))]
@@ -499,8 +542,39 @@ fn copy_dir_recursive(
 }
 
 fn copy_atomic_verified(src: &Path, dst: &Path) -> Result<String, ObsInstallError> {
-    let bytes = fs::read(src).map_err(|e| map_io_error(src, e))?;
-    write_atomic_verified(dst, &bytes)
+    let parent = dst
+        .parent()
+        .ok_or_else(|| ObsInstallError::InvalidTarget(dst.display().to_string()))?;
+    create_dir_mapped(parent)?;
+    let tmp_name = format!(
+        ".{}.tmp-{}",
+        dst.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let copy_result = (|| -> Result<String, ObsInstallError> {
+        let mut reader = fs::File::open(src).map_err(|e| map_io_error(src, e))?;
+        let mut writer = fs::File::create(&tmp_path).map_err(|e| map_io_error(&tmp_path, e))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0_u8; 64 * 1024];
+        loop {
+            let n = io::Read::read(&mut reader, &mut buf).map_err(|e| map_io_error(src, e))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            io::Write::write_all(&mut writer, &buf[..n]).map_err(|e| map_io_error(&tmp_path, e))?;
+        }
+        writer.sync_all().map_err(|e| map_io_error(&tmp_path, e))?;
+        drop(writer);
+        let expected_hash = format!("{:x}", hasher.finalize());
+        replace_file(&tmp_path, dst)?;
+        Ok(expected_hash)
+    })();
+    if copy_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    copy_result
 }
 
 fn write_atomic_verified(dst: &Path, bytes: &[u8]) -> Result<String, ObsInstallError> {
@@ -531,21 +605,38 @@ fn write_atomic_verified(dst: &Path, bytes: &[u8]) -> Result<String, ObsInstallE
 }
 
 fn replace_file(tmp_path: &Path, dst: &Path) -> Result<(), ObsInstallError> {
-    match fs::rename(tmp_path, dst) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            if dst.exists() {
-                // On Windows, `rename` fails when `dst` exists; try removing `dst`
-                // first, distinguishing sharing violations (OBS holding DLL lock)
-                // from permission denied.
-                if let Err(rm_err) = fs::remove_file(dst) {
-                    return Err(map_io_error(dst, rm_err));
-                }
-                fs::rename(tmp_path, dst).map_err(|e| map_io_error(dst, e))
-            } else {
-                Err(map_io_error(dst, err))
-            }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        let src_w: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(map_io_error(dst, io::Error::last_os_error()))
         }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp_path, dst).map_err(|e| map_io_error(dst, e))
     }
 }
 

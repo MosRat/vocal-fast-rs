@@ -114,7 +114,7 @@ pub async fn routing_apply(
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let manager = app.state::<RoutingManager>();
-        state.with_idle_routing(
+        let devices = state.with_idle_routing(
             request.expected_revision,
             "routing_apply",
             |runtime, config| {
@@ -135,11 +135,13 @@ pub async fn routing_apply(
                 next.device.output_device = after.render_id.clone();
                 // Journal and apply the mixer before saving app endpoints: a
                 // crash between these steps leaves a complete recovery record.
-                manager.apply(
-                    request.route,
-                    &request.token,
-                    SelectionChange { before, after },
-                ).map_err(routing_error)?;
+                manager
+                    .apply(
+                        request.route,
+                        &request.token,
+                        SelectionChange { before, after },
+                    )
+                    .map_err(routing_error)?;
                 if let Err(error) = runtime.update_config(next, request.expected_revision) {
                     if let Err(rollback) = manager.restore() {
                         return Err(GuiError::Routing(format!(
@@ -148,12 +150,15 @@ pub async fn routing_apply(
                     }
                     return Err(error.into());
                 }
-                Ok(())
+                Ok(devices)
             },
         )?;
         Ok(RoutingApplied {
             snapshot: state.snapshot()?,
-            view: view(&state, &manager)?,
+            view: RoutingView {
+                status: manager.status().map_err(routing_error)?,
+                devices,
+            },
         })
     })
     .await

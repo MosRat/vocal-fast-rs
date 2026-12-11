@@ -152,25 +152,20 @@ impl AudioSession {
             .session
             .as_mut()
             .and_then(|session| session.sample_telemetry(latency));
-        let stream_state = self
-            .stream
-            .as_ref()
-            .map(|stream| format!("{:?}", stream.status().lifecycle))
+        let lifecycle = self.stream.as_ref().map(|stream| stream.status().lifecycle);
+        let stream_state = lifecycle
+            .map(|value| format!("{value:?}"))
             .unwrap_or_else(|| "Stopped".into());
         let worker_alive = self
             .session
             .as_ref()
             .is_some_and(ProcessingSession::is_alive);
-        let stream_running = self
-            .stream
-            .as_ref()
-            .is_some_and(|stream| stream.status().lifecycle == StreamLifecycle::Running);
+        let stream_running = lifecycle == Some(StreamLifecycle::Running);
         let state = if !worker_alive {
             LifecycleState::Failed
         } else {
-            self.stream
-                .as_ref()
-                .map(|stream| map_stream_state(stream.status().lifecycle))
+            lifecycle
+                .map(map_stream_state)
                 .unwrap_or(LifecycleState::Stopped)
         };
         let session_id = self

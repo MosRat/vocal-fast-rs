@@ -43,7 +43,8 @@ impl AppState {
                 action: "finish_startup".into(),
             });
         }
-        let revision = self.lock()?.runtime.snapshot()?.config_revision;
+        let runtime = self.lock()?.runtime.clone();
+        let revision = runtime.snapshot()?.config_revision;
         let pending = resources
             .saved_model
             .as_ref()

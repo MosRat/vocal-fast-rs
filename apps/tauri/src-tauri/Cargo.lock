@@ -4291,9 +4291,7 @@ dependencies = [
  "cc",
  "rustfft",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
- "tracing",
  "vocal-graph",
  "vocal-model",
  "vocal-types",
@@ -4304,7 +4302,6 @@ name = "vocal-directml"
 version = "0.3.0"
 dependencies = [
  "cc",
- "half",
  "libmimalloc-sys",
  "serde",
  "serde_json",
@@ -4319,8 +4316,6 @@ dependencies = [
 name = "vocal-engine"
 version = "0.3.0"
 dependencies = [
- "half",
- "prost",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

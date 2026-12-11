@@ -42,10 +42,18 @@ pub async fn restore_saved_model(
             action: "restore_saved_model".into(),
         });
     }
-    run_blocking(state.inner().clone(), move |state| {
-        state.restore_saved_model(expected_revision)
-    })
-    .await
+    let state = state.inner().clone();
+    let reporter = state.clone();
+    match tauri::async_runtime::spawn_blocking(move || state.restore_saved_model(expected_revision))
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            let error = crate::error::GuiError::Internal(error.to_string());
+            reporter.report(&error);
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]

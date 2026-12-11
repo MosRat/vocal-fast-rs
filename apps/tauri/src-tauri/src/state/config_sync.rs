@@ -61,12 +61,10 @@ impl AppState {
             });
         }
         let result = work(&runtime, snapshot.config);
-        if result.is_ok() {
+        if result.is_ok() && runtime.snapshot()?.config_revision != expected_revision {
             let mut state = self.lock()?;
-            if state.runtime.snapshot()?.config_revision != expected_revision {
-                state.pending_restore = None;
-                state.last_error = None;
-            }
+            state.pending_restore = None;
+            state.last_error = None;
         }
         if let Ok(snapshot) = self.snapshot() {
             self.events.publish(BackendEvent::snapshot(snapshot));

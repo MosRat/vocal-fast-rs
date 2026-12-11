@@ -42,7 +42,7 @@ impl AppState {
         request: PrepareTensorRtRequest,
     ) -> GuiResult<UiSnapshot> {
         let _operation = self.operation()?;
-        let (runtime, mut config, revision) = {
+        let runtime = {
             let state = self.lock()?;
             if state.audio.is_some() {
                 return Err(GuiError::InvalidState {
@@ -50,13 +50,10 @@ impl AppState {
                     action: "prepare_tensorrt_pipeline".into(),
                 });
             }
-            let snapshot = state.runtime.snapshot()?;
-            (
-                state.runtime.clone(),
-                snapshot.config,
-                snapshot.config_revision,
-            )
+            state.runtime.clone()
         };
+        let snapshot = runtime.snapshot()?;
+        let (mut config, revision) = (snapshot.config, snapshot.config_revision);
         if revision != request.expected_revision {
             return Err(GuiError::ConfigConflict {
                 expected: request.expected_revision,
@@ -88,7 +85,7 @@ impl AppState {
             return Err(error);
         }
         progress.report(PreparationPhase::Ready, "TensorRT plans ready");
-        self.pipeline_ready(&prepared, started)?;
+        self.pipeline_ready(&prepared, started, true)?;
         self.snapshot()
     }
 
@@ -129,19 +126,23 @@ impl AppState {
         &self,
         prepared: &crate::tensorrt::PreparedTensorRt,
         started: Instant,
+        publish: bool,
     ) -> GuiResult<()> {
         let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        self.set_tensorrt_pipeline(TensorRtPipelineStatus {
-            phase: TensorRtPipelinePhase::Ready,
-            message: Some(if prepared.cache_hit {
-                "TensorRT pipeline ready (cache hit)".into()
-            } else {
-                "TensorRT pipeline ready".into()
-            }),
-            artifacts_path: Some(prepared.artifacts_path.display().to_string()),
-            cache_hit: prepared.cache_hit,
-            elapsed_ms,
-        })
+        self.set_tensorrt_pipeline_inner(
+            TensorRtPipelineStatus {
+                phase: TensorRtPipelinePhase::Ready,
+                message: Some(if prepared.cache_hit {
+                    "TensorRT pipeline ready (cache hit)".into()
+                } else {
+                    "TensorRT pipeline ready".into()
+                }),
+                artifacts_path: Some(prepared.artifacts_path.display().to_string()),
+                cache_hit: prepared.cache_hit,
+                elapsed_ms,
+            },
+            publish,
+        )
     }
 
     pub fn load_model(&self, path: String) -> GuiResult<UiSnapshot> {
@@ -169,11 +170,14 @@ impl AppState {
                 action: "restore_saved_model".into(),
             });
         }
-        let pending = self.lock()?.pending_restore.take();
+        let (pending, runtime) = {
+            let mut state = self.lock()?;
+            (state.pending_restore.take(), state.runtime.clone())
+        };
         let Some(pending) = pending else {
             return self.snapshot();
         };
-        let actual = self.lock()?.runtime.snapshot()?.config_revision;
+        let actual = runtime.snapshot()?.config_revision;
         if expected_revision != actual || pending.revision != actual {
             return Err(GuiError::ConfigConflict {
                 expected: expected_revision,
@@ -257,7 +261,7 @@ impl AppState {
                     self.pipeline_failed(&error, started);
                     return Err(error);
                 }
-                self.pipeline_ready(&prepared, started)?;
+                self.pipeline_ready(&prepared, started, false)?;
             } else {
                 progress.report(
                     PreparationPhase::LoadingEngine,
@@ -319,9 +323,19 @@ impl AppState {
     }
 
     fn set_tensorrt_pipeline(&self, status: TensorRtPipelineStatus) -> GuiResult<()> {
+        self.set_tensorrt_pipeline_inner(status, true)
+    }
+
+    fn set_tensorrt_pipeline_inner(
+        &self,
+        status: TensorRtPipelineStatus,
+        publish: bool,
+    ) -> GuiResult<()> {
         self.lock()?.tensorrt_pipeline = status;
-        let snapshot = self.snapshot()?;
-        self.events.publish(BackendEvent::snapshot(snapshot));
+        if publish {
+            let snapshot = self.snapshot()?;
+            self.events.publish(BackendEvent::snapshot(snapshot));
+        }
         Ok(())
     }
 

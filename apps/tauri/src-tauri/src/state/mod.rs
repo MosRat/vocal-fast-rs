@@ -84,32 +84,31 @@ impl AppState {
             .command_lock
             .lock()
             .map_err(|_| GuiError::Internal("application command lock poisoned".into()))?;
-        let mut state = self.lock()?;
-        let session = if let Some(message) = state.audio.as_ref().and_then(AudioSession::failure) {
-            state.record_audio_failure(message)?;
-            state.audio.take()
-        } else {
-            None
+        let (failure, session) = {
+            let mut state = self.lock()?;
+            let failure = state.audio.as_ref().and_then(AudioSession::failure);
+            let session = if failure.is_some() {
+                state.audio.take()
+            } else {
+                None
+            };
+            state.reap_scheduled = false;
+            (failure, session)
         };
-        state.reap_scheduled = false;
-        drop(state);
+        if let Some(message) = failure {
+            self.record_audio_failure(message)?;
+        }
         drop(session);
         Ok(guard)
     }
 
-    fn lock(&self) -> GuiResult<std::sync::MutexGuard<'_, RuntimeState>> {
-        self.inner
-            .lock()
-            .map_err(|_| GuiError::Internal("application state lock poisoned".into()))
-    }
-}
-
-impl RuntimeState {
-    fn record_audio_failure(&mut self, message: String) -> GuiResult<()> {
-        if self.runtime.snapshot()?.lifecycle != LifecycleState::Failed {
-            self.runtime
-                .report_failure("audio.session", message.clone())?;
-            self.last_error = Some(ErrorReport {
+    pub(super) fn record_audio_failure(&self, message: String) -> GuiResult<()> {
+        // Clone runtime and drop `self.inner` before talking to the runtime
+        // control actor so concurrent `get_snapshot()` calls never stall.
+        let runtime = self.lock()?.runtime.clone();
+        if runtime.snapshot()?.lifecycle != LifecycleState::Failed {
+            runtime.report_failure("audio.session", message.clone())?;
+            self.lock()?.last_error = Some(ErrorReport {
                 code: "audio_session".into(),
                 message,
                 recoverable: true,
@@ -117,5 +116,11 @@ impl RuntimeState {
             });
         }
         Ok(())
+    }
+
+    fn lock(&self) -> GuiResult<std::sync::MutexGuard<'_, RuntimeState>> {
+        self.inner
+            .lock()
+            .map_err(|_| GuiError::Internal("application state lock poisoned".into()))
     }
 }

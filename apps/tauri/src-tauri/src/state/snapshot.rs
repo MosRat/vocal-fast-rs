@@ -7,18 +7,26 @@ use vocal_types::LifecycleState;
 
 impl AppState {
     pub fn snapshot(&self) -> GuiResult<UiSnapshot> {
-        let (runtime_ctx, audio, last_error, tensorrt_pipeline, model_restore_pending) = {
+        let pending_failure = {
             let mut state = self.lock()?;
             if !state.reap_scheduled
                 && let Some(message) = state.audio.as_ref().and_then(AudioSession::failure)
             {
-                state.record_audio_failure(message)?;
                 state.reap_scheduled = true;
-                // Device and worker callbacks can call snapshot. Only the command
-                // executor may detach and join a session, outside the state lock.
-                let app = self.clone();
-                tauri::async_runtime::spawn_blocking(move || drop(app.operation()));
+                Some(message)
+            } else {
+                None
             }
+        };
+        if let Some(message) = pending_failure {
+            self.record_audio_failure(message)?;
+            // Device and worker callbacks can call snapshot. Only the command
+            // executor may detach and join a session, outside the state lock.
+            let app = self.clone();
+            tauri::async_runtime::spawn_blocking(move || drop(app.operation()));
+        }
+        let (runtime_ctx, audio, last_error, tensorrt_pipeline, model_restore_pending) = {
+            let mut state = self.lock()?;
             let audio = state
                 .audio
                 .as_mut()

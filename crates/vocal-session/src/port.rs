@@ -251,6 +251,11 @@ impl HostPort {
             frames_processed: frames,
             ..HostProcessReport::default()
         };
+        if channels == 1 {
+            self.push_and_drain_chunk(&mut planes[0][..frames], base_ts, &mut report)?;
+            self.record_queue_stats();
+            return Ok(report);
+        }
         let mut offset = 0;
         while offset < frames {
             let chunk_frames = (frames - offset).min(self.max_chunk_frames);
@@ -261,8 +266,20 @@ impl HostPort {
             // Interleave into pre-allocated scratch.
             {
                 let scratch = &mut self.scratch[..chunk_samples];
-                if channels == 1 {
-                    scratch.copy_from_slice(&planes[0][offset..offset + chunk_frames]);
+                if channels == 2 {
+                    let (first, rest) = planes.split_at_mut(1);
+                    let left = &first[0][offset..offset + chunk_frames];
+                    let right = &rest[0][offset..offset + chunk_frames];
+                    for ((pair, &l), &r) in scratch
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(left)
+                        .zip(right)
+                    {
+                        pair[0] = l;
+                        pair[1] = r;
+                    }
                 } else {
                     for frame in 0..chunk_frames {
                         let base = frame * channels;
@@ -297,15 +314,21 @@ impl HostPort {
                 self.latency.record_underflow(drain.underflow_samples);
             }
             if drain.source_timestamp.is_set()
-                && let Some(age) = self.clock.elapsed(drain.source_timestamp)
+                && let Some(age) = self.clock.elapsed_at(drain.source_timestamp, base_ts)
             {
                 self.latency.record(age);
             }
             // De-interleave processed samples back into host planes.
             {
                 let scratch = &self.scratch[..chunk_samples];
-                if channels == 1 {
-                    planes[0][offset..offset + chunk_frames].copy_from_slice(scratch);
+                if channels == 2 {
+                    let (first, rest) = planes.split_at_mut(1);
+                    let left = &mut first[0][offset..offset + chunk_frames];
+                    let right = &mut rest[0][offset..offset + chunk_frames];
+                    for ((pair, l), r) in scratch.as_chunks::<2>().0.iter().zip(left).zip(right) {
+                        *l = pair[0];
+                        *r = pair[1];
+                    }
                 } else {
                     for frame in 0..chunk_frames {
                         let base = frame * channels;
@@ -346,7 +369,7 @@ impl HostPort {
             self.latency.record_underflow(drain.underflow_samples);
         }
         if drain.source_timestamp.is_set()
-            && let Some(age) = self.clock.elapsed(drain.source_timestamp)
+            && let Some(age) = self.clock.elapsed_at(drain.source_timestamp, timestamp)
         {
             self.latency.record(age);
         }

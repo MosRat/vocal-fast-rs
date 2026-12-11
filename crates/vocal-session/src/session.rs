@@ -15,6 +15,7 @@ use thiserror::Error;
 use vocal_audio::{
     AudioError, AudioLatencySnapshot, AudioLatencyStats, DuplexWorkerAdapter, RealtimeBufferConfig,
     StreamConfig, StreamIo, StreamQueueConfig, WorkerInputPolicy, WorkerIo, WorkerSchedule,
+    WorkerWakeHandle,
 };
 use vocal_engine::InferenceEngine;
 use vocal_runtime::{RuntimeContext, RuntimeError};
@@ -24,7 +25,7 @@ use crate::controls::SessionControls;
 use crate::port::HostPort;
 use crate::telemetry::{AudioSample, AudioSampler, WorkerCounters, WorkerTelemetry};
 
-const WORKER_WAIT: Duration = Duration::from_millis(20);
+const WORKER_WAIT: Duration = Duration::from_millis(200);
 static SESSION_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Optional thread-local setup hook invoked on the worker thread before
@@ -173,6 +174,7 @@ impl EngineLease {
 /// device backend.
 pub struct ProcessingSession {
     stop: Arc<AtomicBool>,
+    wake: WorkerWakeHandle,
     worker_alive: Arc<AtomicBool>,
     failure_message: Arc<Mutex<Option<String>>>,
     join: Option<JoinHandle<()>>,
@@ -242,6 +244,18 @@ impl ProcessingSession {
         controls: SessionControls,
         on_failure: Option<FailureCallback>,
     ) -> Result<(Self, HostPort), SessionError> {
+        Self::start_with_host_port_and_setup(runtime, spec, controls, on_failure, None)
+    }
+
+    /// Start a single-clock host-callback session with an optional worker
+    /// thread setup hook (e.g. Windows MMCSS `"Pro Audio"` registration).
+    pub fn start_with_host_port_and_setup(
+        runtime: RuntimeContext,
+        spec: SessionSpec,
+        controls: SessionControls,
+        on_failure: Option<FailureCallback>,
+        worker_setup: Option<WorkerThreadSetup>,
+    ) -> Result<(Self, HostPort), SessionError> {
         spec.host_format.validate()?;
         spec.processing_format.validate()?;
         spec.logical_output_format.validate()?;
@@ -279,7 +293,7 @@ impl ProcessingSession {
             controls.clone(),
             spec.worker_name,
             on_failure,
-            None,
+            worker_setup,
             Some(Arc::clone(&latency)),
             move || {
                 let (generation, engine) = runtime.take_engine_for_worker()?;
@@ -389,6 +403,7 @@ impl ProcessingSession {
         latency: Option<Arc<AudioLatencyStats>>,
         acquire_lease: impl FnOnce() -> Result<EngineLease, SessionError>,
     ) -> Result<Self, SessionError> {
+        let wake = worker.wake_handle();
         let started = Instant::now();
         let mut adapter = DuplexWorkerAdapter::with_batch_frames(
             &worker,
@@ -573,6 +588,7 @@ impl ProcessingSession {
 
         Ok(Self {
             stop,
+            wake,
             worker_alive,
             failure_message,
             join: Some(join),
@@ -636,11 +652,13 @@ impl ProcessingSession {
     /// caller needs to drop an external device stream before joining the worker.
     pub fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.wake.notify_all();
     }
 
     /// Stop the worker thread and wait for engine return (`complete_worker`).
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.wake.notify_all();
         if let Some(join) = self.join.take()
             && join.thread().id() != thread::current().id()
         {

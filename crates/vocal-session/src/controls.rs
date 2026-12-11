@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use vocal_types::{AutoPitchConfig, ConversionConfig, TypesError};
 
+#[repr(align(64))]
+struct CachePaddedBool(AtomicBool);
+
 struct ControlsInner {
     /// Even sequence means a consistent snapshot is available; odd means a
     /// control-thread writer is mid-update. Readers spin only across a handful
@@ -19,7 +22,9 @@ struct ControlsInner {
     index_ratio: AtomicU32,
     protect: AtomicU32,
     rms_mix_rate: AtomicU32,
-    bypass: AtomicBool,
+    /// Isolated on its own cache line so real-time audio callbacks reading
+    /// `is_bypassed()` never false-share with parameter writes.
+    bypass: CachePaddedBool,
 }
 
 /// Cheaply clonable handle for lock-free live conversion parameter updates.
@@ -62,7 +67,7 @@ impl SessionControls {
                 index_ratio: AtomicU32::new(config.index_ratio.to_bits()),
                 protect: AtomicU32::new(config.protect.to_bits()),
                 rms_mix_rate: AtomicU32::new(config.rms_mix_rate.to_bits()),
-                bypass: AtomicBool::new(false),
+                bypass: CachePaddedBool(AtomicBool::new(false)),
             }),
         })
     }
@@ -71,10 +76,16 @@ impl SessionControls {
     /// parameters. Safe to call on the model worker or real-time audio thread.
     pub fn get(&self) -> ConversionConfig {
         let inner = &self.inner;
+        let mut spins = 0_u32;
         loop {
             let start = inner.seq.load(Ordering::Acquire);
             if start & 1 != 0 {
-                std::hint::spin_loop();
+                spins = spins.saturating_add(1);
+                if spins <= 16 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
                 continue;
             }
             let pitch_semitones = f32::from_bits(inner.pitch_semitones.load(Ordering::Relaxed));
@@ -98,7 +109,12 @@ impl SessionControls {
                     rms_mix_rate,
                 };
             }
-            std::hint::spin_loop();
+            spins = spins.saturating_add(1);
+            if spins <= 16 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
 
@@ -140,11 +156,11 @@ impl SessionControls {
     }
 
     pub fn is_bypassed(&self) -> bool {
-        self.inner.bypass.load(Ordering::Acquire)
+        self.inner.bypass.0.load(Ordering::Acquire)
     }
 
     pub fn set_bypass(&self, bypassed: bool) {
-        self.inner.bypass.store(bypassed, Ordering::Release);
+        self.inner.bypass.0.store(bypassed, Ordering::Release);
     }
 
     pub fn revision(&self) -> u64 {

@@ -11,7 +11,7 @@ use crate::{
     },
     logging,
     state::{EngineLifecycle, EngineStatus},
-    streaming_output::{apply_realtime_rms_mix, decoder_source_tail},
+    streaming_output::{RmsMixScratch, apply_realtime_rms_mix_with_scratch, decoder_source_tail},
 };
 
 pub use crate::audio_adapter::GraphStreamConfig as DirectMlStreamConfig;
@@ -49,6 +49,9 @@ pub struct DirectMlEngine {
     window: StreamingWindow,
     buffers: RealtimeBufferState,
     chunk_scratch: Vec<f32>,
+    converted_scratch: Vec<f32>,
+    joined_scratch: Vec<f32>,
+    rms_scratch: RmsMixScratch,
     joiner: StreamingOutputJoiner,
     warmup_remaining: usize,
     speaker: usize,
@@ -128,6 +131,9 @@ impl DirectMlEngine {
             window,
             buffers: RealtimeBufferState::default(),
             chunk_scratch: Vec::with_capacity(chunk_capacity),
+            converted_scratch: Vec::new(),
+            joined_scratch: Vec::new(),
+            rms_scratch: RmsMixScratch::default(),
             joiner,
             warmup_remaining,
             speaker,
@@ -171,7 +177,7 @@ impl DirectMlEngine {
         internal: &[f32],
         frames: usize,
         config: ConversionConfig,
-    ) -> Result<Vec<f32>, EngineError> {
+    ) -> Result<(), EngineError> {
         let wave = self.window.push(internal)?;
         let controls = DirectMlControls {
             speaker_id: self.speaker,
@@ -188,28 +194,34 @@ impl DirectMlEngine {
         self.last_gpu_ms = Some(result.gpu_ms);
         if self.warmup_remaining > 0 {
             self.warmup_remaining -= 1;
-            return Ok(vec![0.; frames]);
+            self.buffers.append_silence(frames);
+            return Ok(());
         }
-        let mut converted = crate::pipeline::resample_linear(
+        crate::pipeline::resample_linear_into(
             &result.audio,
             self.pipeline.sample_rate,
             format.sample_rate,
+            &mut self.converted_scratch,
         );
         let needed = self.joiner.required_samples(frames);
-        if converted.len() < needed {
+        if self.converted_scratch.len() < needed {
             return Err(EngineError::BackendUnavailable(format!(
                 "DML output {} is shorter than streaming tail {needed}",
-                converted.len()
+                self.converted_scratch.len()
             )));
         }
-        apply_realtime_rms_mix(
+        apply_realtime_rms_mix_with_scratch(
             decoder_source_tail(wave, result.audio.len(), self.pipeline.sample_rate),
             16000,
-            &mut converted,
+            &mut self.converted_scratch,
             format.sample_rate,
             config.rms_mix_rate,
+            &mut self.rms_scratch,
         );
-        Ok(self.joiner.process(&converted, frames))
+        self.joiner
+            .process_into(&self.converted_scratch, frames, &mut self.joined_scratch);
+        self.buffers.append_output(&self.joined_scratch);
+        Ok(())
     }
 
     fn process_block(
@@ -245,14 +257,14 @@ impl DirectMlEngine {
                 .buffers
                 .next_output_frames(self.chunk_scratch.len(), format.sample_rate);
             let chunk = std::mem::take(&mut self.chunk_scratch);
-            let output = self.infer(format, &chunk, frames, config);
+            let outcome = self.infer(format, &chunk, frames, config);
             self.chunk_scratch = chunk;
-            let output = output?;
-            self.buffers.append_output(&output);
+            outcome?;
         }
-        let output = self.buffers.take_output(input_frames);
-        let output_frames = output.len() as u64;
-        let samples = StreamingBackendAdapter::output_owned(output, format.channels)?;
+        let samples = self
+            .buffers
+            .take_output_interleaved(input_frames, format.channels)?;
+        let output_frames = input_frames as u64;
         self.metrics.input_frames += input_frames as u64;
         self.metrics.output_frames += output_frames;
         self.metrics.processing_micros += started.elapsed().as_micros() as u64;

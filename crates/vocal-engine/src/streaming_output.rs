@@ -15,8 +15,17 @@ pub(crate) fn decoder_source_tail(
     &window[window.len().saturating_sub(frames)..]
 }
 
+#[derive(Default)]
+pub(crate) struct RmsMixScratch {
+    source_rms: Vec<f32>,
+    output_rms: Vec<f32>,
+    gains: Vec<f32>,
+    hop_energy: Vec<f64>,
+}
+
 /// RVC/WebUI-style centered 40 ms RMS, sampled every 10 ms and interpolated.
 /// Unlike a callback-wide gain, this preserves attacks/releases inside a block.
+#[cfg(test)]
 pub(crate) fn apply_realtime_rms_mix(
     source: &[f32],
     source_rate: u32,
@@ -24,28 +33,67 @@ pub(crate) fn apply_realtime_rms_mix(
     output_rate: u32,
     rate: f32,
 ) {
+    let mut scratch = RmsMixScratch::default();
+    apply_realtime_rms_mix_with_scratch(
+        source,
+        source_rate,
+        output,
+        output_rate,
+        rate,
+        &mut scratch,
+    );
+}
+
+#[cfg_attr(
+    not(any(
+        feature = "cpu-graph",
+        feature = "directml",
+        feature = "tensorrt-rtx",
+        test
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn apply_realtime_rms_mix_with_scratch(
+    source: &[f32],
+    source_rate: u32,
+    output: &mut [f32],
+    output_rate: u32,
+    rate: f32,
+    scratch: &mut RmsMixScratch,
+) {
     if rate >= 1.0 || source.is_empty() || output.is_empty() {
         return;
     }
-    let source_rms = rms_envelope(source, source_rate);
-    let output_rms = rms_envelope(output, output_rate);
+    rms_envelope_into(
+        source,
+        source_rate,
+        &mut scratch.hop_energy,
+        &mut scratch.source_rms,
+    );
+    rms_envelope_into(
+        output,
+        output_rate,
+        &mut scratch.hop_energy,
+        &mut scratch.output_rms,
+    );
     let hop = (output_rate / 100).max(1) as usize;
     let exponent = 1.0 - rate.clamp(0.0, 1.0);
-    let frame_count = output_rms.len();
-    let src_last = source_rms.len() - 1;
+    let frame_count = scratch.output_rms.len();
+    let src_last = scratch.source_rms.len() - 1;
     // Precompute per-frame gain once per 10 ms hop (~30-90 `powf` calls)
     // instead of calling `powf` on every output sample (~15,000-33,600 calls).
-    let mut gains = Vec::with_capacity(frame_count);
-    for (frame, &out_r) in output_rms.iter().enumerate() {
-        let src_r = source_rms[frame.min(src_last)];
+    scratch.gains.clear();
+    scratch.gains.reserve(frame_count);
+    for (frame, &out_r) in scratch.output_rms.iter().enumerate() {
+        let src_r = scratch.source_rms[frame.min(src_last)];
         // WebUI floors decoder RMS at 1e-3 to avoid amplifying near-silence.
-        gains.push((src_r / out_r.max(1e-3)).powf(exponent));
+        scratch.gains.push((src_r / out_r.max(1e-3)).powf(exponent));
     }
     let inv_hop = 1.0 / hop as f32;
     let last_gain = frame_count - 1;
     for (frame, chunk) in output.chunks_mut(hop).enumerate() {
-        let left = gains[frame.min(last_gain)];
-        let right = gains[(frame + 1).min(last_gain)];
+        let left = scratch.gains[frame.min(last_gain)];
+        let right = scratch.gains[(frame + 1).min(last_gain)];
         let step = (right - left) * inv_hop;
         let mut gain = left;
         for sample in chunk {
@@ -55,17 +103,19 @@ pub(crate) fn apply_realtime_rms_mix(
     }
 }
 
-fn rms_envelope(samples: &[f32], rate: u32) -> Vec<f32> {
+fn rms_envelope_into(samples: &[f32], rate: u32, hop_energy: &mut Vec<f64>, result: &mut Vec<f32>) {
     let hop = (rate / 100).max(1) as usize;
     let half = (rate / 50).max(1) as usize;
     let frames = samples.len().div_ceil(hop);
     let inv_window = 1.0 / (2 * half) as f64;
-    let mut result = Vec::with_capacity(frames + 1);
+    result.clear();
+    result.reserve(frames + 1);
     // Standard sample rates satisfy `half == 2 * hop`. Summing per-hop energy
     // buckets avoids allocating a full-length `Vec<f64>` prefix array and has
     // zero floating-point subtraction drift on silent tails.
     if half == 2 * hop {
-        let mut hop_energy = Vec::with_capacity(frames);
+        hop_energy.clear();
+        hop_energy.reserve(frames);
         for chunk in samples.chunks(hop) {
             let mut sum = 0.0_f64;
             for &s in chunk {
@@ -107,7 +157,6 @@ fn rms_envelope(samples: &[f32], rate: u32) -> Vec<f32> {
             result.push((sum * inv_window).sqrt() as f32);
         }
     }
-    result
 }
 
 pub(crate) struct StreamingOutputJoiner {
@@ -172,9 +221,17 @@ impl StreamingOutputJoiner {
             .saturating_add(self.sola_search_samples)
     }
 
+    #[cfg(test)]
     pub(crate) fn process(&mut self, audio: &[f32], block: usize) -> Vec<f32> {
+        let mut output = Vec::new();
+        self.process_into(audio, block, &mut output);
+        output
+    }
+
+    pub(crate) fn process_into(&mut self, audio: &[f32], block: usize, output: &mut Vec<f32>) {
+        output.clear();
         if block == 0 {
-            return Vec::new();
+            return;
         }
         let required = self.required_samples(block);
         let padded;
@@ -208,7 +265,7 @@ impl StreamingOutputJoiner {
             }
         }
         let current = &input[self.offset..];
-        let mut output = current[..block].to_vec();
+        output.extend_from_slice(&current[..block]);
         let (previous_energy, current_energy, corr_val) = if let Some(a) = cached_alignment {
             (a.previous_energy, a.current_energy, a.correlation)
         } else {
@@ -271,7 +328,6 @@ impl StreamingOutputJoiner {
         self.sola_buffer
             .copy_from_slice(&current[block..block + self.crossfade_samples]);
         self.initialized = true;
-        output
     }
 }
 

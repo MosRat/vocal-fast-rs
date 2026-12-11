@@ -324,9 +324,14 @@ impl RealtimeBufferState {
         self.pending_output.extend(output.iter().copied());
     }
 
-    /// Return exactly `frames` samples, zero-filling while the first inference
-    /// block is still warming up or when a final partial input has not yet
-    /// reached the fixed inference size.
+    #[cfg(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx"))]
+    pub(crate) fn append_silence(&mut self, frames: usize) {
+        self.pending_output
+            .resize(self.pending_output.len() + frames, 0.0);
+    }
+
+    /// Return exactly `frames` mono samples, zero-filling while warming up.
+    #[cfg(test)]
     pub(crate) fn take_output(&mut self, frames: usize) -> Vec<f32> {
         let mut output = Vec::with_capacity(frames);
         let available = self.pending_output.len().min(frames);
@@ -344,6 +349,63 @@ impl RealtimeBufferState {
             output.resize(frames, 0.0);
         }
         output
+    }
+
+    /// Validate finiteness and interleave `frames` directly into a single
+    /// output `Vec<f32>` without allocating an intermediate mono buffer for
+    /// stereo/multi-channel formats.
+    #[cfg(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx"))]
+    pub(crate) fn take_output_interleaved(
+        &mut self,
+        frames: usize,
+        channels: u16,
+    ) -> Result<Vec<f32>, EngineError> {
+        let ch = channels.max(1) as usize;
+        let total = frames.saturating_mul(ch);
+        let mut output = Vec::with_capacity(total);
+        let available = self.pending_output.len().min(frames);
+        if available > 0 {
+            let non_finite = {
+                let (front, back) = self.pending_output.as_slices();
+                let take_front = front.len().min(available);
+                let take_back = available - take_front;
+                let slices = [&front[..take_front], &back[..take_back]];
+                let has_non_finite = slices
+                    .iter()
+                    .any(|slice| slice.iter().any(|s| !s.is_finite()));
+                if !has_non_finite {
+                    if ch == 1 {
+                        for slice in slices {
+                            output.extend_from_slice(slice);
+                        }
+                    } else if ch == 2 {
+                        for slice in slices {
+                            for &sample in slice {
+                                output.push(sample);
+                                output.push(sample);
+                            }
+                        }
+                    } else {
+                        for slice in slices {
+                            for &sample in slice {
+                                output.extend(std::iter::repeat_n(sample, ch));
+                            }
+                        }
+                    }
+                }
+                has_non_finite
+            };
+            self.pending_output.drain(..available);
+            if non_finite {
+                return Err(EngineError::BackendUnavailable(
+                    "inference produced non-finite audio".into(),
+                ));
+            }
+        }
+        if available < frames {
+            output.resize(total, 0.0);
+        }
+        Ok(output)
     }
 
     #[cfg(test)]

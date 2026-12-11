@@ -567,20 +567,28 @@ pub fn resampled_len(input_len: usize, input_rate: u32, output_rate: u32) -> usi
 }
 
 pub fn resample_linear(input: &[f32], input_rate: u32, output_rate: u32) -> Vec<f32> {
+    let mut out = Vec::new();
+    resample_linear_into(input, input_rate, output_rate, &mut out);
+    out
+}
+
+pub fn resample_linear_into(input: &[f32], input_rate: u32, output_rate: u32, out: &mut Vec<f32>) {
+    out.clear();
     if input.is_empty() || input_rate == output_rate {
-        return input.to_vec();
+        out.extend_from_slice(input);
+        return;
     }
     let output_len = resampled_len(input.len(), input_rate, output_rate).max(1);
     let scale = input_rate as f32 / output_rate as f32;
-    (0..output_len)
-        .map(|index| {
-            let position = index as f32 * scale;
-            let left = position.floor() as usize;
-            let right = (left + 1).min(input.len() - 1);
-            let weight = position - left as f32;
-            input[left.min(input.len() - 1)] * (1.0 - weight) + input[right] * weight
-        })
-        .collect()
+    let last = input.len() - 1;
+    out.reserve(output_len);
+    for index in 0..output_len {
+        let position = index as f32 * scale;
+        let left = position.floor() as usize;
+        let right = (left + 1).min(last);
+        let weight = position - left as f32;
+        out.push(input[left.min(last)] * (1.0 - weight) + input[right] * weight);
+    }
 }
 
 fn reflect_pad(input: &[f32], padding: usize) -> Vec<f32> {

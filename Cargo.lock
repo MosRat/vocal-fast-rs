@@ -1836,7 +1836,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tracing",
  "vocal-graph",
  "vocal-model",
  "vocal-types",
@@ -1862,8 +1861,6 @@ dependencies = [
 name = "vocal-engine"
 version = "0.3.0"
 dependencies = [
- "half",
- "prost",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

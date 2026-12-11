@@ -402,13 +402,14 @@ impl TensorRtOfflinePipeline {
             )
             .map_err(backend_error)?;
             drop(package);
-            let temp = manifest.with_extension("json.tmp");
-            std::fs::write(
-                &temp,
-                serde_json::to_vec_pretty(&artifacts).map_err(backend_error)?,
-            )
-            .map_err(backend_error)?;
-            std::fs::rename(&temp, &manifest).map_err(backend_error)?;
+            let temp = manifest.with_extension(format!("json.tmp-{}", std::process::id()));
+            let payload = serde_json::to_vec_pretty(&artifacts).map_err(backend_error)?;
+            let write_res =
+                std::fs::write(&temp, payload).and_then(|()| std::fs::rename(&temp, &manifest));
+            if write_res.is_err() {
+                let _ = std::fs::remove_file(&temp);
+            }
+            write_res.map_err(backend_error)?;
             artifacts
         };
         let index = vocal_model::RetrievalIndex::from_vfrm_path(&self.sources.synth)

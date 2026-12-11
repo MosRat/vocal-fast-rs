@@ -17,6 +17,9 @@ pub struct CpuEngine {
     window: StreamingWindow,
     buffers: RealtimeBufferState,
     chunk_scratch: Vec<f32>,
+    converted_scratch: Vec<f32>,
+    joined_scratch: Vec<f32>,
+    rms_scratch: crate::streaming_output::RmsMixScratch,
     joiner: StreamingOutputJoiner,
     speaker: usize,
     warmup: usize,
@@ -167,6 +170,9 @@ impl CpuEngine {
             warmup,
             buffers: RealtimeBufferState::default(),
             chunk_scratch: Vec::with_capacity(chunk_capacity),
+            converted_scratch: Vec::new(),
+            joined_scratch: Vec::new(),
+            rms_scratch: crate::streaming_output::RmsMixScratch::default(),
             adapter: StreamingBackendAdapter::default(),
             status: EngineStatus {
                 state: EngineLifecycle::Ready,
@@ -225,38 +231,45 @@ impl CpuEngine {
                     tracing::info!(stage = %node.stage, operator = %node.operator, name = %node.name, ms = node.ms, "CPU slow operator");
                 }
             }
-            let output = if self.warmup > 0 {
+            if self.warmup > 0 {
                 self.warmup -= 1;
-                vec![0.; source_chunk]
+                self.buffers.append_silence(source_chunk);
             } else {
-                let mut converted = crate::pipeline::resample_linear(
+                crate::pipeline::resample_linear_into(
                     &result.audio,
                     self.pipeline.sample_rate,
                     format.sample_rate,
+                    &mut self.converted_scratch,
                 );
-                if converted.len() < self.joiner.required_samples(source_chunk) {
+                if self.converted_scratch.len() < self.joiner.required_samples(source_chunk) {
                     return Err(EngineError::InvalidState(
                         "CPU decoder output is shorter than streaming tail".into(),
                     ));
                 }
-                crate::streaming_output::apply_realtime_rms_mix(
+                crate::streaming_output::apply_realtime_rms_mix_with_scratch(
                     crate::streaming_output::decoder_source_tail(
                         wave,
                         result.audio.len(),
                         self.pipeline.sample_rate,
                     ),
                     16000,
-                    &mut converted,
+                    &mut self.converted_scratch,
                     format.sample_rate,
                     conversion.rms_mix_rate,
+                    &mut self.rms_scratch,
                 );
-                self.joiner.process(&converted, source_chunk)
-            };
-            self.buffers.append_output(&output);
+                self.joiner.process_into(
+                    &self.converted_scratch,
+                    source_chunk,
+                    &mut self.joined_scratch,
+                );
+                self.buffers.append_output(&self.joined_scratch);
+            }
         }
-        let output = self.buffers.take_output(input_frames);
-        let output_frames = output.len() as u64;
-        let samples = StreamingBackendAdapter::output_owned(output, format.channels)?;
+        let samples = self
+            .buffers
+            .take_output_interleaved(input_frames, format.channels)?;
+        let output_frames = input_frames as u64;
         self.metrics.input_frames += input_frames as u64;
         self.metrics.output_frames += output_frames;
         self.metrics.processing_micros += start.elapsed().as_micros() as u64;

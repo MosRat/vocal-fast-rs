@@ -5,11 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-cpu-graph = ["dep:vocal-cpu"]
+cpu-graph = ["dep:vocal-cpu", "dep:vocal-audio"]
 default = ["passthrough"]
 passthrough = []
-tensorrt-rtx = ["dep:vocal-tensorrt"]
-directml = ["dep:vocal-directml"]
+tensorrt-rtx = ["dep:vocal-tensorrt", "dep:vocal-audio"]
+directml = ["dep:vocal-directml", "dep:vocal-audio"]
 
 [dependencies]
 vocal-cpu = { path = "../vocal-cpu", features = ["native"], optional = true }
@@ -18,12 +18,13 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 vocal-types.workspace = true
-vocal-audio.workspace = true
+vocal-audio = { workspace = true, optional = true }
 vocal-model.workspace = true
-half = "2.6"
-prost = "0.14"
 vocal-tensorrt = { path = "../vocal-tensorrt", optional = true, features = ["native"] }
 vocal-directml = { path = "../vocal-directml", optional = true, features = ["native"] }
+
+[dev-dependencies]
+vocal-audio.workspace = true
 
 [[example]]
 name = "cpu_streaming_benchmark"

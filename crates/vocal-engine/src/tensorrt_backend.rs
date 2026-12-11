@@ -24,7 +24,7 @@ use crate::{
     config::{TensorRtEngineSpec, TensorRtReloadConfig},
     logging,
     state::{EngineLifecycle, EngineStatus},
-    streaming_output::{apply_realtime_rms_mix, decoder_source_tail},
+    streaming_output::{RmsMixScratch, apply_realtime_rms_mix_with_scratch, decoder_source_tail},
 };
 
 use vocal_tensorrt::{
@@ -119,6 +119,9 @@ pub struct TensorRtEngine {
     stream_config: RvcRealtimeConfig,
     realtime_buffers: RealtimeBufferState,
     chunk_scratch: Vec<f32>,
+    converted_scratch: Vec<f32>,
+    joined_scratch: Vec<f32>,
+    rms_scratch: RmsMixScratch,
     adapter: StreamingBackendAdapter,
 }
 
@@ -280,6 +283,9 @@ impl TensorRtEngine {
             stream_config: realtime_config,
             realtime_buffers: RealtimeBufferState::default(),
             chunk_scratch: Vec::with_capacity(realtime_config.chunk_samples_16k),
+            converted_scratch: Vec::new(),
+            joined_scratch: Vec::new(),
+            rms_scratch: RmsMixScratch::default(),
             dump_directory: std::env::var_os("VOCAL_TRT_DUMP_STREAM_BLOCKS").map(Into::into),
             adapter: StreamingBackendAdapter::default(),
         })
@@ -411,7 +417,7 @@ impl TensorRtEngine {
             self.reset()?;
         }
         let started = Instant::now();
-        let (input_frames, output_mono) = if self.pipeline.config.uses_f0 {
+        let (input_frames, frames, samples) = if self.pipeline.config.uses_f0 {
             let input_frames = self.adapter.input_into(
                 format,
                 samples,
@@ -427,7 +433,7 @@ impl TensorRtEngine {
                     .realtime_buffers
                     .next_output_frames(self.chunk_scratch.len(), format.sample_rate);
                 let chunk = std::mem::take(&mut self.chunk_scratch);
-                let converted = self.infer_realtime_chunk(
+                let outcome = self.infer_realtime_chunk(
                     format,
                     &chunk,
                     block_frames,
@@ -435,23 +441,22 @@ impl TensorRtEngine {
                     config,
                 );
                 self.chunk_scratch = chunk;
-                let converted = converted?;
-                self.realtime_buffers.append_output(&converted);
+                outcome?;
                 chunk_count = chunk_count.saturating_add(1);
             }
-            (
-                input_frames,
-                self.realtime_buffers.take_output(input_frames),
-            )
+            let samples = self
+                .realtime_buffers
+                .take_output_interleaved(input_frames, format.channels)?;
+            (input_frames, input_frames as u64, samples)
         } else {
             let (mono, internal) = self.adapter.input(format, samples)?;
             let input_frames = mono.len();
             let output_mono =
                 self.infer_non_realtime_chunk(format, &internal, &mono, sequence, config)?;
-            (input_frames, output_mono)
+            let frames = output_mono.len() as u64;
+            let samples = StreamingBackendAdapter::output_owned(output_mono, format.channels)?;
+            (input_frames, frames, samples)
         };
-        let frames = output_mono.len() as u64;
-        let samples = StreamingBackendAdapter::output_owned(output_mono, format.channels)?;
         self.metrics.input_frames = self
             .metrics
             .input_frames
@@ -475,7 +480,7 @@ impl TensorRtEngine {
         block_frames: usize,
         sequence: u64,
         config: ConversionConfig,
-    ) -> Result<Vec<f32>, EngineError> {
+    ) -> Result<(), EngineError> {
         let advance_frames = internal.len().div_ceil(160).clamp(1, 1023);
         let window = self.window.push(internal)?;
         let output = self
@@ -512,21 +517,24 @@ impl TensorRtEngine {
         };
         // Missing startup history is already represented by left-padded
         // silence. Publishing the valid tail preserves the first utterance.
-        let mut converted = crate::pipeline::resample_linear(
+        crate::pipeline::resample_linear_into(
             &model_audio,
             self.model_sample_rate,
             format.sample_rate,
+            &mut self.converted_scratch,
         );
-        apply_realtime_rms_mix(
+        apply_realtime_rms_mix_with_scratch(
             decoder_source_tail(window, model_audio.len(), self.model_sample_rate),
             16000,
-            &mut converted,
+            &mut self.converted_scratch,
             format.sample_rate,
             config.rms_mix_rate,
+            &mut self.rms_scratch,
         );
         if let Some(directory) = &self.dump_directory {
             let path = directory.join(format!("block-{sequence:04}.f32"));
-            let bytes = converted
+            let bytes = self
+                .converted_scratch
                 .iter()
                 .flat_map(|sample| sample.to_le_bytes())
                 .collect::<Vec<_>>();
@@ -539,7 +547,13 @@ impl TensorRtEngine {
                 self.stream_config.sola_search_samples_16k,
             );
         }
-        Ok(self.output_joiner.process(&converted, block_frames))
+        self.output_joiner.process_into(
+            &self.converted_scratch,
+            block_frames,
+            &mut self.joined_scratch,
+        );
+        self.realtime_buffers.append_output(&self.joined_scratch);
+        Ok(())
     }
 
     fn infer_non_realtime_chunk(

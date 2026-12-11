@@ -116,7 +116,8 @@ pub fn run_aligned_offline<P: OfflineVoicePipeline + ?Sized>(
     let reflected = reflect_pad(&filtered, pad);
     let output_rate = pipeline.output_sample_rate();
     let trim = config.pad_seconds * output_rate as usize;
-    let mut output = Vec::new();
+    let expected_len = crate::pipeline::resampled_len(input.len(), RATE as u32, output_rate);
+    let mut output = Vec::with_capacity(expected_len);
     let mut segment_samples = Vec::new();
     let mut preparation_ms = 0.;
     let mut inference_ms = 0.;
@@ -323,9 +324,22 @@ fn mix_envelope(source: &[f64], output: &mut [f32], rate: usize, mix: f32) {
     let dst = envelope_f32(output, rate);
     let len = output.len();
     let exponent = 1. - mix;
+    // Compute gain per envelope frame (~0.5 s hop, ~80 powf calls) instead of
+    // per sample (~1.9M powf calls for 40 s @ 48 kHz), then linearly interpolate.
+    let frame_count = dst.len();
+    let src_last = src.len() - 1;
+    let gains: Vec<f32> = dst
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| {
+            let s = src[i.min(src_last)];
+            (s / d.max(1e-6)).powf(exponent)
+        })
+        .collect();
     for (i, x) in output.iter_mut().enumerate() {
-        *x *= (at(&src, i, len) / at(&dst, i, len).max(1e-6)).powf(exponent);
+        *x *= at(&gains, i, len);
     }
+    let _ = frame_count;
 }
 
 #[cfg(test)]

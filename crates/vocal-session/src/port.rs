@@ -163,6 +163,7 @@ impl HostPort {
         self.assembler.reset();
         self.drainer.reset();
         while self.device.output.try_acquire().is_ok() {}
+        self.device.output.reset_priming();
         self.device.input.mark_discontinuity();
         self.latency.record_discontinuity();
     }

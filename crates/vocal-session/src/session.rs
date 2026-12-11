@@ -538,7 +538,6 @@ impl ProcessingSession {
                                 if failure.is_none() {
                                     failure = Some(("audio.worker".into(), error.to_string()));
                                 }
-                                worker_alive_flag.store(false, Ordering::Release);
                                 report_message = Some(error.to_string());
                                 worker_stop.store(true, Ordering::Release);
                                 break;
@@ -553,16 +552,18 @@ impl ProcessingSession {
                         "audio.worker_panic".into(),
                         "audio model worker panicked".into(),
                     ));
-                    worker_alive_flag.store(false, Ordering::Release);
                     report_message = Some("audio worker panicked".into());
                     worker_stop.store(true, Ordering::Release);
                 }
-                worker_alive_flag.store(false, Ordering::Release);
+                // Store the diagnostic failure message BEFORE marking the
+                // worker dead so `session.failure()` never observes `!alive`
+                // with `failure_message == None` and returns a generic fallback.
                 if let Some(message) = report_message.as_ref()
                     && let Ok(mut guard) = worker_failure_message.lock()
                 {
                     *guard = Some(message.clone());
                 }
+                worker_alive_flag.store(false, Ordering::Release);
                 if let Some(active_lease) = lease.take() {
                     active_lease.complete(failure);
                 }

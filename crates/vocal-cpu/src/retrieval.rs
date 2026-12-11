@@ -154,8 +154,7 @@ mod tests {
         let a = (0..771).map(|x| x as f32 / 100.).collect::<Vec<_>>();
         let b = (0..771).map(|x| (x % 13) as f32).collect::<Vec<_>>();
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             let actual = unsafe { avx2_l2(&a[1..], &b[1..]) };
             let expected = scalar_l2(&a[1..], &b[1..]);

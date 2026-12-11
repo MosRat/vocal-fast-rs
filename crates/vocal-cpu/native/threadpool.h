@@ -17,11 +17,11 @@ class Threadpool final : public dnnl::threadpool_interop::threadpool_iface {
   std::vector<std::thread> workers;
   std::mutex mutex, job_mutex;
   std::condition_variable work, done;
-  std::function<void(int, int)> task;
-  std::atomic<int> next{0};
-  int total = 0, pending = 0;
+  const std::function<void(int, int)> *task_ptr = nullptr;
+  std::atomic<int> next{0}, pending{0}, sleeping{0};
+  int total = 0;
   std::atomic<uint64_t> generation{0};
-  bool stopping = false;
+  std::atomic<bool> stopping{false};
   std::exception_ptr failure;
   static inline thread_local bool active = false;
   void consume();

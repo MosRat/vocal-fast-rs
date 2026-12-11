@@ -8,14 +8,15 @@
 namespace vocal::cpu {
 void Threadpool::consume() {
   active = true;
+  auto const &fn = *task_ptr;
   try {
     for (int i; (i = next.fetch_add(1, std::memory_order_relaxed)) < total;)
-      task(i, total);
+      fn(i, total);
   } catch (...) {
     std::lock_guard lock(mutex);
     if (!failure)
       failure = std::current_exception();
-    next = total;
+    next.store(total, std::memory_order_relaxed);
   }
   active = false;
 }
@@ -27,35 +28,55 @@ Threadpool::Threadpool(int n, uint32_t spin, bool pin)
         ThreadAffinity affinity(masks.empty() ? 0 : masks[i % masks.size()]);
         uint64_t seen = 0;
         for (;;) {
-          std::unique_lock lock(mutex);
-          work.wait(lock, [&] { return stopping || generation != seen; });
-          if (stopping)
-            return;
-          seen = generation;
-          lock.unlock();
-          consume();
-          lock.lock();
-          if (--pending == 0)
-            done.notify_one();
-          lock.unlock();
-          if (spin_us) {
-            auto deadline = std::chrono::steady_clock::now() +
-                            std::chrono::microseconds(spin_us);
-            // Bounded spin bridges adjacent operators. The mutex still
-            // publishes task state; workers sleep when waiting for the next
-            // audio callback.
-            uint32_t polls = 0;
-            while (generation.load(std::memory_order_acquire) == seen) {
-              if ((++polls & 63u) == 0 &&
-                  std::chrono::steady_clock::now() >= deadline) {
-                break;
-              }
+          uint64_t gen = generation.load(std::memory_order_acquire);
+          if (gen == seen) {
+            if (stopping.load(std::memory_order_acquire))
+              return;
+            if (spin_us) {
+              auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::microseconds(spin_us);
+              // Lock-free bounded spin bridges adjacent operators without
+              // contending on `mutex` or issuing wake syscalls.
+              uint32_t polls = 0;
+              while ((gen = generation.load(std::memory_order_acquire)) == seen &&
+                     !stopping.load(std::memory_order_acquire)) {
+                if ((++polls & 63u) == 0 &&
+                    std::chrono::steady_clock::now() >= deadline) {
+                  break;
+                }
 #if defined(_M_X64) || defined(__x86_64__)
-              _mm_pause();
+                _mm_pause();
 #else
-              std::this_thread::yield();
+                std::this_thread::yield();
 #endif
+              }
             }
+            if (gen == seen) {
+              if (stopping.load(std::memory_order_acquire))
+                return;
+              // Publish sleeping count before taking mutex so a concurrent
+              // caller sees either `sleeping > 0` or we see its new generation.
+              sleeping.fetch_add(1, std::memory_order_seq_cst);
+              {
+                std::unique_lock lock(mutex);
+                work.wait(lock, [&] {
+                  return stopping.load(std::memory_order_acquire) ||
+                         generation.load(std::memory_order_acquire) != seen;
+                });
+              }
+              sleeping.fetch_sub(1, std::memory_order_relaxed);
+              if (stopping.load(std::memory_order_acquire))
+                return;
+              gen = generation.load(std::memory_order_acquire);
+            }
+          }
+          if (stopping.load(std::memory_order_acquire))
+            return;
+          seen = gen;
+          consume();
+          if (pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            std::lock_guard lock(mutex);
+            done.notify_one();
           }
         }
       });
@@ -68,7 +89,7 @@ Threadpool::Threadpool(int n, uint32_t spin, bool pin)
 void Threadpool::shutdown() {
   {
     std::lock_guard lock(mutex);
-    stopping = true;
+    stopping.store(true, std::memory_order_seq_cst);
   }
   work.notify_all();
   for (auto &t : workers)
@@ -82,20 +103,24 @@ void Threadpool::parallel_for(int n, const std::function<void(int, int)> &fn) {
     return;
   }
   std::unique_lock job(job_mutex);
-  {
+  failure = nullptr;
+  task_ptr = &fn;
+  total = n;
+  next.store(0, std::memory_order_relaxed);
+  pending.store(count - 1, std::memory_order_relaxed);
+  generation.fetch_add(1, std::memory_order_seq_cst);
+  if (sleeping.load(std::memory_order_seq_cst) > 0) {
     std::lock_guard lock(mutex);
-    failure = nullptr;
-    task = fn;
-    total = n;
-    next = 0;
-    pending = count - 1;
-    ++generation;
+    work.notify_all();
   }
-  work.notify_all();
   consume();
-  std::unique_lock lock(mutex);
-  done.wait(lock, [&] { return pending == 0; });
-  task = {};
+  if (pending.load(std::memory_order_acquire) > 0) {
+    std::unique_lock lock(mutex);
+    done.wait(lock, [&] {
+      return pending.load(std::memory_order_acquire) == 0;
+    });
+  }
+  task_ptr = nullptr;
   if (failure)
     std::rethrow_exception(failure);
 }

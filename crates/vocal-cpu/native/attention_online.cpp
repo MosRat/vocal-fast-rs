@@ -104,9 +104,11 @@ public:
           }
         }
         auto *output = static_cast<float *>(y.data()) + batch * y.strides[0] + head * y.strides[1] + first * y.strides[2];
-        for (size_t i = 0; i < rows; ++i)
+        for (size_t i = 0; i < rows; ++i) {
+          float inv = 1.0f / denominator[i];
           for (size_t f = 0; f < static_cast<size_t>(v.shape[3]); ++f)
-            output[i * y.strides[2] + f * y.strides[3]] = numerator[i * v.shape[3] + f] / denominator[i];
+            output[i * y.strides[2] + f * y.strides[3]] = numerator[i * v.shape[3] + f] * inv;
+        }
       }
     });
   }

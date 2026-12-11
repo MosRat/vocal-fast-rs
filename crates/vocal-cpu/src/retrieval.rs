@@ -122,7 +122,8 @@ pub(crate) fn blend_with_scratch(
 
     let count = best.iter().take_while(|v| v.1 != usize::MAX).count();
     if count == 0 {
-        return Err(CpuError::Runtime("IVF search selected no candidate".into()));
+        // Empty IVF lists leave the query unblended, matching TRT and DirectML.
+        return Ok(());
     }
     let mut weights = [0f64; 8];
     for (w, (score, _)) in weights.iter_mut().zip(&best[..count]) {

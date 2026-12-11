@@ -293,11 +293,33 @@ extern "C" int vocal_cpu_run(void *ptr, const CpuBinding *bindings,
     require(!count || bindings, "missing bindings");
     Concurrency concurrency(g.pool->get_num_threads());
     ThreadAffinity affinity(g.pool->caller_affinity());
-    std::unordered_set<uint32_t> bound;
+    // Avoid per-call unordered_set heap allocations for the <=16 graph inputs.
+    uint32_t stack_bound[16];
+    size_t stack_count = 0;
+    std::unordered_set<uint32_t> overflow_bound;
+    auto insert_bound = [&](uint32_t id) -> bool {
+      if (count <= 16) {
+        for (size_t k = 0; k < stack_count; ++k)
+          if (stack_bound[k] == id)
+            return false;
+        stack_bound[stack_count++] = id;
+        return true;
+      }
+      return overflow_bound.insert(id).second;
+    };
+    auto contains_bound = [&](uint32_t id) -> bool {
+      if (count <= 16) {
+        for (size_t k = 0; k < stack_count; ++k)
+          if (stack_bound[k] == id)
+            return true;
+        return false;
+      }
+      return overflow_bound.contains(id);
+    };
     for (size_t i = 0; i < count; ++i) {
       auto id = bindings[i].id;
       require(id < g.nodes.size(), "binding ID out of range");
-      require(g.nodes[id].op == 0 && bound.insert(id).second,
+      require(g.nodes[id].op == 0 && insert_bound(id),
               "duplicate or non-input binding");
       auto &x = g.tensors[id];
       require(bindings[i].data && bindings[i].bytes == x.bytes(), "binding size mismatch");
@@ -306,7 +328,7 @@ extern "C" int vocal_cpu_run(void *ptr, const CpuBinding *bindings,
     for (current = 0; current < g.nodes.size(); ++current) {
       auto &n = g.nodes[current];
       if (n.op == 0)
-        require(bound.contains(static_cast<uint32_t>(current)),
+        require(contains_bound(static_cast<uint32_t>(current)),
                 "missing binding");
       if (n.op > 1 && !n.folded && !n.alias) {
         auto start = g.profile ? std::chrono::steady_clock::now()

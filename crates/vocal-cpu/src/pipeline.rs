@@ -308,10 +308,11 @@ impl CpuPipeline {
             retrieval_lists,
             retrieval_accum,
         } = &mut self.buffers;
-        features.copy_from_slice(raw);
+        let retrieval_active = self.index.is_some() && conversion.index_ratio > 0.;
         if let Some(index) = &self.index
             && conversion.index_ratio > 0.
         {
+            features.copy_from_slice(raw);
             for row in features.chunks_exact_mut(self.feature_width) {
                 crate::retrieval::blend_with_scratch(
                     index,
@@ -336,21 +337,28 @@ impl CpuPipeline {
             *dst = src * shift;
         }
         coarse_pitch_into(pitchf, pitch_bytes);
+        let source_features: &[f32] = if retrieval_active { features } else { raw };
+        let w = self.feature_width;
         for frame in 0..self.frames {
-            let src = (frame / 2).min(self.hubert_frames - 1) * self.feature_width;
-            let amount = if self.uses_f0 && pitchf[frame] == 0. && conversion.protect < 0.5 {
-                conversion.protect
+            let src = (frame / 2).min(self.hubert_frames - 1) * w;
+            let dst_slice = &mut feats[frame * w..(frame + 1) * w];
+            if retrieval_active && self.uses_f0 && pitchf[frame] == 0. && conversion.protect < 0.5 {
+                let amount = conversion.protect;
+                let keep = 1. - amount;
+                for ((dst, &feat), &orig) in dst_slice
+                    .iter_mut()
+                    .zip(&features[src..src + w])
+                    .zip(&raw[src..src + w])
+                {
+                    *dst = feat * amount + orig * keep;
+                }
             } else {
-                1.
-            };
-            for dim in 0..self.feature_width {
-                feats[frame * self.feature_width + dim] =
-                    features[src + dim] * amount + raw[src + dim] * (1. - amount);
+                dst_slice.copy_from_slice(&source_features[src..src + w]);
             }
         }
         let p_len = (self.frames as i32).to_le_bytes();
         let sid = (speaker as i32).to_le_bytes();
-        let bindings = [
+        let all_bindings = [
             ("feats", bytes(feats)),
             ("pitch", pitch_bytes.as_slice()),
             ("pitchf", bytes(pitchf)),
@@ -359,12 +367,17 @@ impl CpuPipeline {
             ("rnd", bytes(random)),
             ("nsf_noise", bytes(noise)),
         ];
-        let bindings = bindings
-            .into_iter()
-            .filter(|(name, _)| self.synth.input_names().any(|n| n == *name))
-            .collect::<Vec<_>>();
+        let mut active_bindings = [("", &[][..]); 7];
+        let mut binding_count = 0;
+        for (name, data) in all_bindings {
+            if self.synth.input_names().any(|n| n == name) {
+                active_bindings[binding_count] = (name, data);
+                binding_count += 1;
+            }
+        }
         let mut audio = Vec::new();
-        self.synth.run_f32_into(&bindings, "audio", &mut audio)?;
+        self.synth
+            .run_f32_into(&active_bindings[..binding_count], "audio", &mut audio)?;
         if audio.iter().any(|x| !x.is_finite()) {
             return Err(CpuError::Runtime("non-finite Synth audio".into()));
         }

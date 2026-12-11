@@ -446,6 +446,41 @@ void execute_elements(Graph &g, size_t id) {
   if (n.op == 42) {
     size_t width = x.shape.back(), k = a[0], rows = x.elements() / width;
     require(k <= width, "topk exceeds input");
+    if (k == 1) {
+      bool largest = a[1] != 0;
+      bool want_index = a[2] != 0;
+      bool dense_f32 = x.dense() && x.dtype == 0;
+      auto const *xp = dense_f32 ? static_cast<float const *>(x.data()) : nullptr;
+      g.pool->range(rows, 64, [&](size_t begin, size_t end) {
+        for (size_t row = begin; row < end; ++row) {
+          size_t best_idx = 0;
+          double best_val = xp ? static_cast<double>(xp[row * width])
+                               : x.read(x.position(row * width));
+          if (xp) {
+            float const *r = xp + row * width;
+            float bv = r[0];
+            for (size_t j = 1; j < width; ++j) {
+              float v = r[j];
+              if (largest ? (v > bv) : (v < bv)) {
+                bv = v;
+                best_idx = j;
+              }
+            }
+            best_val = static_cast<double>(bv);
+          } else {
+            for (size_t j = 1; j < width; ++j) {
+              double v = x.read(x.position(row * width + j));
+              if (largest ? (v > best_val) : (v < best_val)) {
+                best_val = v;
+                best_idx = j;
+              }
+            }
+          }
+          y.write(y.position(row), want_index ? static_cast<double>(best_idx) : best_val);
+        }
+      });
+      return;
+    }
     g.pool->range(rows, 64, [&](size_t begin, size_t end) {
       std::vector<std::pair<double, size_t>> values(width);
       for (size_t row = begin; row < end; ++row) {

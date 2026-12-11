@@ -129,13 +129,15 @@ pub fn init_core() {
 }
 
 pub fn shutdown_core() {
-    let mut guard = CORE_STATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Dropping the module's Arc releases `vocal_fast_core.dll` immediately if
-    // no filters remain, or defers unload until the last filter's `destroy`
-    // callback finishes during OBS shutdown.
-    let _ = guard.loaded.take();
+    let loaded = {
+        let mut guard = CORE_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Take the Arc out before releasing the mutex so `core_destroy` and
+        // `FreeLibrary` never execute under `CORE_STATE`.
+        guard.loaded.take()
+    };
+    drop(loaded);
 }
 
 pub fn acquire_core() -> Result<Arc<LoadedCore>, String> {
@@ -153,17 +155,22 @@ pub fn acquire_core() -> Result<Arc<LoadedCore>, String> {
 }
 
 pub fn with_core<R>(f: impl FnOnce(Result<(&VfCoreApi, *mut VfCore), &str>) -> R) -> R {
-    let guard = CORE_STATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(loaded) = guard.loaded.as_ref() {
-        f(Ok((&loaded.api, loaded.core)))
-    } else {
-        let msg = guard
-            .last_error
-            .as_deref()
-            .unwrap_or("Vocal Fast runtime is not loaded");
-        f(Err(msg))
+    let snapshot = {
+        let guard = CORE_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(loaded) = guard.loaded.as_ref() {
+            Ok(Arc::clone(loaded))
+        } else {
+            Err(guard
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "Vocal Fast runtime is not loaded".to_owned()))
+        }
+    };
+    match snapshot {
+        Ok(loaded) => f(Ok((&loaded.api, loaded.core))),
+        Err(msg) => f(Err(&msg)),
     }
 }
 

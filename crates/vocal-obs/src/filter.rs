@@ -71,16 +71,38 @@ struct StatusJsonLite {
     dll_conflict_detected: bool,
 }
 
+#[derive(Clone, Eq, PartialEq)]
+struct SubmittedEngineConfig {
+    model_path: String,
+    backend: String,
+    profile: String,
+    speaker_id: i32,
+}
+
 struct FilterInstance {
-    // Field order: keep `_core` alive until after `filter_destroy` calls
-    // `session_destroy` (OBS may invoke `obs_module_unload` before destroying
-    // lingering private/active sources during `obs_shutdown`).
+    // Field order: keep `core` alive until after `Drop` calls `session_destroy`
+    // (OBS may invoke `obs_module_unload` before destroying lingering sources
+    // during `obs_shutdown`).
     core: Option<Arc<LoadedCore>>,
     session: *mut VfSession,
     sample_rate: u32,
     channels: u16,
     compensate_timestamp: AtomicBool,
     nominal_latency_ns: AtomicU64,
+    last_engine_config: std::sync::Mutex<Option<SubmittedEngineConfig>>,
+}
+
+impl Drop for FilterInstance {
+    fn drop(&mut self) {
+        if let Some(core) = self.core.as_ref()
+            && !self.session.is_null()
+        {
+            unsafe {
+                (core.api.session_destroy)(self.session);
+            }
+            self.session = ptr::null_mut();
+        }
+    }
 }
 
 pub fn register_voice_filter() {
@@ -388,12 +410,14 @@ unsafe extern "C" fn filter_create(settings: *mut c_void, _source: *mut c_void) 
             channels,
             compensate_timestamp: AtomicBool::new(false),
             nominal_latency_ns: AtomicU64::new(0),
+            last_engine_config: std::sync::Mutex::new(None),
         });
-        let raw = Box::into_raw(instance).cast::<c_void>();
+        // Apply settings BEFORE `Box::into_raw` so any panic drops `instance`
+        // (destroying its session and releasing `Arc<LoadedCore>`).
         if !settings.is_null() {
-            apply_settings(&*(raw.cast::<FilterInstance>()), settings);
+            apply_settings(&instance, settings);
         }
-        raw
+        Box::into_raw(instance).cast::<c_void>()
     })
     .unwrap_or(ptr::null_mut())
 }
@@ -403,16 +427,8 @@ unsafe extern "C" fn filter_destroy(data: *mut c_void) {
         if data.is_null() {
             return;
         }
-        let instance = unsafe { Box::from_raw(data.cast::<FilterInstance>()) };
-        if let Some(core) = instance.core.as_ref()
-            && !instance.session.is_null()
-        {
-            unsafe {
-                (core.api.session_destroy)(instance.session);
-            }
-        }
-        // `instance` drops here, releasing its `Arc<LoadedCore>` AFTER
-        // `session_destroy` has returned.
+        // `Drop` calls `session_destroy` before releasing `Arc<LoadedCore>`.
+        let _instance = unsafe { Box::from_raw(data.cast::<FilterInstance>()) };
     });
 }
 
@@ -480,20 +496,49 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
     };
     let _ = unsafe { (api.session_set_controls)(instance.session, &controls) };
 
-    // Submit async engine configuration (returns immediately; background
-    // coordinator only reloads when model/backend/profile/format changes).
-    let payload = json!({
-        "modelPath": if model_path.is_empty() { serde_json::Value::Null } else { json!(model_path) },
-        "backend": if backend.is_empty() { "auto" } else { backend.as_str() },
-        "profile": if profile.is_empty() { "realtime_44960" } else { profile.as_str() },
-        "speakerId": speaker_id,
-        "sampleRate": instance.sample_rate,
-        "channels": instance.channels,
-        "computeMarginMs": 10,
-        "bypass": bypass,
-    });
-    if let Ok(c_json) = CString::new(payload.to_string()) {
-        let _ = unsafe { (api.session_configure_async)(instance.session, c_json.as_ptr()) };
+    // Only submit `session_configure_async` when an engine-affecting field
+    // changed; dragging pitch/index/protect/RMS sliders or toggling bypass
+    // already took effect lock-free via `session_set_controls` above.
+    let engine_key = SubmittedEngineConfig {
+        model_path: model_path.clone(),
+        backend: if backend.is_empty() {
+            "auto".to_owned()
+        } else {
+            backend.clone()
+        },
+        profile: if profile.is_empty() {
+            "realtime_44960".to_owned()
+        } else {
+            profile.clone()
+        },
+        speaker_id,
+    };
+    let needs_configure = {
+        let mut last = instance
+            .last_engine_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.as_ref() == Some(&engine_key) {
+            false
+        } else {
+            *last = Some(engine_key.clone());
+            true
+        }
+    };
+    if needs_configure {
+        let payload = json!({
+            "modelPath": if engine_key.model_path.is_empty() { serde_json::Value::Null } else { json!(engine_key.model_path) },
+            "backend": engine_key.backend,
+            "profile": engine_key.profile,
+            "speakerId": engine_key.speaker_id,
+            "sampleRate": instance.sample_rate,
+            "channels": instance.channels,
+            "computeMarginMs": 10,
+            "bypass": bypass,
+        });
+        if let Ok(c_json) = CString::new(payload.to_string()) {
+            let _ = unsafe { (api.session_configure_async)(instance.session, c_json.as_ptr()) };
+        }
     }
 
     // Refresh cached nominal latency for optional timestamp compensation.

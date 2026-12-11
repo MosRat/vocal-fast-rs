@@ -350,7 +350,7 @@ impl DirectMlPipeline {
         let mut noise = std::mem::take(&mut self.noise_workspace);
         fill_normal(&mut random, &mut self.seed);
         fill_normal(&mut noise, &mut self.seed);
-        let result = self.process_exact(waveform, controls, &random, &noise);
+        let result = self.process_inner(waveform, controls, &random, &noise, false);
         self.random_workspace = random;
         self.noise_workspace = noise;
         let mut result = result?;
@@ -363,6 +363,16 @@ impl DirectMlPipeline {
         controls: &DirectMlControls,
         random: &[f32],
         noise: &[f32],
+    ) -> Result<DirectMlPipelineOutput, DirectMlError> {
+        self.process_inner(waveform, controls, random, noise, true)
+    }
+    fn process_inner(
+        &mut self,
+        waveform: &[f32],
+        controls: &DirectMlControls,
+        random: &[f32],
+        noise: &[f32],
+        validate_prng: bool,
     ) -> Result<DirectMlPipelineOutput, DirectMlError> {
         let started = Instant::now();
         let DirectMlControls {
@@ -390,7 +400,7 @@ impl DirectMlPipeline {
             || !(0. ..=1.).contains(&protect)
             || random.len() != self.frames * self.latent_channels
             || noise.len() != self.frames * self.upsample
-            || random.iter().chain(noise).any(|v| !v.is_finite())
+            || (validate_prng && random.iter().chain(noise).any(|v| !v.is_finite()))
         {
             return Err(DirectMlError::Config(
                 "invalid waveform, speaker, pitch, retrieval or random binding".into(),

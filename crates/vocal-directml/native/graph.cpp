@@ -7,9 +7,12 @@ namespace vdml {
 // this native boundary so invalid graphs and allocation failures are distinct.
 Microsoft::WRL::ComPtr<IDMLCompiledOperator>
 compile_graph(Device &context, dml::Graph &graph, std::vector<E> const &outputs,
-              uint32_t input_count) {
+              uint32_t input_count, size_t *lowered_nodes) {
   auto description = graph.Impl()->GetGraphDesc(outputs);
   auto nodes = description.Nodes();
+  if (lowered_nodes) {
+    *lowered_nodes = nodes.size();
+  }
   auto inputs = description.InputEdges();
   auto results = description.OutputEdges();
   auto edges = description.IntermediateEdges();
@@ -363,9 +366,8 @@ extern "C" int vdml_compile(vdml::Device *device, vdml::Node const *nodes,
           {e.Impl()->GetOutputDesc().totalTensorSizeInBytes});
     }
     result->compiled = vdml::compile_graph(
-        *device, graph, values, static_cast<uint32_t>(result->inputs.size()));
-    result->memory.lowered_nodes =
-        graph.Impl()->GetGraphDesc(values).Nodes().size();
+        *device, graph, values, static_cast<uint32_t>(result->inputs.size()),
+        &result->memory.lowered_nodes);
     vdml::require(feedback_count == 0 || feedback, "null graph feedback");
     for (size_t i = 0; i < feedback_count; ++i) {
       auto const &f = feedback[i];

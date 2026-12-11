@@ -8,8 +8,6 @@ use vocal_engine::{
     BackendKind, EngineConfig, InferenceEngine,
     offline::{EngineOfflinePipeline, OfflineRunConfig, run_offline},
 };
-#[cfg(feature = "directml")]
-use vocal_model::load_cache;
 use vocal_types::{AudioFormat, ModelDescriptor};
 
 /// Run any backend through the shared offline window runner.  The optional
@@ -44,8 +42,8 @@ pub(super) fn run_streaming_pipeline(
 ) -> CliResult<()> {
     let backend = parse_offline_backend(backend_name)?;
     let ratio = retrieval_ratio_from_env()?;
-    let package = vocal_model::load_voice_cache_shared(&cache)?;
-    let descriptor = package.manifest.descriptor();
+    let inspection = vocal_model::inspect_model_artifact(&cache)?;
+    let descriptor = inspection.manifest.descriptor();
     let (engine, window_samples) = create_offline_engine(
         backend,
         descriptor.clone(),
@@ -123,9 +121,9 @@ pub(super) fn prepare_dml(
         11200 => vocal_directml::DirectMlConfig::realtime_11200(),
         _ => return Err("prepare-dml supports the 11200 and 44960 reference windows".into()),
     };
-    load_cache(&synth)?.validate_rvc_synth()?;
-    load_cache(&hubert)?.validate_acoustic(Some(vocal_model::AcousticKind::Hubert))?;
-    load_cache(&rmvpe)?.validate_acoustic(Some(vocal_model::AcousticKind::Rmvpe))?;
+    vocal_model::read_rvc_synth_header(&synth)?;
+    vocal_model::validate_acoustic_file(&hubert, Some(vocal_model::AcousticKind::Hubert))?;
+    vocal_model::validate_acoustic_file(&rmvpe, Some(vocal_model::AcousticKind::Rmvpe))?;
     let sources = vocal_directml::DirectMlSources {
         synth: fs::canonicalize(synth)?,
         hubert: fs::canonicalize(hubert)?,

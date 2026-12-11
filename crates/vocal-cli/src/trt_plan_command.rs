@@ -86,7 +86,7 @@ pub(super) fn test_hubert_trt(plan: PathBuf, input: PathBuf) -> CliResult<()> {
     // SAFETY: the allocation covers the configured tensor and outlives stream synchronization.
     unsafe { context.set_tensor_address("features", features.device_ptr()) }?;
     let start = Instant::now();
-    context.enqueue_named(&stream, Some("rvc.hubert.native"))?;
+    context.enqueue_named(&stream, Some(c"rvc.hubert.native"))?;
     stream.synchronize()?;
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let shape = context.tensor_shape("features")?;
@@ -137,10 +137,7 @@ pub(super) fn test_trt(plan: PathBuf, cache: Option<PathBuf>) -> CliResult<()> {
         );
         return Ok(());
     };
-    let package = vocal_model::load_voice_cache_shared(cache)?;
-    let config = package
-        .rvc_synth_config()?
-        .ok_or("cache has no rvc_synth config")?;
+    let (_, _, config) = vocal_model::read_rvc_synth_header(&cache)?;
     let frames = i64::try_from(trt_config.run.test_frames)?;
     let up = config
         .upsample_rates

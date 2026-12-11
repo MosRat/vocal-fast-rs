@@ -147,9 +147,8 @@ fn convert(input: &str, output: &str, args: &[String]) -> CliResult<()> {
         package.manifest.index_file = Some(
             Path::new(path)
                 .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .into(),
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "retrieval.index".into()),
         );
     } else {
         package.manifest.index_file = None;

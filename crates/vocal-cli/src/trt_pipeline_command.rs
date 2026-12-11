@@ -86,12 +86,9 @@ struct BenchmarkInputs {
 impl BenchmarkInputs {
     fn load(artifacts_path: &std::path::Path, cache: PathBuf, input: PathBuf) -> CliResult<Self> {
         let artifacts = serde_json::from_slice(&fs::read(artifacts_path)?)?;
-        let package = vocal_model::load_voice_cache_shared(cache)?;
-        let synth = package
-            .rvc_synth_config()?
-            .ok_or("cache has no rvc_synth config")?;
+        let (_, _, synth) = vocal_model::read_rvc_synth_header(&cache)?;
         let samples = read_f32_audio(&input)?;
-        let retrieval = vocal_model::RetrievalIndex::from_package(&package)?;
+        let retrieval = vocal_model::RetrievalIndex::from_vfrm_path(&cache)?;
         Ok(Self {
             artifacts,
             synth,
@@ -124,7 +121,10 @@ fn measure_pipeline_runs(
     advance: usize,
     warmups: usize,
     iterations: usize,
-) -> CliResult<Vec<vocal_tensorrt::RvcTrtOutput>> {
+) -> CliResult<(
+    Vec<vocal_tensorrt::RvcTrtTimings>,
+    vocal_tensorrt::RvcTrtOutput,
+)> {
     let mut run = || {
         if realtime_f0 {
             pipeline.process_realtime(samples, 0, advance)
@@ -135,7 +135,15 @@ fn measure_pipeline_runs(
     for _ in 0..warmups {
         run()?;
     }
-    Ok((0..iterations).map(|_| run()).collect::<Result<_, _>>()?)
+    let mut timings = Vec::with_capacity(iterations);
+    let mut last_output = None;
+    for _ in 0..iterations {
+        let out = run()?;
+        timings.push(out.timings);
+        last_output = Some(out);
+    }
+    let last_output = last_output.ok_or("pipeline produced no result")?;
+    Ok((timings, last_output))
 }
 
 #[cfg(feature = "tensorrt-rtx")]
@@ -176,7 +184,7 @@ pub(super) fn test_trt_pipeline(
     let realtime_advance = run_config
         .realtime_advance_frames
         .unwrap_or((inputs.samples.len() / 160).clamp(1, 25));
-    let results = measure_pipeline_runs(
+    let (timings, result) = measure_pipeline_runs(
         &mut pipeline,
         &inputs.samples,
         realtime_f0,
@@ -184,7 +192,6 @@ pub(super) fn test_trt_pipeline(
         warmups,
         iterations,
     )?;
-    let result = results.last().ok_or("pipeline produced no result")?;
     let debug_path = artifacts_path.with_file_name("trt-debug.json");
     if debug_intermediates {
         fs::write(
@@ -207,7 +214,7 @@ pub(super) fn test_trt_pipeline(
             }))?,
         )?;
     }
-    let mean_total = results.iter().map(|r| r.timings.total_ms).sum::<f64>() / iterations as f64;
+    let mean_total = timings.iter().map(|t| t.total_ms).sum::<f64>() / iterations as f64;
     println!(
         "{}",
         serde_json::json!({
@@ -246,16 +253,13 @@ pub(super) fn run_trt_pipeline(
     if artifacts.synth_tail_mode {
         return Err("run-trt-pipeline concatenates full contexts, but this artifact emits only a realtime tail; use model run-pipeline tensorrt <model.vfr> <input.wav> <output.wav> <pipeline.json> for streaming audio".into());
     }
-    let package = vocal_model::load_voice_cache_shared(cache)?;
-    let synth_config = package
-        .rvc_synth_config()?
-        .ok_or("cache has no rvc_synth config")?;
+    let (_, _, synth_config) = vocal_model::read_rvc_synth_header(&cache)?;
     let samples = read_f32_audio(&input)?;
     if samples.is_empty() {
         return Err("offline input contains no samples".into());
     }
     let trt_config = vocal_tensorrt::TensorRtConfig::from_env()?;
-    let retrieval = vocal_model::RetrievalIndex::from_package(&package)?;
+    let retrieval = vocal_model::RetrievalIndex::from_vfrm_path(&cache)?;
     let mut pipeline = vocal_tensorrt::RvcTrtPipeline::load_with_runtime_config_and_retrieval(
         &artifacts,
         synth_config.clone(),
@@ -263,6 +267,7 @@ pub(super) fn run_trt_pipeline(
         trt_config.diagnostics,
         retrieval.as_ref(),
     )?;
+    drop(retrieval);
     pipeline.set_retrieval_ratio(crate::cli_config::retrieval_ratio_from_env()?)?;
     let profile = artifacts.profile;
     let min_samples = profile.min_samples.max(160) as usize;
@@ -367,7 +372,7 @@ pub(super) fn compare_trt_pipeline(
         config.diagnostics.debug_intermediates = false;
         config.diagnostics.layer_profile = false;
         let mut pipeline = inputs.open_pipeline(&config)?;
-        let mut outputs = measure_pipeline_runs(
+        let (timings, result) = measure_pipeline_runs(
             &mut pipeline,
             &inputs.samples,
             realtime_f0,
@@ -375,7 +380,6 @@ pub(super) fn compare_trt_pipeline(
             warmups,
             iterations,
         )?;
-        let result = outputs.pop().ok_or("graph comparison produced no result")?;
         let audio = result.audio.clone();
         let delta = baseline_audio
             .as_deref()
@@ -384,26 +388,21 @@ pub(super) fn compare_trt_pipeline(
         if baseline_audio.is_none() {
             baseline_audio = Some(audio.clone());
         }
-        let mean = |select: fn(&vocal_tensorrt::RvcTrtOutput) -> f64| {
-            outputs
-                .iter()
-                .map(select)
-                .chain(std::iter::once(select(&result)))
-                .sum::<f64>()
-                / iterations as f64
+        let mean = |select: fn(&vocal_tensorrt::RvcTrtTimings) -> f64| {
+            timings.iter().map(select).sum::<f64>() / iterations as f64
         };
         reports.push(serde_json::json!({
             "mode": mode,
             "iterations": iterations,
             "warmups": warmups,
-            "mean_total_ms": mean(|r| r.timings.total_ms),
+            "mean_total_ms": mean(|t| t.total_ms),
             "mean_stage_ms": {
-                "upload": mean(|r| r.timings.upload_ms),
-                "hubert": mean(|r| r.timings.hubert_enqueue_ms),
-                "retrieval": mean(|r| r.timings.retrieval_enqueue_ms),
-                "rmvpe": mean(|r| r.timings.rmvpe_enqueue_ms),
-                "frontend": mean(|r| r.timings.frontend_enqueue_ms),
-                "synth": mean(|r| r.timings.synth_enqueue_ms),
+                "upload": mean(|t| t.upload_ms),
+                "hubert": mean(|t| t.hubert_enqueue_ms),
+                "retrieval": mean(|t| t.retrieval_enqueue_ms),
+                "rmvpe": mean(|t| t.rmvpe_enqueue_ms),
+                "frontend": mean(|t| t.frontend_enqueue_ms),
+                "synth": mean(|t| t.synth_enqueue_ms),
             },
             "output_samples": audio.len(),
             "rvc_frames": result.rvc_frames,

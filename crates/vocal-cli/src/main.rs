@@ -329,12 +329,22 @@ fn run(args: Vec<String>) -> CliResult<()> {
 }
 
 fn read_f32_audio(path: &PathBuf) -> CliResult<Vec<f32>> {
-    let bytes = fs::read(path)?;
-    if bytes.len() >= 44 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-        return Ok(read_wav(path)
-            .map_err(|error| format!("decode WAV {}: {error}", path.display()))?
-            .mono_16k());
+    // Check only the 12-byte RIFF/WAVE header before deciding whether to
+    // decode as WAV, avoiding reading the entire file twice into RAM.
+    {
+        use std::io::Read;
+        let mut header = [0_u8; 12];
+        let mut file = fs::File::open(path)?;
+        if file.read_exact(&mut header).is_ok()
+            && &header[..4] == b"RIFF"
+            && &header[8..12] == b"WAVE"
+        {
+            return Ok(read_wav(path)
+                .map_err(|error| format!("decode WAV {}: {error}", path.display()))?
+                .mono_16k());
+        }
     }
+    let bytes = fs::read(path)?;
     if !bytes.len().is_multiple_of(4) {
         return Err("raw f32 input size must be a multiple of four bytes".into());
     }
@@ -400,19 +410,19 @@ fn pack_rvc(model_dir: PathBuf, manifest_path: PathBuf, output: PathBuf) -> CliR
 }
 
 fn inspect_cache(path: PathBuf) -> CliResult<()> {
-    let package = load_cache(path)?;
+    let summary = vocal_model::read_cache_directory_summary(path)?;
     println!(
         "{} ({}) tensors={} bytes={}",
-        package.manifest.display_name,
-        package.manifest.id,
-        package.tensors.len(),
-        package
+        summary.manifest.display_name,
+        summary.manifest.id,
+        summary.tensors.len(),
+        summary
             .tensors
             .iter()
-            .map(|tensor| tensor.data.len())
-            .sum::<usize>()
+            .map(|tensor| tensor.bytes)
+            .sum::<u64>()
     );
-    if let Some(schema) = package
+    if let Some(schema) = summary
         .metadata
         .get("canonical_schema")
         .and_then(serde_json::Value::as_str)
@@ -420,39 +430,35 @@ fn inspect_cache(path: PathBuf) -> CliResult<()> {
         println!(
             "canonical_schema={} graph_schema={} tensor_map={}",
             schema,
-            package
+            summary
                 .metadata
                 .get("graph_schema")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown"),
-            package
+            summary
                 .metadata
                 .get("canonical_tensor_count")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0)
         );
     }
-    for tensor in package.tensors {
+    for tensor in summary.tensors {
         println!(
             "  {} {:?} {:?} {} bytes",
-            tensor.name,
-            tensor.dtype,
-            tensor.shape,
-            tensor.data.len()
+            tensor.name, tensor.dtype, tensor.shape, tensor.bytes
         );
     }
     Ok(())
 }
 
 fn inspect_acoustic(path: PathBuf) -> CliResult<()> {
-    let package = load_cache(path)?;
-    let config = package.validate_acoustic(None)?;
-    let nodes = package
+    let (config, summary) = vocal_model::validate_acoustic_file(path, None)?;
+    let nodes = summary
         .metadata
         .get("nodes")
         .and_then(serde_json::Value::as_array)
         .map_or(0, Vec::len);
-    let ops = package
+    let ops = summary
         .metadata
         .get("nodes")
         .and_then(serde_json::Value::as_array)
@@ -471,7 +477,7 @@ fn inspect_acoustic(path: PathBuf) -> CliResult<()> {
         config.kind.as_str(),
         ACOUSTIC_TENSOR_SCHEMA,
         nodes,
-        package.tensors.len(),
+        summary.tensors.len(),
         config.inputs.len(),
         config.outputs.len()
     );

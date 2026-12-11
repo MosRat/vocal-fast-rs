@@ -44,8 +44,12 @@ Threadpool::Threadpool(int n, uint32_t spin, bool pin)
             // Bounded spin bridges adjacent operators. The mutex still
             // publishes task state; workers sleep when waiting for the next
             // audio callback.
-            while (generation.load(std::memory_order_acquire) == seen &&
-                   std::chrono::steady_clock::now() < deadline) {
+            uint32_t polls = 0;
+            while (generation.load(std::memory_order_acquire) == seen) {
+              if ((++polls & 63u) == 0 &&
+                  std::chrono::steady_clock::now() >= deadline) {
+                break;
+              }
 #if defined(_M_X64) || defined(__x86_64__)
               _mm_pause();
 #else

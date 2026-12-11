@@ -251,6 +251,11 @@ static void concat(Graph &g, size_t id) {
     inner *= y.shape[axes[p++]];
   }
   size_t rows = y.elements() / (inner * y.shape[axis]);
+  std::vector<uint8_t> input_dense(n.inputs.size());
+  for (size_t idx = 0; idx < n.inputs.size(); ++idx) {
+    auto &x = g.tensors[n.inputs[idx]];
+    input_dense[idx] = (x.dense() && x.order() == axes) ? 1 : 0;
+  }
   g.pool->range(rows, 128, [&](size_t begin, size_t end) {
     for (size_t row = begin; row < end; ++row) {
       size_t remaining = row, coords[8] = {};
@@ -259,13 +264,12 @@ static void concat(Graph &g, size_t id) {
         remaining /= y.shape[axes[a]];
       }
       size_t output = row * inner * y.shape[axis];
-      for (auto input : n.inputs) {
-        auto &x = g.tensors[input];
+      for (size_t idx = 0; idx < n.inputs.size(); ++idx) {
+        auto &x = g.tensors[n.inputs[idx]];
         size_t base = 0;
         for (size_t a = p + 1; a < axes.size(); ++a)
           base += coords[axes[a]] * x.strides[axes[a]];
-        bool dense = x.dense() && x.order() == axes;
-        if (dense) {
+        if (input_dense[idx]) {
           size_t length = inner * x.shape[axis];
           std::memcpy(
               static_cast<uint8_t *>(y.data()) + output * dtype_bytes(y.dtype),

@@ -10,12 +10,14 @@ use vocal_graph::graph::{GraphBuilder, Tensor};
 
 pub struct CpuGraph {
     native: NonNull<c_void>,
-    inputs: BTreeMap<String, Tensor>,
+    inputs: BTreeMap<String, (usize, Tensor)>,
     outputs: BTreeMap<String, Tensor>,
     nodes: Vec<(String, String)>,
     profile: bool,
     quantized: Vec<(u32, String, usize, usize)>,
     calibration_only: bool,
+    binding_scratch: Vec<ffi::Binding>,
+    seen_scratch: Vec<bool>,
 }
 // The graph is exclusively owned and all execution methods require &mut self.
 unsafe impl Send for CpuGraph {}
@@ -220,11 +222,13 @@ impl CpuGraph {
             )
         })
         .ok_or_else(ffi::error)?;
-        let inputs = nodes
+        let inputs: BTreeMap<String, (usize, Tensor)> = nodes
             .iter()
             .filter(|n| matches!(n.op, vocal_graph::graph::Op::Input))
-            .map(|n| (n.name.clone(), n.tensor.clone()))
+            .enumerate()
+            .map(|(idx, n)| (n.name.clone(), (idx, n.tensor.clone())))
             .collect();
+        let input_count = inputs.len();
         let outputs = marks
             .into_iter()
             .zip(ids)
@@ -249,6 +253,8 @@ impl CpuGraph {
             profile: config.profile,
             quantized,
             calibration_only,
+            binding_scratch: Vec::with_capacity(input_count),
+            seen_scratch: vec![false; input_count],
         })
     }
     /// Read per-channel absmax collected before FP32 operators execute. This
@@ -300,28 +306,36 @@ impl CpuGraph {
         self.inputs.keys().map(String::as_str)
     }
     fn execute(&mut self, bindings: &[(&str, &[u8])]) -> Result<(), CpuError> {
-        let mut seen = std::collections::HashSet::new();
-        let raw = bindings
-            .iter()
-            .map(|(name, data)| {
-                let t = self
-                    .inputs
-                    .get(*name)
-                    .ok_or_else(|| CpuError::Config(format!("unknown input {name}")))?;
-                if data.len() != t.elements() * t.dtype.bytes() || !seen.insert(*name) {
-                    return Err(CpuError::Config(format!("invalid input binding {name}")));
-                }
-                Ok(ffi::Binding {
-                    id: t.id,
-                    data: data.as_ptr(),
-                    bytes: data.len(),
-                })
-            })
-            .collect::<Result<Vec<_>, CpuError>>()?;
-        if seen.len() != self.inputs.len() {
+        self.binding_scratch.clear();
+        self.seen_scratch.fill(false);
+        let mut seen_count = 0usize;
+        for &(name, data) in bindings {
+            let (slot, t) = self
+                .inputs
+                .get(name)
+                .ok_or_else(|| CpuError::Config(format!("unknown input {name}")))?;
+            if data.len() != t.elements() * t.dtype.bytes() || self.seen_scratch[*slot] {
+                return Err(CpuError::Config(format!("invalid input binding {name}")));
+            }
+            self.seen_scratch[*slot] = true;
+            seen_count += 1;
+            self.binding_scratch.push(ffi::Binding {
+                id: t.id,
+                data: data.as_ptr(),
+                bytes: data.len(),
+            });
+        }
+        if seen_count != self.inputs.len() {
             return Err(CpuError::Config("missing CPU input binding".into()));
         }
-        if unsafe { ffi::vocal_cpu_run(self.native.as_ptr(), raw.as_ptr(), raw.len()) } != 0 {
+        if unsafe {
+            ffi::vocal_cpu_run(
+                self.native.as_ptr(),
+                self.binding_scratch.as_ptr(),
+                self.binding_scratch.len(),
+            )
+        } != 0
+        {
             return Err(ffi::error());
         }
         Ok(())

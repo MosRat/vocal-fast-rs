@@ -44,6 +44,8 @@ struct PipelineBuffers {
     pitchf: Vec<f32>,
     feats: Vec<f32>,
     pitch_bytes: Vec<u8>,
+    retrieval_lists: Vec<(f32, usize)>,
+    retrieval_accum: Vec<f64>,
 }
 pub struct CpuPipelineOutput {
     pub audio: Vec<f32>,
@@ -182,8 +184,12 @@ impl CpuPipeline {
             false,
         )?;
         g.mark("audio", &audio);
-        let graph = compile(g)?;
+        // Extract retrieval index and release the Synth ModelPackage BEFORE
+        // compiling the native CPU graph so weight bytes are not held alongside
+        // packed oneDNN kernels during compilation.
         let index = vocal_model::RetrievalIndex::from_package(&synth)?;
+        drop(synth);
+        let graph = compile(g)?;
         if index
             .as_ref()
             .is_some_and(|index| index.dimensions() != feature_width)
@@ -235,7 +241,7 @@ impl CpuPipeline {
         let mut noise = std::mem::take(&mut self.noise);
         fill_normal(&mut random, &mut self.seed);
         fill_normal(&mut noise, &mut self.seed);
-        let result = self.process_exact(wave, conversion, speaker, &random, &noise, debug);
+        let result = self.process_inner(wave, conversion, speaker, &random, &noise, debug, false);
         self.random = random;
         self.noise = noise;
         result.map(|mut output| {
@@ -252,6 +258,19 @@ impl CpuPipeline {
         noise: &[f32],
         debug: bool,
     ) -> Result<CpuPipelineOutput, CpuError> {
+        self.process_inner(wave, conversion, speaker, random, noise, debug, true)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn process_inner(
+        &mut self,
+        wave: &[f32],
+        conversion: ConversionConfig,
+        speaker: usize,
+        random: &[f32],
+        noise: &[f32],
+        debug: bool,
+        validate_prng: bool,
+    ) -> Result<CpuPipelineOutput, CpuError> {
         conversion
             .validate()
             .map_err(|e| CpuError::Config(e.to_string()))?;
@@ -259,11 +278,8 @@ impl CpuPipeline {
             || speaker >= self.speakers
             || random.len() != self.frames * self.latent_channels
             || noise.len() != self.frames * self.upsample
-            || wave
-                .iter()
-                .chain(random)
-                .chain(noise)
-                .any(|x| !x.is_finite())
+            || wave.iter().any(|x| !x.is_finite())
+            || (validate_prng && random.iter().chain(noise).any(|x| !x.is_finite()))
             || (conversion.index_ratio > 0. && self.index.is_none())
         {
             return Err(CpuError::Config(
@@ -289,13 +305,22 @@ impl CpuPipeline {
             pitchf,
             feats,
             pitch_bytes,
+            retrieval_lists,
+            retrieval_accum,
         } = &mut self.buffers;
         features.copy_from_slice(raw);
         if let Some(index) = &self.index
             && conversion.index_ratio > 0.
         {
             for row in features.chunks_exact_mut(self.feature_width) {
-                crate::retrieval::blend(index, row, conversion.index_ratio, self.config.avx2)?;
+                crate::retrieval::blend_with_scratch(
+                    index,
+                    row,
+                    conversion.index_ratio,
+                    self.config.avx2,
+                    retrieval_lists,
+                    retrieval_accum,
+                )?;
             }
         }
         let retrieval_ms = stage.elapsed().as_secs_f64() * 1000.;

@@ -35,7 +35,7 @@ use crate::abi::{
 use crate::core::CoreInner;
 
 const RETIRE_SLOTS: usize = 8;
-const TELEMETRY_POLL: Duration = Duration::from_millis(250);
+const TELEMETRY_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -199,7 +199,14 @@ impl CoordinatorMailbox {
         self.wake.notify_one();
     }
 
-    fn take_or_wait(&self, timeout: Duration) -> Option<Option<PendingCommand>> {
+    fn is_shutdown(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .shutdown
+    }
+
+    fn take_or_wait(&self, timeout: Option<Duration>) -> Option<Option<PendingCommand>> {
         let mut guard = self
             .state
             .lock()
@@ -210,12 +217,21 @@ impl CoordinatorMailbox {
         if let Some(cmd) = guard.pending.take() {
             return Some(Some(cmd));
         }
-        if !timeout.is_zero() {
-            let (next_guard, _) = self
-                .wake
-                .wait_timeout(guard, timeout)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard = next_guard;
+        match timeout {
+            None => {
+                guard = self
+                    .wake
+                    .wait_while(guard, |state| !state.shutdown && state.pending.is_none())
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            Some(dur) if !dur.is_zero() => {
+                let (next_guard, _) = self
+                    .wake
+                    .wait_timeout(guard, dur)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard = next_guard;
+            }
+            Some(_) => {}
         }
         if guard.shutdown {
             return None;
@@ -654,12 +670,21 @@ fn coordinator_loop(
 
     loop {
         handoff.reclaim_retired();
-        let now = Instant::now();
-        if now >= next_telemetry {
-            poll_active_telemetry(&handoff, &mut active);
-            next_telemetry = Instant::now() + TELEMETRY_POLL;
-        }
-        let wait = next_telemetry.saturating_duration_since(Instant::now());
+        let wait = if active.is_some() {
+            let now = Instant::now();
+            if now >= next_telemetry {
+                poll_active_telemetry(&handoff, &mut active);
+                next_telemetry = Instant::now() + TELEMETRY_POLL;
+            }
+            if active.is_some() {
+                Some(next_telemetry.saturating_duration_since(Instant::now()))
+            } else {
+                None
+            }
+        } else {
+            // Park indefinitely while idle/error instead of waking on a timer.
+            None
+        };
         match mailbox.take_or_wait(wait) {
             None => {
                 handoff.request_clear_port();
@@ -691,7 +716,8 @@ fn coordinator_loop(
                 if generation < handoff.latest_generation.load(Ordering::Acquire) {
                     continue;
                 }
-                handle_configure(&core, &handoff, &mut active, *config);
+                handle_configure(&core, &handoff, &mailbox, generation, &mut active, *config);
+                next_telemetry = Instant::now() + TELEMETRY_POLL;
             }
             Some(None) => {}
         }
@@ -701,6 +727,8 @@ fn coordinator_loop(
 fn handle_configure(
     core: &CoreInner,
     handoff: &Arc<SharedHandoff>,
+    mailbox: &CoordinatorMailbox,
+    generation: u64,
     active: &mut Option<ActiveRuntime>,
     config: SessionConfigJson,
 ) {
@@ -768,18 +796,40 @@ fn handle_configure(
         s.state = VfSessionState::Loading;
         s.model_path = normalized_model.clone();
         s.backend = Some(backend_name(backend).into());
+        s.nominal_latency_frames = 0;
+        s.nominal_latency_ms = 0.0;
         s.last_error = None;
     });
 
-    match build_active_runtime(core, handoff, &config, key) {
-        Ok((new_active, port)) => {
+    // Tear down any previous active GPU/CPU engine BEFORE allocating the
+    // replacement so two full TensorRT/DirectML engines never coexist in VRAM
+    // simultaneously on 6-8 GB GPUs.
+    if active.is_some() {
+        handoff.request_clear_port();
+        if let Some(previous) = active.take() {
+            previous.stop();
+        }
+        handoff.reclaim_retired();
+    }
+
+    let cancelled =
+        || mailbox.is_shutdown() || generation < handoff.latest_generation.load(Ordering::Acquire);
+    if cancelled() {
+        return;
+    }
+
+    match build_active_runtime(core, handoff, &config, key, &cancelled) {
+        Ok(Some((new_active, port))) => {
+            if cancelled() {
+                drop(port);
+                new_active.stop();
+                return;
+            }
             let nominal_frames = port.nominal_latency_frames().min(u32::MAX as usize) as u32;
             let nominal_ms = port.nominal_latency_ms();
             let dll_conflict = core.check_runtime_dlls().any_conflict;
             handoff.publish_port(port);
-            if let Some(previous) = active.replace(new_active) {
-                previous.stop();
-            }
+            *active = Some(new_active);
             update_status(handoff, |s| {
                 s.state = VfSessionState::Running;
                 s.nominal_latency_frames = nominal_frames;
@@ -795,7 +845,13 @@ fn handle_configure(
                 ),
             );
         }
+        Ok(None) => {
+            // Superseded by a newer configure/stop or coordinator shutdown.
+        }
         Err(message) => {
+            if cancelled() {
+                return;
+            }
             core.logger.log(VfLogLevel::Error, &message);
             handoff.request_clear_port();
             if let Some(previous) = active.take() {
@@ -811,7 +867,8 @@ fn build_active_runtime(
     handoff: &Arc<SharedHandoff>,
     config: &SessionConfigJson,
     key: ActiveEngineKey,
-) -> Result<(ActiveRuntime, HostPort), String> {
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<(ActiveRuntime, HostPort)>, String> {
     let host_format = AudioFormat {
         sample_rate: key.sample_rate,
         channels: key.channels,
@@ -880,6 +937,10 @@ fn build_active_runtime(
             Some(prepared.artifacts_path.display().to_string());
     }
 
+    if cancelled() {
+        return Ok(None);
+    }
+
     let runtime = RuntimeContext::new(runtime_config.clone()).map_err(|e| e.to_string())?;
     if let Some(model_path) = key.model_path.as_deref() {
         runtime.load_model(model_path).map_err(|e| e.to_string())?;
@@ -893,6 +954,10 @@ fn build_active_runtime(
                 version: "1".into(),
             })
             .map_err(|e| e.to_string())?;
+    }
+
+    if cancelled() {
+        return Ok(None);
     }
 
     runtime.start_processing().map_err(|e| e.to_string())?;
@@ -928,24 +993,34 @@ fn build_active_runtime(
         }
     };
 
-    Ok((
+    Ok(Some((
         ActiveRuntime {
             key,
             runtime,
             session,
         },
         port,
-    ))
+    )))
 }
 
 fn poll_active_telemetry(handoff: &Arc<SharedHandoff>, active: &mut Option<ActiveRuntime>) {
-    let Some(running) = active.as_mut() else {
-        return;
-    };
-    if let Some(failure) = running.session.failure() {
+    let failed = active
+        .as_ref()
+        .and_then(|running| running.session.failure());
+    if let Some(failure) = failed {
+        // Detach the dead HostPort and tear down the failed runtime/worker so
+        // VRAM and thread handles are released immediately on error.
+        handoff.request_clear_port();
+        if let Some(dead) = active.take() {
+            dead.stop();
+        }
+        handoff.reclaim_retired();
         set_error_status(handoff, failure);
         return;
     }
+    let Some(running) = active.as_mut() else {
+        return;
+    };
     if let Some(sample) = running.session.sample_telemetry(None) {
         update_status(handoff, |s| {
             s.processing_ms = sample.processing_ms.unwrap_or(0.0);

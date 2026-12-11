@@ -314,7 +314,7 @@ unsafe extern "C" fn session_process_planar(
                 }
                 VfStatus::Ok
             }
-            Err(_) => VfStatus::InvalidArg,
+            Err(status) => status,
         }
     })
 }
@@ -340,7 +340,7 @@ unsafe extern "C" fn session_process_interleaved(
                 }
                 VfStatus::Ok
             }
-            Err(_) => VfStatus::InvalidArg,
+            Err(status) => status,
         }
     })
 }

@@ -14,22 +14,23 @@
 use std::cell::UnsafeCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use vocal_runtime::{
     PrepareTensorRtOptions, RuntimeBackend, RuntimeConfig, RuntimeContext,
     prepare_tensorrt_pipeline,
 };
-use vocal_session::{BufferPolicy, HostPort, ProcessingSession, SessionControls, SessionSpec};
+use vocal_session::{
+    BufferPolicy, HostPort, ProcessingSession, SessionControls, SessionSpec, WorkerThreadSetup,
+};
 use vocal_types::{AudioFormat, ConversionConfig, ModelDescriptor};
 
 use crate::abi::{
     VF_MAX_CHANNELS, VfConversionControls, VfLogLevel, VfProcessReport, VfSessionState,
-    VfSessionStatus,
+    VfSessionStatus, VfStatus,
 };
 use crate::core::CoreInner;
 
@@ -139,7 +140,7 @@ impl Default for SharedStatus {
     }
 }
 
-enum CoordinatorCommand {
+enum PendingCommand {
     Configure {
         generation: u64,
         config: Box<SessionConfigJson>,
@@ -147,12 +148,92 @@ enum CoordinatorCommand {
     Stop {
         generation: u64,
     },
-    Shutdown,
+}
+
+struct MailboxState {
+    shutdown: bool,
+    pending: Option<PendingCommand>,
+}
+
+/// Bounded single-slot coalescing mailbox between UI control threads and the
+/// background coordinator thread. Rapid UI edits overwrite the pending command
+/// instead of growing an unbounded channel.
+struct CoordinatorMailbox {
+    state: Mutex<MailboxState>,
+    wake: Condvar,
+}
+
+impl CoordinatorMailbox {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(MailboxState {
+                shutdown: false,
+                pending: None,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn send(&self, command: PendingCommand) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.shutdown {
+            return Err("session coordinator is shut down".into());
+        }
+        guard.pending = Some(command);
+        drop(guard);
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    fn shutdown(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.shutdown = true;
+        guard.pending = None;
+        drop(guard);
+        self.wake.notify_one();
+    }
+
+    fn take_or_wait(&self, timeout: Duration) -> Option<Option<PendingCommand>> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.shutdown {
+            return None;
+        }
+        if let Some(cmd) = guard.pending.take() {
+            return Some(Some(cmd));
+        }
+        if !timeout.is_zero() {
+            let (next_guard, _) = self
+                .wake
+                .wait_timeout(guard, timeout)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+        }
+        if guard.shutdown {
+            return None;
+        }
+        Some(guard.pending.take())
+    }
+}
+
+#[repr(align(64))]
+struct AudioThreadHandoff {
+    pending_port: AtomicPtr<HostPort>,
+    clear_port: AtomicBool,
 }
 
 struct SharedHandoff {
-    pending_port: AtomicPtr<HostPort>,
-    clear_port: AtomicBool,
+    /// Isolated on its own cache line so real-time audio callbacks checking
+    /// handoff state never false-share with `status` mutex locks or telemetry.
+    audio: AudioThreadHandoff,
     retire_ports: [AtomicPtr<HostPort>; RETIRE_SLOTS],
     controls: SessionControls,
     status: Mutex<SharedStatus>,
@@ -162,8 +243,10 @@ struct SharedHandoff {
 impl SharedHandoff {
     fn new(controls: SessionControls) -> Self {
         Self {
-            pending_port: AtomicPtr::new(std::ptr::null_mut()),
-            clear_port: AtomicBool::new(false),
+            audio: AudioThreadHandoff {
+                pending_port: AtomicPtr::new(std::ptr::null_mut()),
+                clear_port: AtomicBool::new(false),
+            },
             retire_ports: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
             controls,
             status: Mutex::new(SharedStatus::default()),
@@ -174,9 +257,9 @@ impl SharedHandoff {
     /// Coordinator publishes a newly built [`HostPort`] for the audio thread.
     fn publish_port(&self, port: HostPort) {
         self.reclaim_retired();
-        self.clear_port.store(false, Ordering::Release);
+        self.audio.clear_port.store(false, Ordering::Release);
         let raw = Box::into_raw(Box::new(port));
-        let previous = self.pending_port.swap(raw, Ordering::AcqRel);
+        let previous = self.audio.pending_port.swap(raw, Ordering::AcqRel);
         if !previous.is_null() {
             // Audio thread never picked up the prior pending port; free it here.
             unsafe { drop(Box::from_raw(previous)) };
@@ -187,12 +270,13 @@ impl SharedHandoff {
     fn request_clear_port(&self) {
         self.reclaim_retired();
         let unconsumed = self
+            .audio
             .pending_port
             .swap(std::ptr::null_mut(), Ordering::AcqRel);
         if !unconsumed.is_null() {
             unsafe { drop(Box::from_raw(unconsumed)) };
         }
-        self.clear_port.store(true, Ordering::Release);
+        self.audio.clear_port.store(true, Ordering::Release);
     }
 
     /// Audio thread hands an old port back to the coordinator for deallocation.
@@ -229,6 +313,7 @@ impl SharedHandoff {
 impl Drop for SharedHandoff {
     fn drop(&mut self) {
         let pending = self
+            .audio
             .pending_port
             .swap(std::ptr::null_mut(), Ordering::AcqRel);
         if !pending.is_null() {
@@ -243,7 +328,7 @@ pub(crate) struct SessionInner {
     /// Owned exclusively by the serialized host audio callback thread (and
     /// dropped in `Drop` after the host stops invoking audio callbacks).
     audio_port: UnsafeCell<Option<Box<HostPort>>>,
-    cmd_tx: Option<Sender<CoordinatorCommand>>,
+    mailbox: Arc<CoordinatorMailbox>,
     coordinator: Option<JoinHandle<()>>,
 }
 
@@ -258,14 +343,15 @@ impl SessionInner {
         let controls = SessionControls::default();
         let handoff = Arc::new(SharedHandoff::new(controls));
         let worker_handoff = Arc::clone(&handoff);
-        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let mailbox = Arc::new(CoordinatorMailbox::new());
+        let worker_mailbox = Arc::clone(&mailbox);
 
         let coordinator = thread::Builder::new()
             .name("vocal-ffi-coordinator".into())
             .spawn(move || {
                 let logger = core.logger.clone();
                 logger.with_scoped_tracing(|| {
-                    coordinator_loop(core, worker_handoff, cmd_rx);
+                    coordinator_loop(core, worker_handoff, worker_mailbox);
                 });
             })
             .map_err(|e| format!("failed to spawn session coordinator thread: {e}"))?;
@@ -273,7 +359,7 @@ impl SessionInner {
         Ok(Self {
             handoff,
             audio_port: UnsafeCell::new(None),
-            cmd_tx: Some(cmd_tx),
+            mailbox,
             coordinator: Some(coordinator),
         })
     }
@@ -293,14 +379,10 @@ impl SessionInner {
             .latest_generation
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        let Some(tx) = self.cmd_tx.as_ref() else {
-            return Err("session coordinator is shut down".into());
-        };
-        tx.send(CoordinatorCommand::Configure {
+        self.mailbox.send(PendingCommand::Configure {
             generation,
             config: Box::new(config),
         })
-        .map_err(|_| "session coordinator channel closed".to_owned())
     }
 
     pub fn set_controls(&self, raw: VfConversionControls) -> Result<(), String> {
@@ -328,33 +410,27 @@ impl SessionInner {
             .latest_generation
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        let Some(tx) = self.cmd_tx.as_ref() else {
-            return Err("session coordinator is shut down".into());
-        };
-        tx.send(CoordinatorCommand::Stop { generation })
-            .map_err(|_| "session coordinator channel closed".to_owned())
+        self.mailbox.send(PendingCommand::Stop { generation })
     }
 
-    /// Real-time planar audio callback. Zero locks, zero heap allocations, zero
-    /// drops.
+    /// Real-time planar audio callback. Zero locks, zero heap allocations (even
+    /// on error paths), zero drops.
     pub unsafe fn process_planar(
         &self,
         planes: *const *mut f32,
         channels: u32,
         frames: u32,
-    ) -> Result<VfProcessReport, String> {
+    ) -> Result<VfProcessReport, VfStatus> {
         let channels = channels as usize;
         let frames = frames as usize;
         if channels == 0 || channels > VF_MAX_CHANNELS {
-            return Err(format!(
-                "unsupported channel count {channels} (must be 1..={VF_MAX_CHANNELS})"
-            ));
+            return Err(VfStatus::InvalidArg);
         }
         if frames == 0 {
             return Ok(VfProcessReport::default());
         }
         if planes.is_null() {
-            return Err("planar audio pointer array is null".into());
+            return Err(VfStatus::InvalidArg);
         }
         let port_slot = unsafe { &mut *self.audio_port.get() };
         self.poll_port_handoff(port_slot);
@@ -378,13 +454,13 @@ impl SessionInner {
         for (idx, slice_slot) in stack_slices.iter_mut().take(channels).enumerate() {
             let ptr = unsafe { *planes.add(idx) };
             if ptr.is_null() {
-                return Err(format!("planar channel {idx} pointer is null"));
+                return Err(VfStatus::InvalidArg);
             }
             *slice_slot = unsafe { std::slice::from_raw_parts_mut(ptr, frames) };
         }
         let report = port
             .process_planar(&mut stack_slices[..channels], frames)
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| VfStatus::InvalidArg)?;
         Ok(VfProcessReport {
             frames_processed: report.frames_processed.min(u32::MAX as usize) as u32,
             underflow_samples: report.underflow_samples.min(u32::MAX as usize) as u32,
@@ -395,29 +471,27 @@ impl SessionInner {
         })
     }
 
-    /// Real-time interleaved audio callback. Zero locks, zero heap allocations,
-    /// zero drops.
+    /// Real-time interleaved audio callback. Zero locks, zero heap allocations
+    /// (even on error paths), zero drops.
     pub unsafe fn process_interleaved(
         &self,
         samples: *mut f32,
         channels: u32,
         frames: u32,
-    ) -> Result<VfProcessReport, String> {
+    ) -> Result<VfProcessReport, VfStatus> {
         let channels = channels as usize;
         let frames = frames as usize;
         if channels == 0 || channels > VF_MAX_CHANNELS {
-            return Err(format!(
-                "unsupported channel count {channels} (must be 1..={VF_MAX_CHANNELS})"
-            ));
+            return Err(VfStatus::InvalidArg);
         }
         if frames == 0 {
             return Ok(VfProcessReport::default());
         }
         if samples.is_null() {
-            return Err("interleaved sample pointer is null".into());
+            return Err(VfStatus::InvalidArg);
         }
         let Some(total_samples) = frames.checked_mul(channels) else {
-            return Err("sample count overflows usize".into());
+            return Err(VfStatus::InvalidArg);
         };
         let port_slot = unsafe { &mut *self.audio_port.get() };
         self.poll_port_handoff(port_slot);
@@ -436,7 +510,9 @@ impl SessionInner {
             });
         }
         let slice = unsafe { std::slice::from_raw_parts_mut(samples, total_samples) };
-        let report = port.process_interleaved(slice).map_err(|e| e.to_string())?;
+        let report = port
+            .process_interleaved(slice)
+            .map_err(|_| VfStatus::InvalidArg)?;
         Ok(VfProcessReport {
             frames_processed: report.frames_processed.min(u32::MAX as usize) as u32,
             underflow_samples: report.underflow_samples.min(u32::MAX as usize) as u32,
@@ -448,18 +524,30 @@ impl SessionInner {
     }
 
     fn poll_port_handoff(&self, current: &mut Option<Box<HostPort>>) {
-        let pending = self
+        // Guard atomic swaps with read-only Acquire loads so steady-state
+        // callbacks perform zero atomic writes (`LOCK XCHG`).
+        if !self
             .handoff
+            .audio
             .pending_port
-            .swap(std::ptr::null_mut(), Ordering::AcqRel);
-        if !pending.is_null() {
-            let next = unsafe { Box::from_raw(pending) };
-            if let Some(old) = current.replace(next) {
-                self.handoff.enqueue_retire(old);
+            .load(Ordering::Acquire)
+            .is_null()
+        {
+            let pending = self
+                .handoff
+                .audio
+                .pending_port
+                .swap(std::ptr::null_mut(), Ordering::AcqRel);
+            if !pending.is_null() {
+                let next = unsafe { Box::from_raw(pending) };
+                if let Some(old) = current.replace(next) {
+                    self.handoff.enqueue_retire(old);
+                }
+                return;
             }
-            return;
         }
-        if self.handoff.clear_port.swap(false, Ordering::AcqRel)
+        if self.handoff.audio.clear_port.load(Ordering::Acquire)
+            && self.handoff.audio.clear_port.swap(false, Ordering::AcqRel)
             && let Some(old) = current.take()
         {
             self.handoff.enqueue_retire(old);
@@ -493,35 +581,37 @@ impl SessionInner {
 
     pub fn status_json(&self) -> Result<String, String> {
         let bypassed = self.handoff.controls.is_bypassed();
-        let guard = self
-            .handoff
-            .status
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let effective = if bypassed && guard.state == VfSessionState::Running {
-            VfSessionState::Bypassed
-        } else {
-            guard.state
-        };
-        let state_label = match effective {
-            VfSessionState::Idle => "idle",
-            VfSessionState::Loading => "loading",
-            VfSessionState::Running => "running",
-            VfSessionState::Bypassed => "bypassed",
-            VfSessionState::Error => "error",
-        };
-        let payload = SessionStatusJson {
-            state: state_label.to_owned(),
-            nominal_latency_frames: guard.nominal_latency_frames,
-            nominal_latency_ms: guard.nominal_latency_ms,
-            processing_ms: guard.processing_ms,
-            processing_load_percent: guard.processing_load_percent,
-            underflow_ms_per_second: guard.underflow_ms_per_second,
-            model_path: guard.model_path.clone(),
-            backend: guard.backend.clone(),
-            last_error: guard.last_error.clone(),
-            dll_conflict_detected: guard.dll_conflict_detected,
-            bypassed,
+        let payload = {
+            let guard = self
+                .handoff
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let effective = if bypassed && guard.state == VfSessionState::Running {
+                VfSessionState::Bypassed
+            } else {
+                guard.state
+            };
+            let state_label = match effective {
+                VfSessionState::Idle => "idle",
+                VfSessionState::Loading => "loading",
+                VfSessionState::Running => "running",
+                VfSessionState::Bypassed => "bypassed",
+                VfSessionState::Error => "error",
+            };
+            SessionStatusJson {
+                state: state_label.to_owned(),
+                nominal_latency_frames: guard.nominal_latency_frames,
+                nominal_latency_ms: guard.nominal_latency_ms,
+                processing_ms: guard.processing_ms,
+                processing_load_percent: guard.processing_load_percent,
+                underflow_ms_per_second: guard.underflow_ms_per_second,
+                model_path: guard.model_path.clone(),
+                backend: guard.backend.clone(),
+                last_error: guard.last_error.clone(),
+                dll_conflict_detected: guard.dll_conflict_detected,
+                bypassed,
+            }
         };
         serde_json::to_string(&payload).map_err(|e| e.to_string())
     }
@@ -529,9 +619,7 @@ impl SessionInner {
 
 impl Drop for SessionInner {
     fn drop(&mut self) {
-        if let Some(tx) = self.cmd_tx.take() {
-            let _ = tx.send(CoordinatorCommand::Shutdown);
-        }
+        self.mailbox.shutdown();
         if let Some(join) = self.coordinator.take()
             && join.thread().id() != thread::current().id()
         {
@@ -559,14 +647,21 @@ impl ActiveRuntime {
 fn coordinator_loop(
     core: Arc<CoreInner>,
     handoff: Arc<SharedHandoff>,
-    rx: mpsc::Receiver<CoordinatorCommand>,
+    mailbox: Arc<CoordinatorMailbox>,
 ) {
     let mut active: Option<ActiveRuntime> = None;
+    let mut next_telemetry = Instant::now() + TELEMETRY_POLL;
 
     loop {
         handoff.reclaim_retired();
-        match rx.recv_timeout(TELEMETRY_POLL) {
-            Ok(CoordinatorCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+        let now = Instant::now();
+        if now >= next_telemetry {
+            poll_active_telemetry(&handoff, &mut active);
+            next_telemetry = Instant::now() + TELEMETRY_POLL;
+        }
+        let wait = next_telemetry.saturating_duration_since(Instant::now());
+        match mailbox.take_or_wait(wait) {
+            None => {
                 handoff.request_clear_port();
                 if let Some(running) = active.take() {
                     running.stop();
@@ -574,7 +669,7 @@ fn coordinator_loop(
                 handoff.reclaim_retired();
                 break;
             }
-            Ok(CoordinatorCommand::Stop { generation }) => {
+            Some(Some(PendingCommand::Stop { generation })) => {
                 if generation < handoff.latest_generation.load(Ordering::Acquire) {
                     continue;
                 }
@@ -592,16 +687,13 @@ fn coordinator_loop(
                     s.last_error = None;
                 });
             }
-            Ok(CoordinatorCommand::Configure { generation, config }) => {
-                // Coalesce bursty UI edits: skip superseded generations.
+            Some(Some(PendingCommand::Configure { generation, config })) => {
                 if generation < handoff.latest_generation.load(Ordering::Acquire) {
                     continue;
                 }
                 handle_configure(&core, &handoff, &mut active, *config);
             }
-            Err(RecvTimeoutError::Timeout) => {
-                poll_active_telemetry(&handoff, &mut active);
-            }
+            Some(None) => {}
         }
     }
 }
@@ -819,13 +911,15 @@ fn build_active_runtime(
     spec.worker_name = "vocal-ffi-model-worker".into();
 
     let failure_handoff = Arc::clone(handoff);
-    let (session, port) = match ProcessingSession::start_with_host_port(
+    let worker_setup: Option<WorkerThreadSetup> = Some(Box::new(|_| Box::new(mmcss_pro_audio())));
+    let (session, port) = match ProcessingSession::start_with_host_port_and_setup(
         runtime.clone(),
         spec,
         handoff.controls.clone(),
         Some(Arc::new(move |message| {
             set_error_status(&failure_handoff, message);
         })),
+        worker_setup,
     ) {
         Ok(pair) => pair,
         Err(error) => {
@@ -898,4 +992,77 @@ fn backend_name(backend: RuntimeBackend) -> &'static str {
         RuntimeBackend::DirectMl => "directMl",
         RuntimeBackend::TensorRtRtx => "tensorRtRtx",
     }
+}
+
+#[cfg(windows)]
+struct DynamicMmcssGuard {
+    module: windows_sys::Win32::Foundation::HMODULE,
+    handle: *mut std::ffi::c_void,
+    revert: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+}
+
+#[cfg(windows)]
+impl Drop for DynamicMmcssGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null()
+            && let Some(revert) = self.revert
+        {
+            unsafe {
+                revert(self.handle);
+            }
+        }
+        if !self.module.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::FreeLibrary(self.module);
+            }
+        }
+    }
+}
+
+/// Register the OBS inference worker thread with Windows MMCSS `"Pro Audio"`
+/// so it is not preempted by video encoding or game rendering under load.
+#[cfg(windows)]
+fn mmcss_pro_audio() -> Option<DynamicMmcssGuard> {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    type SetFn = unsafe extern "system" fn(*const u16, *mut u32) -> *mut std::ffi::c_void;
+    type RevertFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+
+    let dll: Vec<u16> = "avrt.dll\0".encode_utf16().collect();
+    let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    let set_sym =
+        unsafe { GetProcAddress(module, c"AvSetMmThreadCharacteristicsW".as_ptr().cast()) };
+    let rev_sym =
+        unsafe { GetProcAddress(module, c"AvRevertMmThreadCharacteristics".as_ptr().cast()) };
+    let (Some(set_raw), Some(rev_raw)) = (set_sym, rev_sym) else {
+        unsafe {
+            FreeLibrary(module);
+        }
+        return None;
+    };
+    let set_fn: SetFn = unsafe { std::mem::transmute(set_raw) };
+    let revert_fn: RevertFn = unsafe { std::mem::transmute(rev_raw) };
+    let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+    let mut task_index = 0_u32;
+    let handle = unsafe { set_fn(task.as_ptr(), &mut task_index) };
+    if handle.is_null() {
+        unsafe {
+            FreeLibrary(module);
+        }
+        return None;
+    }
+    Some(DynamicMmcssGuard {
+        module,
+        handle,
+        revert: Some(revert_fn),
+    })
+}
+
+#[cfg(not(windows))]
+fn mmcss_pro_audio() -> Option<()> {
+    None
 }

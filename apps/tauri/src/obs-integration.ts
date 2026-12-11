@@ -1,5 +1,6 @@
 import { displayPath, escapeHtml } from './format';
 import { icon } from './icons';
+import { on } from './view';
 
 export interface ObsInstallation {
   id: string;
@@ -223,13 +224,13 @@ export class ObsIntegration {
 
   wire(): void {
     document.querySelectorAll<HTMLSelectElement>('[data-obs-target]').forEach((select) => {
-      select.addEventListener('change', () => {
+      on(select, 'change', () => {
         this.selectedTargetDir = select.value || null;
         void this.refresh();
       });
     });
     document.querySelectorAll<HTMLButtonElement>('[data-obs-action]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      on(btn, 'click', () => {
         const action = btn.dataset.obsAction;
         if (action === 'install') void this.install();
         else if (action === 'uninstall') void this.uninstall();

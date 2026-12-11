@@ -47,11 +47,16 @@ export function createWindowActions(state: AppState, actions: AppActions, render
       else if (command === 'maximize') {
         await current.toggleMaximize();
         await syncWindowState();
-      } else {
+      } else if (current.label === 'main') {
         if (state.snapshot?.lifecycle === 'running') {
           await actions.runAction(() => call<Snapshot>('stop_session'), 'close-stop');
         }
         await current.hide();
+      } else {
+        // Close auxiliary windows (Settings / Diagnostics) instead of hiding
+        // them so their WebView2 processes are freed and closing Diagnostics
+        // never interrupts an active voice conversion session.
+        await current.close();
       }
     } catch (error) {
       state.localError = normalizeError(error);

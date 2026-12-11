@@ -27,21 +27,42 @@ function legend(series: readonly Series[]): string {
   return series.map(item => `<span><i class="${item.color}${item.dashed ? ' dashed' : ''}"></i>${item.label}</span>`).join('');
 }
 
-function paths(points: readonly HistoryPoint[], series: Series, end: number, ceiling: number, width: number): string[] {
-  const segments: string[] = [];
-  let segment = '';
+interface PathSegment {
+  d: string;
+  firstX: string;
+  firstY: string;
+  lastX: string;
+  count: number;
+}
+
+function paths(points: readonly HistoryPoint[], series: Series, end: number, ceiling: number, width: number): PathSegment[] {
+  const segments: PathSegment[] = [];
+  let d = '';
+  let firstX = '';
+  let firstY = '';
+  let lastX = '';
+  let count = 0;
   for (const point of points) {
     const value = series.value(point.sample);
     if (point.breakBefore || value == null || !Number.isFinite(value) || value < 0) {
-      if (segment) segments.push(segment);
-      segment = '';
+      if (count > 0) segments.push({ d, firstX, firstY, lastX, count });
+      d = '';
+      count = 0;
     }
     if (value == null || !Number.isFinite(value) || value < 0) continue;
-    const x = 34 + Math.max(0, Math.min(1, (point.sample.elapsedMs - end + HISTORY_MS) / HISTORY_MS)) * (width - 46);
-    const y = 145 - Math.min(1, value / ceiling) * 127;
-    segment += `${segment ? 'L' : 'M'}${x.toFixed(2)},${y.toFixed(2)} `;
+    const x = (34 + Math.max(0, Math.min(1, (point.sample.elapsedMs - end + HISTORY_MS) / HISTORY_MS)) * (width - 46)).toFixed(2);
+    const y = (145 - Math.min(1, value / ceiling) * 127).toFixed(2);
+    if (count === 0) {
+      firstX = x;
+      firstY = y;
+      d = `M${x},${y}`;
+    } else {
+      d += ` L${x},${y}`;
+    }
+    lastX = x;
+    count += 1;
   }
-  if (segment) segments.push(segment);
+  if (count > 0) segments.push({ d, firstX, firstY, lastX, count });
   return segments;
 }
 
@@ -59,18 +80,25 @@ function chart(id: string, points: readonly HistoryPoint[], series: readonly Ser
     const y = 145 - ratio * 127;
     return `<line class="chart-grid" x1="34" y1="${y}" x2="${right}" y2="${y}"/><text class="chart-axis" x="27" y="${y + 3}" text-anchor="end">${diagnosticNumber(ceiling * ratio, 0)}</text>`;
   }).join('');
-  const lines = series.map((item, index) => paths(points, item, end, ceiling, width).map(path => {
-    const first = path.match(/^M([\d.]+),/)?.[1];
-    const last = [...path.matchAll(/[ML]([\d.]+),/g)].at(-1)?.[1];
-    const fill = index === 0 && !item.dashed && first && last
-      ? `<path class="chart-area ${item.color}" d="${path}L${last},145 L${first},145 Z" fill="url(#${id}-fill)"/>` : '';
-    return `${fill}<path class="chart-line ${item.color}${item.dashed ? ' dashed' : ''}" d="${path}"/>${path.trim().split(' ').length === 1 ? `<circle class="chart-point ${item.color}" cx="${first}" cy="${path.match(/,([\d.]+)/)?.[1]}" r="2.5"/>` : ''}`;
+  const lines = series.map((item, index) => paths(points, item, end, ceiling, width).map(seg => {
+    const fill = index === 0 && !item.dashed && seg.count > 1
+      ? `<path class="chart-area ${item.color}" d="${seg.d} L${seg.lastX},145 L${seg.firstX},145 Z" fill="url(#${id}-fill)"/>` : '';
+    return `${fill}<path class="chart-line ${item.color}${item.dashed ? ' dashed' : ''}" d="${seg.d}"/>${seg.count === 1 ? `<circle class="chart-point ${item.color}" cx="${seg.firstX}" cy="${seg.firstY}" r="2.5"/>` : ''}`;
   }).join('')).join('');
-  const hits = points.map(point => {
+  // Emit non-overlapping hover targets spaced at least 10 SVG px apart
+  // (always including the latest point) to keep SVG DOM node counts low.
+  const hitParts: string[] = [];
+  let lastHitX = -Infinity;
+  for (let i = 0; i < points.length; i += 1) {
+    const point = points[i];
     const x = 34 + Math.max(0, Math.min(1, (point.sample.elapsedMs - end + HISTORY_MS) / HISTORY_MS)) * (width - 46);
+    const isLast = i === points.length - 1;
+    if (!isLast && x - lastHitX < 10) continue;
+    lastHitX = x;
     const label = `${((point.sample.elapsedMs - end) / 1000).toFixed(1)} s · ${series.map(item => `${item.label}: ${diagnosticNumber(item.value(point.sample))} ${unit}`).join(' · ')}`;
-    return `<g class="chart-hit"><title>${escapeHtml(label)}</title><rect x="${(x - 3).toFixed(2)}" y="18" width="6" height="127" fill="transparent"/><line x1="${x.toFixed(2)}" y1="18" x2="${x.toFixed(2)}" y2="145"/></g>`;
-  }).join('');
+    hitParts.push(`<g class="chart-hit"><title>${escapeHtml(label)}</title><rect x="${(x - 5).toFixed(2)}" y="18" width="10" height="127" fill="transparent"/><line x1="${x.toFixed(2)}" y1="18" x2="${x.toFixed(2)}" y2="145"/></g>`);
+  }
+  const hits = hitParts.join('');
   return `<div class="diagnostic-chart" data-chart="${id}"><svg viewBox="0 0 ${width} 174" role="img" aria-label="${escapeHtml(series.map(item => item.label).join(' and '))} over the last 60 seconds, in ${escapeHtml(unit)}"><defs><linearGradient id="${id}-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="currentColor" stop-opacity=".2"/><stop offset="100%" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs>${grid}${lines}${hits}<text class="chart-axis" x="34" y="166">−60 s</text><text class="chart-axis" x="${(34 + right) / 2}" y="166" text-anchor="middle">−30 s</text><text class="chart-axis" x="${right}" y="166" text-anchor="end">Latest</text></svg>${values.length ? '' : '<span class="chart-empty">Waiting for audio measurements</span>'}</div>`;
 }
 

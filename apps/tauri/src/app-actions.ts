@@ -235,13 +235,29 @@ export function createAppActions(state: AppState, render: () => void, scheduleRe
   }
 
   async function waitForDependency(jobId: number): Promise<ModelDependencyStatus> {
+    let lastSignature = '';
     for (;;) {
+      // Backend push events update state.modelDependencyStatus immediately;
+      // check the live pushed state first and only fall back to an IPC poll
+      // every 500 ms to recover if an event was dropped.
+      const pushed = state.modelDependencyStatus;
+      if (pushed && pushed.jobId === jobId && !dependencyActive(pushed)) {
+        return pushed;
+      }
+      await new Promise<void>(resolve => window.setTimeout(resolve, 500));
+      const latest = state.modelDependencyStatus;
+      if (latest && latest.jobId === jobId && !dependencyActive(latest)) {
+        return latest;
+      }
       const status = await call<ModelDependencyStatus>('get_model_dependency_status');
       if (status.jobId !== jobId) throw new Error('Dependency operation was replaced by another request');
       state.modelDependencyStatus = status;
-      render();
+      const signature = `${status.phase}:${status.downloadedBytes}:${status.totalBytes ?? ''}:${status.message}`;
+      if (signature !== lastSignature) {
+        lastSignature = signature;
+        render();
+      }
       if (!dependencyActive(status)) return status;
-      await new Promise<void>(resolve => window.setTimeout(resolve, 220));
     }
   }
 

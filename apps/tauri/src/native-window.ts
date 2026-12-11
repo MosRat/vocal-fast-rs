@@ -82,11 +82,14 @@ export async function openAuxiliaryWindow(kind: AuxiliaryWindow, report: (error:
       focus: true,
       center: true,
     });
-    await child.once('tauri://created', async () => {
+    let unlistenError: (() => void) | null = null;
+    const unlistenCreated = await child.once('tauri://created', async () => {
+      unlistenError?.();
       await child.show();
       await child.setFocus();
     });
-    await child.once('tauri://error', (event) => {
+    unlistenError = await child.once('tauri://error', (event) => {
+      unlistenCreated();
       report({
         code: 'window_error',
         message: String(event.payload ?? 'Unable to open window'),

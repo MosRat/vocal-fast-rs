@@ -38,7 +38,14 @@ const commands = createSessionCommands(state, actions, render);
 const bindings = { state, actions, commands, windowActions, routingWizard, modelManagement, obsIntegration, render };
 const { connect, resyncSnapshot } = createBackendConnection(state, actions, modelManagement, render, scheduleRender, isSplashWindow);
 
+let needsRender = false;
+
 function render(): void {
+  if (!isSplashWindow() && document.visibilityState !== 'visible') {
+    needsRender = true;
+    return;
+  }
+  needsRender = false;
   renderWorkspace(state, appRoot, routingWizard, modelManagement, obsIntegration,
     () => wireHandlers(bindings), isSplashWindow());
 }
@@ -104,6 +111,7 @@ if (runningInTauri()) {
       windowActions.setThemePreference(event.payload, false);
   });
   void listen<string>('vocal-fast://open-route', (event) => {
+    if (state.windowLabel !== 'main') return;
     if (event.payload === 'settings' || event.payload === 'diagnostics') {
       void openAuxiliaryWindow(event.payload, (error) => {
         state.localError = error;
@@ -123,6 +131,21 @@ window.setInterval(async () => {
   if (state.activeSection === 'diagnostics' && document.visibilityState === 'visible' && state.snapshot?.audio.active
     && state.diagnosticsHistory.state(true, state.channelConnected, performance.now()) === 'stale') render();
   if (document.visibilityState !== 'visible' || !state.channelConnected || state.busy || state.automaticSaveRequest || state.refreshInFlight) return;
+  // Avoid redundant 1 Hz IPC polls when the session is completely idle: the
+  // push Channel delivers state transitions, and visibilitychange / Ctrl+R
+  // resync on demand. Poll only while audio/session, preparation, restore, or
+  // boot activity is in flight.
+  const boot = state.snapshot?.boot;
+  const bootPending = !!boot && boot.phase !== 'ready' && boot.phase !== 'failed';
+  const liveOrPending = !state.snapshot
+    || state.snapshot.lifecycle === 'running'
+    || state.snapshot.lifecycle === 'loading'
+    || state.snapshot.lifecycle === 'stopping'
+    || !!state.snapshot.audio.active
+    || !!state.snapshot.modelRestorePending
+    || preparationActive(state.preparationStatus)
+    || bootPending;
+  if (!liveOrPending) return;
   // Recover a missed terminal event in an auxiliary window. At most one
   // snapshot is outstanding; the local timer stays independent of its reply.
   if (preparationActive(state.preparationStatus) && performance.now() - state.preparationObservedAt < 5000) return;
@@ -137,8 +160,12 @@ window.setInterval(async () => {
   }
 }, 1000);
 document.addEventListener('visibilitychange', () => {
-  routingWizard.setVisible(document.visibilityState === 'visible' && (state.activeSection === 'audio' || state.activeSection === 'settings'));
-  if (!isSplashWindow() && document.visibilityState === 'visible') void resyncSnapshot();
+  const visible = document.visibilityState === 'visible';
+  routingWizard.setVisible(visible && (state.activeSection === 'audio' || state.activeSection === 'settings'));
+  if (!isSplashWindow() && visible) {
+    if (needsRender) render();
+    void resyncSnapshot();
+  }
 });
 windowActions.applyTheme();
 render();

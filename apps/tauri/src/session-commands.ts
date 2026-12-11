@@ -132,7 +132,7 @@ export function createSessionCommands(state: AppState, actions: AppActions, rend
 
   function refreshBackends() {
     return actions.runAction(async () => {
-      state.processingBackends = await call<ProcessingBackendCatalog>('list_processing_backends');
+      state.processingBackends = await call<ProcessingBackendCatalog>('list_processing_backends', { refresh: true });
       return undefined;
     }, 'refresh-backends');
   }

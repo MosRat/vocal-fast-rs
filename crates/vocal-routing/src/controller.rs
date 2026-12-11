@@ -77,7 +77,7 @@ impl Controller {
             require_banana(edition)?;
             remote.refresh()?;
             status.a1_devices = remote.output_devices()?;
-            let a1 = remote.a1_device()?;
+            let a1 = remote.a1_device_with_outputs(&status.a1_devices)?;
             status.a1_device = a1.as_ref().map(|device| device.name.clone());
             status.a1_device_id = a1.as_ref().map(|device| device.id.clone());
             status.monitor = remote.get_float("Strip[4].A1")? > 0.5;
@@ -92,7 +92,7 @@ impl Controller {
             status.route_ready = status.route_changes.is_empty() && status.a1_device.is_some();
             if let Some(backup) = &backup {
                 status.restore_conflicts = restore_conflicts(remote, backup)?;
-                status.restore_device_conflicts = restore_device_conflicts(remote, backup)?;
+                status.restore_device_conflicts = restore_device_conflicts_for(a1.as_ref(), backup);
             }
             (status.aux_level, status.b2_level) = remote.levels();
             status.message = if status.a1_device.is_none() {
@@ -427,15 +427,23 @@ fn restore_device_conflicts(
         return Ok(Vec::new());
     }
     let current = remote.a1_device()?;
-    if same_a1(current.as_ref(), backup.a1_before.as_ref())
-        || same_a1(current.as_ref(), backup.a1_after.as_ref())
-    {
-        return Ok(Vec::new());
+    Ok(restore_device_conflicts_for(current.as_ref(), backup))
+}
+
+fn restore_device_conflicts_for(
+    current: Option<&A1Output>,
+    backup: &Backup,
+) -> Vec<RoutingStringConflict> {
+    if same_a1(backup.a1_before.as_ref(), backup.a1_after.as_ref()) {
+        return Vec::new();
     }
-    Ok(vec![RoutingStringConflict {
+    if same_a1(current, backup.a1_before.as_ref()) || same_a1(current, backup.a1_after.as_ref()) {
+        return Vec::new();
+    }
+    vec![RoutingStringConflict {
         parameter: "Bus[0].device".into(),
-        current: current.map(|device| device.name),
+        current: current.map(|device| device.name.clone()),
         original: backup.a1_before.as_ref().map(|device| device.name.clone()),
         applied: backup.a1_after.as_ref().map(|device| device.name.clone()),
-    }])
+    }]
 }

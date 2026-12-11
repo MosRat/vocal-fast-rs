@@ -1,6 +1,6 @@
 use std::{
     path::PathBuf,
-    sync::mpsc,
+    sync::{Mutex, mpsc},
     thread::{self, JoinHandle},
 };
 
@@ -10,53 +10,84 @@ use crate::{
 };
 
 type Job = Box<dyn FnOnce(&mut Controller) + Send>;
+type ControllerFactory = Box<dyn FnOnce() -> Controller + Send>;
+
 enum Message {
     Run(Job),
     Stop,
 }
 
+struct WorkerSlot {
+    factory: Option<ControllerFactory>,
+    sender: Option<mpsc::Sender<Message>>,
+    worker: Option<JoinHandle<()>>,
+}
+
 /// Shared control facade. All vendor calls, including login/logout, parameter
 /// cache refresh and levels, execute on one dedicated thread as the SDK requires.
-/// Synchronous methods should be invoked from a GUI's blocking task pool.
+/// The worker thread is spawned lazily on the first routing call so apps that
+/// never open Voicemeeter routing incur zero idle thread overhead.
 pub struct RoutingManager {
-    sender: mpsc::Sender<Message>,
-    worker: Option<JoinHandle<()>>,
+    slot: Mutex<WorkerSlot>,
 }
 
 impl RoutingManager {
     pub fn new(storage: PathBuf) -> RoutingResult<Self> {
-        Self::spawn(move || Controller::new(storage))
+        Ok(Self {
+            slot: Mutex::new(WorkerSlot {
+                factory: Some(Box::new(move || Controller::new(storage))),
+                sender: None,
+                worker: None,
+            }),
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn with_remote(storage: PathBuf, remote: Box<dyn crate::RemoteControl>) -> Self {
-        Self::spawn(move || Controller::with_remote(storage, remote)).unwrap()
+        Self {
+            slot: Mutex::new(WorkerSlot {
+                factory: Some(Box::new(move || Controller::with_remote(storage, remote))),
+                sender: None,
+                worker: None,
+            }),
+        }
     }
 
-    fn spawn(create: impl FnOnce() -> Controller + Send + 'static) -> RoutingResult<Self> {
+    fn sender(&self) -> RoutingResult<mpsc::Sender<Message>> {
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(sender) = &slot.sender {
+            return Ok(sender.clone());
+        }
+        let factory = slot
+            .factory
+            .take()
+            .ok_or_else(|| RoutingError::Worker("routing worker already stopped".into()))?;
         let (sender, receiver) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("vocal-routing".into())
             .spawn(move || {
-                let mut controller = create();
+                let mut controller = factory();
                 while let Ok(Message::Run(job)) = receiver.recv() {
                     job(&mut controller);
                 }
                 // Controller and Remote DLL are dropped here, before the thread ends.
             })
             .map_err(|e| RoutingError::Worker(e.to_string()))?;
-        Ok(Self {
-            sender,
-            worker: Some(worker),
-        })
+        slot.sender = Some(sender.clone());
+        slot.worker = Some(worker);
+        Ok(sender)
     }
 
     fn call<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Controller) -> RoutingResult<T> + Send + 'static,
     ) -> RoutingResult<T> {
+        let sender = self.sender()?;
         let (reply, result) = mpsc::sync_channel(1);
-        self.sender
+        sender
             .send(Message::Run(Box::new(move |controller| {
                 let _ = reply.send(work(controller));
             })))
@@ -108,8 +139,14 @@ impl RoutingManager {
 
 impl Drop for RoutingManager {
     fn drop(&mut self) {
-        let _ = self.sender.send(Message::Stop);
-        if let Some(worker) = self.worker.take() {
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(sender) = slot.sender.take() {
+            let _ = sender.send(Message::Stop);
+        }
+        if let Some(worker) = slot.worker.take() {
             let _ = worker.join();
         }
     }

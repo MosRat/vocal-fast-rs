@@ -254,20 +254,30 @@ impl RemoteControl for VoicemeeterRemote {
     }
     fn a1_device(&mut self) -> RoutingResult<Option<A1Output>> {
         let outputs = self.output_devices()?;
+        self.a1_device_with_outputs(&outputs)
+    }
+
+    fn a1_device_with_outputs(&mut self, outputs: &[A1Output]) -> RoutingResult<Option<A1Output>> {
         let Some(name) = self.read_string("Bus[0].device.name")? else {
             return Ok(None);
         };
-        // Match the aggregate name against the driver-specific parameter so
-        // later writes use the exact API namespace chosen by Voicemeeter.
+        // Query each of the 4 driver-specific parameters at most once rather
+        // than issuing O(N) FFI string reads per output device.
+        let selected_mme = self.read_string("Bus[0].device.mme").ok().flatten();
+        let selected_wdm = self.read_string("Bus[0].device.wdm").ok().flatten();
+        let selected_ks = self.read_string("Bus[0].device.ks").ok().flatten();
+        let selected_asio = self.read_string("Bus[0].device.asio").ok().flatten();
         for output in outputs {
-            let parameter = format!("Bus[0].device.{}", output.driver.parameter_suffix());
-            let selected = self.read_string(&parameter).ok().flatten();
-            if selected
-                .as_deref()
-                .is_some_and(|selected| selected.trim().eq_ignore_ascii_case(&output.name))
+            let selected = match output.driver {
+                A1Driver::Mme => selected_mme.as_deref(),
+                A1Driver::Wdm => selected_wdm.as_deref(),
+                A1Driver::Ks => selected_ks.as_deref(),
+                A1Driver::Asio => selected_asio.as_deref(),
+            };
+            if selected.is_some_and(|selected| selected.trim().eq_ignore_ascii_case(&output.name))
                 || output.name.eq_ignore_ascii_case(&name)
             {
-                return Ok(Some(output));
+                return Ok(Some(output.clone()));
             }
         }
         // Keep a selection visible even when a driver reports a descriptor

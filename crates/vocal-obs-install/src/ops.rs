@@ -392,12 +392,18 @@ pub fn uninstall_obs_plugin(target: &InstallTarget) -> Result<UninstallOutcome, 
     })
 }
 
-/// Invoke an elevated helper command via Windows UAC (`ShellExecuteW` with
-/// `"runas"`). Only intended as a fallback after non-elevated install/uninstall
-/// returns [`ObsInstallError::PermissionDenied`].
+/// Invoke an elevated helper command via Windows UAC (`ShellExecuteExW` with
+/// `"runas"`) and wait for it to exit so subsequent status refreshes observe
+/// the completed installation.
 #[cfg(windows)]
 pub fn run_elevated_helper(exe: &Path, args: &[String]) -> Result<(), ObsInstallError> {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     let verb: Vec<u16> = "runas\0".encode_utf16().collect();
@@ -420,20 +426,33 @@ pub fn run_elevated_helper(exe: &Path, args: &[String]) -> Result<(), ObsInstall
         .join(" ");
     let params: Vec<u16> = joined_args.encode_utf16().chain(Some(0)).collect();
 
-    let rc = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            params.as_ptr(),
-            std::ptr::null(),
-            SW_HIDE,
-        )
-    } as isize;
-    if rc <= 32 {
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = SW_HIDE;
+
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
         return Err(ObsInstallError::ElevationFailed(format!(
-            "ShellExecuteW(runas) returned code {rc}"
+            "ShellExecuteExW(runas) failed: {}",
+            io::Error::last_os_error()
         )));
+    }
+    if !info.hProcess.is_null() {
+        let mut exit_code: u32 = 0;
+        unsafe {
+            WaitForSingleObject(info.hProcess, INFINITE);
+            let _ = GetExitCodeProcess(info.hProcess, &mut exit_code);
+            CloseHandle(info.hProcess);
+        }
+        if exit_code != 0 {
+            return Err(ObsInstallError::ElevationFailed(format!(
+                "elevated helper exited with code {exit_code}"
+            )));
+        }
     }
     Ok(())
 }
@@ -568,8 +587,24 @@ fn map_io_error(path: &Path, err: io::Error) -> ObsInstallError {
 }
 
 fn sha256_file(path: &Path) -> io::Result<String> {
-    let bytes = fs::read(path)?;
-    Ok(sha256_bytes(&bytes))
+    use std::io::Read as _;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
 }
 
 fn sha256_bytes(bytes: &[u8]) -> String {

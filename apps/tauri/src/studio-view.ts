@@ -142,6 +142,9 @@ export function renderWorkspace(state: AppState, appRoot: HTMLElement, routingWi
       ? state.devices?.devices.find((item) => item.id === config.outputDevice)?.name
       : null;
   const activeSection = state.activeSection;
+  if (activeSection === 'audio' || activeSection === 'settings') {
+    obsIntegration.ensureLoaded();
+  }
   const routingLocked = configLocked(state) || !!state.automaticSaveRequest || state.automaticConfigIsDirty() || state.draftConflict;
   const studioPanels = activeSection === 'studio'
     ? `<article class="panel model-panel span-2" data-section-target="studio">${panelHeader('MODEL LIBRARY', 'Voice model', `<span class="panel-badge">${model ? icon('check', 13) + ' Loaded' : icon('database', 13) + ' Awaiting model'}</span>`)}<div class="model-library-controls"><label class="field-label"><span>Library folder</span><input id="modelDirectory" aria-label="Model library folder" value="${escapeHtml(config.modelDirectory ?? '')}" placeholder="Choose a folder containing model artifacts..." ${state.busy || transitional || running ? 'disabled' : ''}/></label><div class="model-library-actions">${button(state, 'browseModels', 'Browse', 'folder', 'secondary', state.busy || transitional || running || !runningInTauri())}${button(state, 'scanModels', 'Scan library', 'refresh', 'secondary', state.busy || transitional || running)}</div></div><div class="model-library-list">${renderModelCatalog(state, modelLocked)}</div><div class="model-layout"><div class="model-avatar">${model ? escapeHtml(model.displayName.slice(0, 1).toUpperCase()) : icon('database', 25)}</div><div class="model-details"><strong>${model ? escapeHtml(model.displayName) : 'Choose a model to begin'}</strong><span>${model ? `${escapeHtml(model.id)} · v${escapeHtml(model.version)}` : 'VFRM caches and RVC manifests are supported'}</span>${model ? `<div class="tag-row"><span class="tag">${escapeHtml(model.architecture)}</span><span class="tag">${model.sampleRate.toLocaleString()} Hz</span>${model.usesF0 ? '<span class="tag accent">F0 enabled</span>' : ''}</div>` : ''}</div>${renderModelControls(state, modelLocked)}</div>${renderProcessingBackend(state, config, state.processingBackends, modelLocked)}</article>
@@ -190,9 +193,6 @@ export function renderWorkspace(state: AppState, appRoot: HTMLElement, routingWi
       const settingsAudio = content.querySelector('#settings-inputDevice')?.closest('.settings-card');
       settingsAudio?.insertAdjacentHTML('beforeend', obsIntegration.render('obs-settings'));
       settingsAudio?.insertAdjacentHTML('beforeend', routingWizard.render('routing-settings', routingLocked));
-    }
-    if (activeSection === 'audio' || activeSection === 'settings') {
-      obsIntegration.ensureLoaded();
     }
     const seenTargets = new Set<string>();
     content.querySelectorAll<HTMLElement>('[data-section-target]').forEach((panel) => {

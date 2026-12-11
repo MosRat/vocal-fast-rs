@@ -101,7 +101,7 @@ export function syncDraftControls(state: AppState): void {
   const start = document.querySelector<HTMLButtonElement>('#start');
   if (start) start.disabled = locked || dirty || !state.snapshot?.engine || !backendAvailable({ ...state.snapshot.config, backendAuto: false }, state.processingBackends) || state.profileBuildRequired();
   const load = document.querySelector<HTMLButtonElement>('#load');
-  if (load) load.disabled = locked || state.automaticConfigIsDirty() || !state.modelSelectionPath().trim() || state.selectedComponents()?.synth.present === false || !backendAvailable(state.draftConfig ?? state.snapshot?.config ?? defaultConfig(), state.processingBackends);
+  if (load) load.disabled = locked || state.automaticConfigIsDirty() || !state.modelSelectionPath().trim() || state.selectedComponents()?.synth.present === false || !backendAvailable(state.draftConfig ?? state.snapshot?.config ?? defaultConfig(), state.processingBackends) || (!!state.modelDependencyStatus && state.modelDependencyStatus.phase !== 'ready');
   document.querySelectorAll<HTMLButtonElement>('[data-prepare-backend]').forEach((control) => {
     const config = state.draftConfig ?? state.snapshot?.config ?? defaultConfig();
     control.disabled = locked || state.configIsDirty() || state.draftConflict || !state.modelSelectionPath().trim()

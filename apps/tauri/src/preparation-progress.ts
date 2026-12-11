@@ -21,13 +21,12 @@ function stopClockTimer(): void {
 }
 
 function ensureClockTimer(): void {
-  if (clockTimer !== undefined) return;
-  // Update only the timer text while a preparation step is actively running;
-  // clear the timer automatically as soon as no active progress nodes remain.
+  if (clockTimer !== undefined || document.visibilityState !== 'visible') return;
+  // Update only the timer text while a preparation step is actively running
+  // and the window is visible; stop immediately when hidden or idle.
   clockTimer = window.setInterval(() => {
-    if (document.visibilityState !== 'visible') return;
     const nodes = document.querySelectorAll<HTMLElement>('[data-progress-elapsed][data-clock-active="true"]');
-    if (nodes.length === 0) {
+    if (nodes.length === 0 || document.visibilityState !== 'visible') {
       stopClockTimer();
       return;
     }
@@ -37,6 +36,14 @@ function ensureClockTimer(): void {
     });
   }, 200);
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') {
+    stopClockTimer();
+  } else if (document.querySelector('[data-progress-elapsed][data-clock-active="true"]')) {
+    ensureClockTimer();
+  }
+});
 
 export function preparationActive(status: PreparationStatus | null | undefined): boolean {
   return !!status && status.phase !== 'idle' && status.phase !== 'ready' && status.phase !== 'failed';

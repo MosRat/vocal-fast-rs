@@ -9,6 +9,7 @@ import { BootGate } from './boot-gate';
 import { waitForVisible } from './window-visibility';
 import type { ModelManagement } from './model-management';
 import type { ModelImportStatus } from './model-library-types';
+import { dependencyActive } from './workspace-selectors';
 import { call, type AppActions } from './app-actions';
 import type { AppState } from './app-state';
 
@@ -48,8 +49,19 @@ export function createBackendConnection(state: AppState, actions: AppActions, mo
         // another publisher must not hide a terminal import event arriving late.
         if (event.type === 'modelImport') modelManagement.observe(event.payload as ModelImportStatus);
         if (event.type === 'modelDependency') {
-          state.modelDependencyStatus = event.payload as ModelDependencyStatus;
-          scheduleRender();
+          const next = event.payload as ModelDependencyStatus;
+          const current = state.modelDependencyStatus;
+          const activeJob = current && current.jobId > 0 && dependencyActive(current);
+          // Guard against passive inspect() broadcasts (jobId === 0) or stale
+          // revisions clobbering an active download/binding job.
+          const stale =
+            (activeJob && next.jobId === 0) ||
+            (current && next.jobId > 0 && current.jobId > 0 && (next.jobId < current.jobId || (next.jobId === current.jobId && next.revision < current.revision)));
+          if (!stale) {
+            state.modelDependencyStatus = next;
+            state.lastDependencyEventAt = performance.now();
+            scheduleRender();
+          }
         }
         if (event.sequence <= state.lastEventSequence) return;
         if (state.lastEventSequence !== 0 && event.sequence > state.lastEventSequence + 1) void resyncSnapshot();

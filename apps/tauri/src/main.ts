@@ -122,7 +122,9 @@ if (runningInTauri()) {
     }
   });
 }
-window.setInterval(async () => {
+let pollTimer: number | undefined;
+
+async function pollTick(): Promise<void> {
   if (isSplashWindow()) {
     const clock = document.querySelector('.startup-elapsed');
     if (clock) clock.textContent = `${Math.floor((performance.now() - state.splashStartedAt) / 1000)} s`;
@@ -158,9 +160,22 @@ window.setInterval(async () => {
   } finally {
     state.refreshInFlight = false;
   }
-}, 1000);
+}
+
+function syncPollTimer(): void {
+  const shouldRun = isSplashWindow() || document.visibilityState === 'visible';
+  if (shouldRun && pollTimer === undefined) {
+    pollTimer = window.setInterval(() => { void pollTick(); }, 1000);
+  } else if (!shouldRun && pollTimer !== undefined) {
+    window.clearInterval(pollTimer);
+    pollTimer = undefined;
+  }
+}
+
+syncPollTimer();
 document.addEventListener('visibilitychange', () => {
   const visible = document.visibilityState === 'visible';
+  syncPollTimer();
   routingWizard.setVisible(visible && (state.activeSection === 'audio' || state.activeSection === 'settings'));
   if (!isSplashWindow() && visible) {
     if (needsRender) render();

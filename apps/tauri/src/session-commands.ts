@@ -55,12 +55,30 @@ export function createSessionCommands(state: AppState, actions: AppActions, rend
     }, hubert ? 'pick-hubert-dependency' : 'pick-rmvpe-dependency');
   }
 
+  let cancellingDependencies = false;
   function cancelDependencies() {
-    return actions.runAction(async () => {
-      if (!state.modelDependencyStatus?.jobId) return state.snapshot;
-      state.modelDependencyStatus = await call<ModelDependencyStatus>('cancel_model_dependency_install', { jobId: state.modelDependencyStatus.jobId });
-      return state.snapshot;
-    }, 'cancel-model-dependencies');
+    const jobId = state.modelDependencyStatus?.jobId;
+    if (!jobId || cancellingDependencies) return Promise.resolve();
+    // Do NOT route through actions.runAction(): installDependencies() holds
+    // state.busy = true while the download is in flight, which would silently
+    // drop a runAction()-wrapped cancel click.
+    cancellingDependencies = true;
+    return call<ModelDependencyStatus>('cancel_model_dependency_install', { jobId })
+      .then((status) => {
+        state.modelDependencyStatus = status;
+        render();
+      })
+      .catch((error) => {
+        state.localError = {
+          code: 'dependency_cancel',
+          message: error instanceof Error ? error.message : String(error),
+          recoverable: true,
+        };
+        render();
+      })
+      .finally(() => {
+        cancellingDependencies = false;
+      });
   }
 
   function unloadModel() {

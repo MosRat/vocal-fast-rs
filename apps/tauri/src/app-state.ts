@@ -50,6 +50,7 @@ export class AppState {
   modelInspection: (ModelArtifactInspection & { selectionPath: string }) | null = null;
   modelInspectionError: string | null = null;
   modelDependencyStatus: ModelDependencyStatus | null = null;
+  lastDependencyEventAt = 0;
   dependencyHubertSource: string | null = null;
   dependencyRmvpeSource: string | null = null;
   dependencyInspectionSequence = 0;

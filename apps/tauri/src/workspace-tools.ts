@@ -23,11 +23,14 @@ export function createWorkspaceTools(state: AppState, actions: AppActions, windo
       state.busy = true;
       window.clearTimeout(state.automaticSaveTimer); state.automaticSaveTimer = undefined;
       render();
-      try { return await work(); }
-      finally {
+      try {
+        return await work();
+      } catch (error) {
         // On a failed external transaction the backend may have rolled back with
         // a newer config revision. Rebase before resuming endpoint autosave.
         try { actions.acceptSnapshot(await call<Snapshot>('get_snapshot')); } catch { /* Event channel also resynchronizes. */ }
+        throw error;
+      } finally {
         state.busy = false; actions.queueAutomaticSave(); render();
       }
     },

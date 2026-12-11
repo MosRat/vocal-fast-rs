@@ -237,9 +237,6 @@ export function createAppActions(state: AppState, render: () => void, scheduleRe
   async function waitForDependency(jobId: number): Promise<ModelDependencyStatus> {
     let lastSignature = '';
     for (;;) {
-      // Backend push events update state.modelDependencyStatus immediately;
-      // check the live pushed state first and only fall back to an IPC poll
-      // every 500 ms to recover if an event was dropped.
       const pushed = state.modelDependencyStatus;
       if (pushed && pushed.jobId === jobId && !dependencyActive(pushed)) {
         return pushed;
@@ -249,13 +246,19 @@ export function createAppActions(state: AppState, render: () => void, scheduleRe
       if (latest && latest.jobId === jobId && !dependencyActive(latest)) {
         return latest;
       }
+      // Backend push events update state.modelDependencyStatus immediately;
+      // only fall back to an IPC poll when no push event arrived for >= 2.5 s.
+      if (performance.now() - state.lastDependencyEventAt < 2500) {
+        continue;
+      }
       const status = await call<ModelDependencyStatus>('get_model_dependency_status');
       if (status.jobId !== jobId) throw new Error('Dependency operation was replaced by another request');
       state.modelDependencyStatus = status;
+      state.lastDependencyEventAt = performance.now();
       const signature = `${status.phase}:${status.downloadedBytes}:${status.totalBytes ?? ''}:${status.message}`;
       if (signature !== lastSignature) {
         lastSignature = signature;
-        render();
+        scheduleRender();
       }
       if (!dependencyActive(status)) return status;
     }
@@ -264,13 +267,13 @@ export function createAppActions(state: AppState, render: () => void, scheduleRe
   async function prepareDependenciesAndLoad(path: string, allowDownload: boolean): Promise<Snapshot> {
     const started = await call<ModelDependencyStatus>('start_model_dependency_install', dependencyRequest(path, allowDownload));
     state.modelDependencyStatus = started;
+    state.lastDependencyEventAt = performance.now();
     render();
     const finished = dependencyActive(started) ? await waitForDependency(started.jobId) : started;
     if (finished.phase !== 'ready' || !finished.resolvedModelPath) {
       throw new Error(finished.error?.message ?? finished.message);
     }
     state.selectedModelPath = finished.resolvedModelPath;
-    inspectSelectedModel();
     const config = state.draftConfig ?? state.snapshot?.config ?? defaultConfig();
     const backendChanged = backendSelectionChanged(config, state.snapshot?.config ?? defaultConfig(), state.processingBackends);
     return call<Snapshot>('load_model', {

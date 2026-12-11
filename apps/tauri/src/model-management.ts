@@ -151,7 +151,7 @@ export class ModelManagement {
         if(this.status&&importActive(this.status.phase))return;
         const value=(event.target as HTMLInputElement).value;
         if(key==='provider')this.form.provider=value as ModelProvider;else this.form[key]=value;
-        if(['provider','repository','revision'].includes(key)){this.remoteRequest++;this.remote=null;this.form.modelFile='';this.form.indexFile='';}
+        if(['provider','repository','revision'].includes(key)){const hadRemote=this.remote!==null;this.remoteRequest++;this.remote=null;this.form.modelFile='';this.form.indexFile='';if(hadRemote&&key!=='provider')this.deps.changed();}
         if(key==='modelFile'){
           this.form.indexFile=value.toLowerCase().endsWith('.pth')?suggestIndex(value,this.remote?.files??[]):'';
           if(!this.form.name)this.form.name=value.split('/').pop()?.replace(/\.[^.]+$/,'')??'';

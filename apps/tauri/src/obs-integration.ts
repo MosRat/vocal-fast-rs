@@ -58,6 +58,7 @@ export class ObsIntegration {
   private feedback: string | null = null;
   private error: string | null = null;
   private loaded = false;
+  private refreshSeq = 0;
 
   constructor(deps: ObsIntegrationDeps) {
     this.deps = deps;
@@ -71,18 +72,25 @@ export class ObsIntegration {
 
   async refresh(): Promise<void> {
     if (!this.deps.native()) return;
+    const seq = ++this.refreshSeq;
+    const targetDir = this.selectedTargetDir;
     this.busy = true;
     this.error = null;
     this.deps.changed();
     try {
-      this.status = await this.deps.invoke<ObsPluginStatus>('obs_plugin_status', {
-        targetDir: this.selectedTargetDir,
+      const next = await this.deps.invoke<ObsPluginStatus>('obs_plugin_status', {
+        targetDir,
       });
+      if (seq !== this.refreshSeq) return;
+      this.status = next;
     } catch (err) {
+      if (seq !== this.refreshSeq) return;
       this.error = err instanceof Error ? err.message : String(err);
     } finally {
-      this.busy = false;
-      this.deps.changed();
+      if (seq === this.refreshSeq) {
+        this.busy = false;
+        this.deps.changed();
+      }
     }
   }
 
@@ -136,15 +144,20 @@ export class ObsIntegration {
 
   private async pickCustomDirectory(): Promise<void> {
     if (!this.deps.native() || this.busy) return;
+    this.busy = true;
+    this.deps.changed();
+    let picked: string | null = null;
     try {
-      const picked = await this.deps.invoke<string | null>('obs_pick_directory');
-      if (picked) {
-        this.selectedTargetDir = picked;
-        await this.refresh();
-      }
+      picked = await this.deps.invoke<string | null>('obs_pick_directory');
     } catch (err) {
       this.error = err instanceof Error ? err.message : String(err);
+    } finally {
+      this.busy = false;
       this.deps.changed();
+    }
+    if (picked) {
+      this.selectedTargetDir = picked;
+      await this.refresh();
     }
   }
 

@@ -182,14 +182,17 @@ pub fn bundle_rvc_cache(
             write_u64(&mut out, t.offset)?;
             write_u64(&mut out, t.len)?;
         }
+        let mut written = CACHE_HEADER_BYTES + metadata.len() as u64 + directory_len;
         for (t, (source, offset, len)) in directory.tensors.iter().zip(sources) {
-            let position = out.stream_position()?;
-            pad_to(&mut out, t.offset - position)?;
+            let pad = t.offset - written;
+            pad_to(&mut out, pad)?;
+            written += pad;
             if source == synth {
                 stream_range_from(&mut input, offset, len, &mut out)?;
             } else {
                 stream_range(&source, offset, len, &mut out)?;
             }
+            written += len;
         }
         out.flush()?;
         out.get_ref().sync_all()?;
@@ -255,13 +258,14 @@ pub fn materialize_acoustic_sources(
         if !valid() {
             let temp = temporary(&path);
             let result = (|| -> Result<(), ModelError> {
-                let mut out = io::BufWriter::new(
+                let mut out = io::BufWriter::with_capacity(
+                    256 * 1024,
                     fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
                         .open(&temp)?,
                 );
-                stream_range(&model, entry.offset, entry.len, &mut out)?;
+                stream_range_from(&mut input, entry.offset, entry.len, &mut out)?;
                 out.flush()?;
                 out.get_ref().sync_all()?;
                 drop(out);
@@ -270,9 +274,6 @@ pub fn materialize_acoustic_sources(
                 let nested =
                     read_directory(&mut source, 0, entry.len, &ModelLoadConfig::default())?;
                 crate::inspection::validate_acoustic_directory(&nested, Some(kind))?;
-                if path.exists() {
-                    fs::remove_file(&path)?;
-                }
                 fs::rename(&temp, &path)?;
                 Ok(())
             })();

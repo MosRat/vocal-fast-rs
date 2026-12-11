@@ -759,18 +759,18 @@ fn decode_initializer(tensor: &mut TensorProto) -> Result<Tensor, ModelError> {
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect()
-    } else if dtype == TensorDType::I32 || dtype == TensorDType::U8 {
-        tensor
-            .int32_data
-            .iter()
-            .flat_map(|v| {
-                if dtype == TensorDType::U8 {
-                    vec![*v as u8]
-                } else {
-                    v.to_le_bytes().to_vec()
-                }
-            })
-            .collect()
+    } else if dtype == TensorDType::U8 {
+        let mut out = Vec::with_capacity(tensor.int32_data.len());
+        for &v in &tensor.int32_data {
+            out.push(v as u8);
+        }
+        out
+    } else if dtype == TensorDType::I32 {
+        let mut out = Vec::with_capacity(tensor.int32_data.len() * 4);
+        for &v in &tensor.int32_data {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
     } else if dtype == TensorDType::I64 {
         tensor
             .int64_data

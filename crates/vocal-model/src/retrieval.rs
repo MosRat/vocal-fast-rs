@@ -80,10 +80,7 @@ impl RetrievalIndex {
             return Err(bad("expected a byte tensor for aux.retrieval.faiss"));
         }
         reader.seek(SeekFrom::Start(entry.offset))?;
-        let mut raw = vec![0_u8; entry.len as usize];
-        reader.read_exact(&mut raw)?;
-        let index = Self::from_faiss(&raw)?;
-        drop(raw);
+        let index = Self::from_faiss_reader(&mut reader, entry.len as usize)?;
         if index.dimensions != directory.manifest.feature_dims() {
             return Err(bad("index feature width does not match the voice model"));
         }
@@ -94,7 +91,18 @@ impl RetrievalIndex {
     /// Flat-L2 coarse quantizer and in-memory ArrayInvertedLists. Reject all
     /// transforms, PQ, external files and non-contiguous user IDs explicitly.
     pub fn from_faiss(bytes: &[u8]) -> Result<Self, ModelError> {
-        let mut r = Reader { bytes, position: 0 };
+        let mut cursor = std::io::Cursor::new(bytes);
+        Self::from_faiss_reader(&mut cursor, bytes.len())
+    }
+
+    /// Stream-parse a FAISS Flat/IVFFlat index directly from a reader of known
+    /// byte length `len`, avoiding a second full-index raw byte allocation.
+    pub fn from_faiss_reader<R: Read>(reader: &mut R, len: usize) -> Result<Self, ModelError> {
+        let mut r = Reader {
+            reader,
+            remaining: len,
+            total_len: len,
+        };
         let kind = r.tag()?;
         let (dimensions, count) = r.header()?;
         let result = match &kind {
@@ -117,7 +125,7 @@ impl RetrievalIndex {
             b"IwFl" => {
                 let nlist = r.usize()?;
                 let nprobe = r.usize()?;
-                if nlist == 0 || nprobe == 0 || nprobe > nlist || nlist > bytes.len() / 8 {
+                if nlist == 0 || nprobe == 0 || nprobe > nlist || nlist > r.total_len / 8 {
                     return Err(bad("invalid IVF list/probe count"));
                 }
                 if r.tag()? != *b"IxF2" {
@@ -134,7 +142,7 @@ impl RetrievalIndex {
                     true,
                 )?;
                 // Direct maps are load-time lookup accelerators, not search data.
-                let map_kind = r.take(1)?[0];
+                let map_kind = r.byte()?;
                 let map_len = r.usize()?;
                 if map_kind > 2
                     || (map_kind == 0 && map_len != 0)
@@ -231,44 +239,61 @@ fn bad(message: &str) -> ModelError {
     ModelError::UnsupportedModel(format!("RVC retrieval index: {message}"))
 }
 
-struct Reader<'a> {
-    bytes: &'a [u8],
-    position: usize,
+struct Reader<'a, R: Read> {
+    reader: &'a mut R,
+    remaining: usize,
+    total_len: usize,
 }
-impl<'a> Reader<'a> {
+impl<R: Read> Reader<'_, R> {
     fn remaining(&self) -> usize {
-        self.bytes.len() - self.position
+        self.remaining
     }
-    fn take(&mut self, count: usize) -> Result<&'a [u8], ModelError> {
-        let end = self
-            .position
-            .checked_add(count)
-            .filter(|&n| n <= self.bytes.len())
-            .ok_or_else(|| bad("truncated index"))?;
-        let result = &self.bytes[self.position..end];
-        self.position = end;
-        Ok(result)
+    fn read_exact_bounded(&mut self, buf: &mut [u8]) -> Result<(), ModelError> {
+        if buf.len() > self.remaining {
+            return Err(bad("truncated index"));
+        }
+        self.reader
+            .read_exact(buf)
+            .map_err(|_| bad("truncated index"))?;
+        self.remaining -= buf.len();
+        Ok(())
+    }
+    fn byte(&mut self) -> Result<u8, ModelError> {
+        let mut buf = [0_u8; 1];
+        self.read_exact_bounded(&mut buf)?;
+        Ok(buf[0])
     }
     fn tag(&mut self) -> Result<[u8; 4], ModelError> {
-        Ok(self.take(4)?.try_into().unwrap())
+        let mut buf = [0_u8; 4];
+        self.read_exact_bounded(&mut buf)?;
+        Ok(buf)
     }
     fn usize(&mut self) -> Result<usize, ModelError> {
-        usize::try_from(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-            .map_err(|_| bad("size overflow"))
+        let mut buf = [0_u8; 8];
+        self.read_exact_bounded(&mut buf)?;
+        usize::try_from(u64::from_le_bytes(buf)).map_err(|_| bad("size overflow"))
     }
     fn skip_elements(&mut self, count: usize, size: usize) -> Result<(), ModelError> {
-        self.take(
-            count
-                .checked_mul(size)
-                .ok_or_else(|| bad("size overflow"))?,
-        )?;
+        let mut to_skip = count
+            .checked_mul(size)
+            .ok_or_else(|| bad("size overflow"))?;
+        if to_skip > self.remaining {
+            return Err(bad("truncated index"));
+        }
+        let mut scratch = [0_u8; 4096];
+        while to_skip > 0 {
+            let chunk = to_skip.min(scratch.len());
+            self.read_exact_bounded(&mut scratch[..chunk])?;
+            to_skip -= chunk;
+        }
         Ok(())
     }
     fn header(&mut self) -> Result<(usize, usize), ModelError> {
         let d = i32::from_le_bytes(self.tag()?);
         let count = self.usize()?;
-        self.take(16)?; // legacy dummy fields
-        let trained = self.take(1)?[0];
+        let mut dummy = [0_u8; 16];
+        self.read_exact_bounded(&mut dummy)?; // legacy dummy fields
+        let trained = self.byte()?;
         let metric = i32::from_le_bytes(self.tag()?);
         if !(1..=4096).contains(&d)
             || count == 0
@@ -297,18 +322,26 @@ impl<'a> Reader<'a> {
         if length_prefix && self.usize()? != count {
             return Err(bad("float vector length mismatch"));
         }
-        let bytes = self.take(
-            count
-                .checked_mul(4)
-                .ok_or_else(|| bad("float shape overflow"))?,
-        )?;
+        let mut remaining_bytes = count
+            .checked_mul(4)
+            .ok_or_else(|| bad("float shape overflow"))?;
+        if remaining_bytes > self.remaining {
+            return Err(bad("truncated index"));
+        }
         dst.reserve(count);
-        for chunk in bytes.as_chunks::<4>().0 {
-            let value = f32::from_le_bytes(*chunk);
-            if !value.is_finite() {
-                return Err(bad("non-finite vector"));
+        // Stream in 16 KiB aligned chunks (4096 f32s) directly into `dst`.
+        let mut buf = [0_u8; 16 * 1024];
+        while remaining_bytes > 0 {
+            let chunk_bytes = remaining_bytes.min(buf.len());
+            self.read_exact_bounded(&mut buf[..chunk_bytes])?;
+            for chunk in buf[..chunk_bytes].as_chunks::<4>().0 {
+                let value = f32::from_le_bytes(*chunk);
+                if !value.is_finite() {
+                    return Err(bad("non-finite vector"));
+                }
+                dst.push(value);
             }
-            dst.push(value);
+            remaining_bytes -= chunk_bytes;
         }
         Ok(())
     }

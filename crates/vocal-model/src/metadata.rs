@@ -196,19 +196,24 @@ pub fn edit_model_metadata(
         std::process::id(),
         TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut output = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp)?;
+    let mut output = std::io::BufWriter::with_capacity(
+        256 * 1024,
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)?,
+    );
     let result = (|| -> Result<(), ModelError> {
         output.write_all(&hdr)?;
         output.write_all(&bytes)?;
         output.write_all(&directory)?;
-        let position = output.stream_position()?;
+        let position = (hdr.len() + bytes.len() + directory.len()) as u64;
         output.write_all(&vec![0; (new_data - position) as usize])?;
         input.seek(SeekFrom::Start(old_data))?;
-        std::io::copy(&mut input, &mut output)?;
-        output.sync_all()?;
+        let mut buffered_input = std::io::BufReader::with_capacity(256 * 1024, &mut input);
+        std::io::copy(&mut buffered_input, &mut output)?;
+        output.flush()?;
+        output.get_ref().sync_all()?;
         drop(output);
         inspect_model_artifact(&temp)?;
         let mut current = File::open(&path)?;

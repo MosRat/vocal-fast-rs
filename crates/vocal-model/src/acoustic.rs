@@ -173,8 +173,10 @@ impl ModelPackage {
                 )));
             }
         }
+        let available: std::collections::HashSet<&str> =
+            self.tensors.iter().map(|t| t.name.as_str()).collect();
         for name in mapped {
-            if self.tensor(name).is_none() {
+            if !available.contains(name) {
                 return Err(ModelError::InvalidCache(format!(
                     "acoustic mapping misses tensor {name}"
                 )));

@@ -591,36 +591,136 @@ pub fn write_cache_with_config(
             .checked_add(tensor.data.len() as u64)
             .ok_or_else(|| ModelError::InvalidCache("cache size overflows".into()))?;
     }
-    let mut out = io::BufWriter::new(fs::File::create(path)?);
-    out.write_all(CACHE_MAGIC)?;
-    write_u32(&mut out, 0)?;
-    write_u32(&mut out, CACHE_HEADER_BYTES as u32)?;
-    write_u64(&mut out, config.len() as u64)?;
-    write_u64(&mut out, package.tensors.len() as u64)?;
-    write_u64(&mut out, directory_len)?;
-    write_u64(&mut out, data_offset)?;
-    write_u64(&mut out, 0)?;
-    write_u64(&mut out, 0)?;
-    out.write_all(&config)?;
-    for (tensor, &offset) in package.tensors.iter().zip(&offsets) {
-        write_u32(&mut out, tensor.name.len() as u32)?;
-        out.write_all(&[tensor.dtype as u8, tensor.shape.len() as u8])?;
-        write_u16(&mut out, 0)?;
-        out.write_all(tensor.name.as_bytes())?;
-        for &dim in &tensor.shape {
-            write_u64(&mut out, dim)?;
+    let path = path.as_ref();
+    let temp_id = {
+        static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    };
+    let temp = path.with_file_name(format!(
+        ".{}.tmp-{}-{temp_id}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("cache"),
+        std::process::id()
+    ));
+    let write_result = (|| -> Result<(), ModelError> {
+        let mut out = io::BufWriter::with_capacity(
+            256 * 1024,
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?,
+        );
+        out.write_all(CACHE_MAGIC)?;
+        write_u32(&mut out, 0)?;
+        write_u32(&mut out, CACHE_HEADER_BYTES as u32)?;
+        write_u64(&mut out, config.len() as u64)?;
+        write_u64(&mut out, package.tensors.len() as u64)?;
+        write_u64(&mut out, directory_len)?;
+        write_u64(&mut out, data_offset)?;
+        write_u64(&mut out, 0)?;
+        write_u64(&mut out, 0)?;
+        out.write_all(&config)?;
+        for (tensor, &offset) in package.tensors.iter().zip(&offsets) {
+            write_u32(&mut out, tensor.name.len() as u32)?;
+            out.write_all(&[tensor.dtype as u8, tensor.shape.len() as u8])?;
+            write_u16(&mut out, 0)?;
+            out.write_all(tensor.name.as_bytes())?;
+            for &dim in &tensor.shape {
+                write_u64(&mut out, dim)?;
+            }
+            write_u64(&mut out, offset)?;
+            write_u64(&mut out, tensor.data.len() as u64)?;
         }
-        write_u64(&mut out, offset)?;
-        write_u64(&mut out, tensor.data.len() as u64)?;
+        pad_to(&mut out, data_offset - directory_offset - directory_len)?;
+        let mut written = data_offset;
+        for (tensor, &offset) in package.tensors.iter().zip(&offsets) {
+            let pad = offset - written;
+            pad_to(&mut out, pad)?;
+            written += pad;
+            out.write_all(&tensor.data)?;
+            written += tensor.data.len() as u64;
+        }
+        out.flush()?;
+        out.get_ref().sync_all()?;
+        drop(out);
+        fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    pad_to(&mut out, data_offset - directory_offset - directory_len)?;
-    for (tensor, &offset) in package.tensors.iter().zip(&offsets) {
-        let current = out.stream_position()?;
-        pad_to(&mut out, offset - current)?;
-        out.write_all(&tensor.data)?;
-    }
-    out.flush()?;
-    Ok(())
+    write_result
+}
+
+#[derive(Clone, Debug)]
+pub struct CacheTensorSummary {
+    pub name: String,
+    pub dtype: TensorDType,
+    pub shape: Vec<u64>,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct CacheDirectorySummary {
+    pub manifest: RvcModelManifest,
+    pub metadata: Value,
+    pub tensors: Vec<CacheTensorSummary>,
+}
+
+/// Read only the VFRM header, metadata, and binary tensor directory without
+/// reading or allocating any tensor payload bytes.
+pub fn read_cache_directory_summary(
+    path: impl AsRef<Path>,
+) -> Result<CacheDirectorySummary, ModelError> {
+    let path = resolve_model_path(path)?;
+    let file = fs::File::open(&path)?;
+    let len = file.metadata()?.len();
+    let mut reader = io::BufReader::new(file);
+    let directory = inspection::read_directory(&mut reader, 0, len, &ModelLoadConfig::default())?;
+    Ok(CacheDirectorySummary {
+        manifest: directory.manifest,
+        metadata: directory.metadata,
+        tensors: directory
+            .tensors
+            .into_iter()
+            .map(|t| CacheTensorSummary {
+                name: t.name,
+                dtype: t.dtype,
+                shape: t.shape,
+                bytes: t.len,
+            })
+            .collect(),
+    })
+}
+
+/// Validate an acoustic VFRM file's schema and tensor directory without reading
+/// any tensor payload bytes.
+pub fn validate_acoustic_file(
+    path: impl AsRef<Path>,
+    expected: Option<AcousticKind>,
+) -> Result<(AcousticConfig, CacheDirectorySummary), ModelError> {
+    let path = resolve_model_path(path)?;
+    let file = fs::File::open(&path)?;
+    let len = file.metadata()?.len();
+    let mut reader = io::BufReader::new(file);
+    let directory = inspection::read_directory(&mut reader, 0, len, &ModelLoadConfig::default())?;
+    let config = inspection::validate_acoustic_directory(&directory, expected)?;
+    Ok((
+        config,
+        CacheDirectorySummary {
+            manifest: directory.manifest,
+            metadata: directory.metadata,
+            tensors: directory
+                .tensors
+                .into_iter()
+                .map(|t| CacheTensorSummary {
+                    name: t.name,
+                    dtype: t.dtype,
+                    shape: t.shape,
+                    bytes: t.len,
+                })
+                .collect(),
+        },
+    ))
 }
 
 pub fn load_cache(path: impl AsRef<Path>) -> Result<ModelPackage, ModelError> {

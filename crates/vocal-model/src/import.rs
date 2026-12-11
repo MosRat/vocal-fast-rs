@@ -57,7 +57,10 @@ pub fn load_rvc_pth_auto(
         architecture: format!("rvc-{version}{}", if f0 { "" } else { "-nono" }),
         version: version.into(),
         sample_rate,
-        model_file: path.file_name().unwrap().to_string_lossy().into(),
+        model_file: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "imported.pth".into()),
         index_file: None,
         source: source.into(),
         notes: None,

@@ -222,7 +222,11 @@ pub(crate) fn list_cached_with_client(
         }) {
             let temp = cache_path.with_extension(format!("tmp-{}", std::process::id()));
             if fs::write(&temp, bytes).is_ok() {
-                let _ = fs::rename(temp, cache_path);
+                if fs::rename(&temp, cache_path).is_err() {
+                    let _ = fs::remove_file(&temp);
+                }
+            } else {
+                let _ = fs::remove_file(&temp);
             }
         }
     }
@@ -247,9 +251,16 @@ fn public_collection_catalog(
             "Published catalog is unavailable",
         ));
     }
-    let value: Value = response
-        .json()
-        .map_err(|e| LibraryError::new("catalog", e.to_string()))?;
+    let mut body = Vec::new();
+    std::io::Read::take(response, 8 * 1024 * 1024 + 1).read_to_end(&mut body)?;
+    if body.len() > 8 * 1024 * 1024 {
+        return Err(LibraryError::new(
+            "catalog",
+            "Published catalog exceeds 8 MiB limit",
+        ));
+    }
+    let value: Value =
+        serde_json::from_slice(&body).map_err(|e| LibraryError::new("catalog", e.to_string()))?;
     if value.get("schema").and_then(Value::as_str) != Some("vocal-vfrm-collection-v2") {
         return Err(LibraryError::new(
             "catalog",

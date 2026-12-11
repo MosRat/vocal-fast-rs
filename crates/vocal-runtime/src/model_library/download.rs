@@ -79,7 +79,7 @@ fn download_at(
         )
     })?;
     if output.exists() {
-        if verify(&output, entry, cancel).is_ok() {
+        if verify(&output, entry, cancel, None).is_ok() {
             progress(fs::metadata(&output)?.len(), entry.size_bytes);
             return Ok(output);
         }
@@ -160,7 +160,10 @@ fn download_at(
             .truncate(!resumed)
             .open(&part)?;
         let mut downloaded = start;
-        let mut chunk = [0; 128 * 1024];
+        let mut chunk = vec![0_u8; 128 * 1024];
+        // Hash on the fly for fresh (non-resumed) transfers so we skip re-reading
+        // ~378 MB back from disk during SHA-256 verification.
+        let mut stream_hasher = (!resumed).then(Sha256::new);
         let mut last_progress = Instant::now();
         let mut failed = false;
         progress(downloaded, total);
@@ -179,10 +182,15 @@ fn download_at(
             }
             downloaded += n as u64;
             if downloaded > MAX_DOWNLOAD || total.is_some_and(|t| downloaded > t) {
+                drop(output_file);
+                let _ = fs::remove_file(&part);
                 return Err(LibraryError::new(
                     "size",
                     "Download exceeded its declared size",
                 ));
+            }
+            if let Some(hasher) = &mut stream_hasher {
+                hasher.update(&chunk[..n]);
             }
             output_file.write_all(&chunk[..n])?;
             if last_progress.elapsed().as_millis() >= 200 {
@@ -191,40 +199,53 @@ fn download_at(
             }
         }
         output_file.sync_all()?;
+        drop(output_file);
         progress(downloaded, total);
         if !failed {
-            last_error = None;
-            break;
+            let precomputed = stream_hasher.map(|h| format!("{:x}", h.finalize()));
+            verify(&part, entry, cancel, precomputed.as_deref())?;
+            fs::rename(&part, &output)?;
+            return Ok(output);
         }
     }
     if let Some(error) = last_error {
         return Err(error);
     }
-    verify(&part, entry, cancel)?;
+    verify(&part, entry, cancel, None)?;
     fs::rename(&part, &output)?;
     Ok(output)
 }
 
-fn verify(path: &Path, entry: &RemoteFile, cancel: &AtomicBool) -> LibraryResult<()> {
+fn verify(
+    path: &Path,
+    entry: &RemoteFile,
+    cancel: &AtomicBool,
+    precomputed_sha256: Option<&str>,
+) -> LibraryResult<()> {
     let size = fs::metadata(path)?.len();
     if size == 0 || size > MAX_DOWNLOAD || entry.size_bytes.is_some_and(|n| n != size) {
+        let _ = fs::remove_file(path);
         return Err(LibraryError::new(
             "size",
             "Downloaded size does not match repository metadata",
         ));
     }
-    let mut input = File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut bytes = [0; 128 * 1024];
-    loop {
-        check_cancel(cancel)?;
-        let n = input.read(&mut bytes)?;
-        if n == 0 {
-            break;
+    let actual = if let Some(hash) = precomputed_sha256 {
+        hash.to_owned()
+    } else {
+        let mut input = File::open(path)?;
+        let mut hash = Sha256::new();
+        let mut bytes = vec![0_u8; 128 * 1024];
+        loop {
+            check_cancel(cancel)?;
+            let n = input.read(&mut bytes)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&bytes[..n]);
         }
-        hash.update(&bytes[..n]);
-    }
-    let actual = format!("{:x}", hash.finalize());
+        format!("{:x}", hash.finalize())
+    };
     if entry
         .sha256
         .as_ref()

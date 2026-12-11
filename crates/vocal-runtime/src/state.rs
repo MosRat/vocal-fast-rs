@@ -314,7 +314,7 @@ impl RuntimeContext {
     }
 
     pub fn config(&self) -> RuntimeResult<RuntimeConfig> {
-        self.request(|state| Ok(state.config.clone()))
+        Ok(self.snapshot()?.config)
     }
 
     pub fn snapshot(&self) -> RuntimeResult<RuntimeSnapshot> {
@@ -331,7 +331,7 @@ impl RuntimeContext {
     }
 
     pub fn persisted_model_path(&self) -> RuntimeResult<Option<String>> {
-        self.request(|state| Ok(state.config.model_path.clone()))
+        Ok(self.snapshot()?.config.model_path)
     }
 
     pub fn scan_model_directory(&self, root: impl Into<String>) -> RuntimeResult<ModelCatalog> {

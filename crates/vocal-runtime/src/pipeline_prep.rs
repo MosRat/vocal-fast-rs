@@ -736,14 +736,26 @@ fn relocate_artifacts(
 
 #[cfg(any(test, feature = "tensorrt-rtx"))]
 fn atomic_json_write<T: serde::Serialize>(path: &Path, value: &T) -> RuntimeResult<()> {
+    static NEXT_JSON_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let bytes = serde_json::to_vec_pretty(value)?;
-    let temp = path.with_extension("json.tmp");
-    let mut file = fs::File::create(&temp).map_err(|error| io_at(&temp, error))?;
-    file.write_all(&bytes)
-        .map_err(|error| io_at(&temp, error))?;
-    file.sync_all().map_err(|error| io_at(&temp, error))?;
-    fs::rename(&temp, path).map_err(|error| io_at(path, error))?;
-    Ok(())
+    let temp = path.with_extension(format!(
+        "json.tmp-{}-{}",
+        std::process::id(),
+        NEXT_JSON_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let result = (|| -> RuntimeResult<()> {
+        let mut file = fs::File::create(&temp).map_err(|error| io_at(&temp, error))?;
+        file.write_all(&bytes)
+            .map_err(|error| io_at(&temp, error))?;
+        file.sync_all().map_err(|error| io_at(&temp, error))?;
+        drop(file);
+        fs::rename(&temp, path).map_err(|error| io_at(path, error))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 #[cfg(test)]

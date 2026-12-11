@@ -435,6 +435,7 @@ impl ConfigStore {
             file.write_all(&bytes)
                 .map_err(|error| io_at(&temp, error))?;
             file.sync_all().map_err(|error| io_at(&temp, error))?;
+            drop(file);
             replace_file(&temp, &self.path).map_err(|error| io_at(&self.path, error))?;
             sync_parent(self.path.parent())
         })();

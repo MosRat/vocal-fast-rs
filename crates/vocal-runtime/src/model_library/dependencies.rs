@@ -196,6 +196,7 @@ impl DependencyManager {
                         &request,
                         &cancel,
                         &mut |phase, message, h, r, downloaded, total| {
+                            check_cancel(&cancel)?;
                             service.update(job_id, |state| {
                                 state.phase = phase;
                                 state.message = message;
@@ -214,6 +215,7 @@ impl DependencyManager {
                         "Model dependency preparation failed unexpectedly",
                     ))
                 });
+                crate::memory::collect_idle();
                 service.update(job_id, |state| match result {
                     Ok((resolved, h, r)) => {
                         state.phase = DependencyPhase::Ready;
@@ -458,13 +460,21 @@ fn execute(
     let output = bound_model_path(&model, &(hs.clone(), rs.clone()), &root)
         .ok_or_else(|| LibraryError::new("cache", "Could not create a stable bound model path"))?;
     if !valid_complete(&output) {
-        if output.exists() {
-            fs::remove_file(&output)?;
+        static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temp = output.with_extension(format!(
+            "tmp-{}-{}.vfrm",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let write_result = (|| -> LibraryResult<()> {
+            vocal_model::bundle_rvc_cache(&model, &h, &r, &temp)?;
+            fs::rename(&temp, &output)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temp);
         }
-        let temp = output.with_extension(format!("tmp-{}.vfrm", std::process::id()));
-        let _ = fs::remove_file(&temp);
-        vocal_model::bundle_rvc_cache(&model, &h, &r, &temp)?;
-        fs::rename(temp, &output)?;
+        write_result?;
     }
     Ok((output, hs, rs))
 }
@@ -510,18 +520,27 @@ fn download_shared(
         validate_rmvpe(output.clone()).is_ok()
     };
     if !existing_valid {
-        if output.exists() {
-            fs::remove_file(&output)?;
+        static NEXT_SHARED_TEMP: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let temp = output.with_extension(format!(
+            "tmp-{}-{}.vfrm",
+            std::process::id(),
+            NEXT_SHARED_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let publish_result = (|| -> LibraryResult<()> {
+            // Prefer hard-linking to avoid duplicating ~740 MB on the same volume,
+            // falling back to copy + write-handle sync across volumes.
+            if fs::hard_link(&downloaded, &temp).is_err() {
+                fs::copy(&downloaded, &temp)?;
+                fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
+            }
+            fs::rename(&temp, &output)?;
+            Ok(())
+        })();
+        if publish_result.is_err() {
+            let _ = fs::remove_file(&temp);
         }
-        let temp = output.with_extension(format!("tmp-{}.vfrm", std::process::id()));
-        let _ = fs::remove_file(&temp);
-        // Prefer hard-linking to avoid duplicating ~740 MB on the same volume,
-        // falling back to copy + write-handle sync across volumes.
-        if fs::hard_link(&downloaded, &temp).is_err() {
-            fs::copy(&downloaded, &temp)?;
-            fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
-        }
-        fs::rename(temp, &output)?;
+        publish_result?;
     }
     if kind == "hubert" {
         validate_hubert(output.clone())?;

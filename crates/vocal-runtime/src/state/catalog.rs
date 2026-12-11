@@ -186,8 +186,15 @@ pub(super) fn scan_model_directory_impl(root_input: String) -> RuntimeResult<Mod
     entries.sort_by(|left, right| {
         left.model
             .display_name
-            .to_ascii_lowercase()
-            .cmp(&right.model.display_name.to_ascii_lowercase())
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .cmp(
+                right
+                    .model
+                    .display_name
+                    .bytes()
+                    .map(|b| b.to_ascii_lowercase()),
+            )
             .then_with(|| {
                 right
                     .components

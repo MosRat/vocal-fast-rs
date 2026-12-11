@@ -164,9 +164,18 @@ pub fn refresh_processing_backends() -> ProcessingBackendCatalog {
     probed
 }
 
-/// Targeted preparation probe: no D3D12/DirectML devices are created when only
-/// checking a TensorRT plan cache. Full discovery remains available for the UI.
+/// Targeted preparation probe: reuses the process-wide backend catalog cache
+/// when already populated, otherwise probes TensorRT without touching DirectML.
 pub fn detect_tensor_rt_backend() -> BackendAvailability {
+    if let Ok(guard) = backend_catalog_cache().read()
+        && let Some(catalog) = guard.as_ref()
+        && let Some(entry) = catalog
+            .backends
+            .iter()
+            .find(|entry| entry.backend == RuntimeBackend::TensorRtRtx)
+    {
+        return entry.clone();
+    }
     tensor_rt_catalog()
         .backends
         .into_iter()

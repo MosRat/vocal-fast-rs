@@ -15,9 +15,11 @@ configuration files default to:
 }
 ```
 
-Zero threads chooses `min(available logical processors, 6)`, with a minimum of
-one. This bounds the persistent intra-operator pool and avoids automatically
-taking every logical processor. Manual counts 1–256 are accepted. The scheduler
+Zero threads selects a pool per pipeline. With up to 12 available logical
+processors the pool uses at most six threads. Above 12 it uses the available
+count minus six, capped at 12. This is a per-pipeline limit. Multiple sessions
+can collectively request more threads than the host has logical processors.
+Manual counts 1–256 are accepted. The scheduler
 can prefer Windows performance cores; absent topology falls back to OS policy.
 Spin wait is bounded to 1000 µs and defaults to sleep. Profiling adds per-node
 clock reads and logs the ten slowest operators per inference chunk. FP32,

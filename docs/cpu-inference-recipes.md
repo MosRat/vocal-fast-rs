@@ -22,7 +22,8 @@ dense/token-major FP32 图为控制，重新测试此前的量化组合。
 
 共同设置：固定 shape、NHWC/channels-last、静态权重一次打包、primitive/scratch 复用、
 AVX2/FMA、Conv/ReLU 和 residual/Leaky 融合、dense attention 直接输出 token-major。
-默认最多 6 个算子线程、spin=0、由 OS 调度；线程策略仍通过 Rust 配置传入。
+可用逻辑处理器不超过 12 个时，自动模式最多使用 6 个算子线程。超过 12 个时，
+每条流水线使用逻辑处理器数减 6，最多 12 个线程。默认 spin=0，由 OS 调度。
 本机实现的浮点计算路径为 FP32，低精度加速使用真实 VNNI W8A8。
 CPU 配方需要按算子与硬件选择，当前不采用 TensorRT 的 FP16 配方。
 

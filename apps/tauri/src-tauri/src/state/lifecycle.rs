@@ -63,6 +63,10 @@ impl AppState {
     /// is shared by the tray Quit action and native close handling so every
     /// exit path releases the audio worker before the process terminates.
     pub fn shutdown(&self) -> GuiResult<UiSnapshot> {
+        // A preparer owns command_lock while it waits for other processes
+        // and compiles plans. Signal it before waiting on that same lock.
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::Release);
         let _operation = self.operation()?;
         self.set_boot_phase(BootPhase::ShuttingDown, None)?;
         let session = {

@@ -404,3 +404,25 @@ fn snapshots_skip_only_the_original_requesting_channel() {
         ]
     );
 }
+
+#[test]
+fn shutdown_signals_preparation_before_waiting_for_the_command_lock() {
+    use std::time::{Duration, Instant};
+    let state = AppState::new(GuiConfig::default());
+    let busy = state.command_lock.lock().unwrap();
+    let closing = state.clone();
+    let task = std::thread::spawn(move || closing.shutdown());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !state
+        .shutting_down
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "shutdown blocked behind preparation"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(busy);
+    task.join().unwrap().unwrap();
+}

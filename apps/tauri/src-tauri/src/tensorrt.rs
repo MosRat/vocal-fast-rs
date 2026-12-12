@@ -7,7 +7,9 @@
 use std::path::PathBuf;
 
 use serde::Deserialize;
-use vocal_runtime::{PipelinePrepStage, PrepareTensorRtOptions, prepare_tensorrt_pipeline};
+use vocal_runtime::{
+    PipelinePrepStage, PrepareTensorRtOptions, prepare_tensorrt_pipeline_cancellable,
+};
 
 use crate::error::GuiResult;
 use crate::preparation::{PreparationOperation, PreparationPhase};
@@ -29,6 +31,7 @@ pub fn prepare(
     config: &vocal_runtime::RuntimeConfig,
     request: PrepareTensorRtRequest,
     progress: &PreparationOperation,
+    cancelled: &dyn Fn() -> bool,
 ) -> GuiResult<PreparedTensorRt> {
     let options = PrepareTensorRtOptions {
         model_path: request.model_path.map(PathBuf::from),
@@ -36,7 +39,7 @@ pub fn prepare(
         rmvpe_source: request.rmvpe_source.map(PathBuf::from),
         cache_directory: request.cache_directory.map(PathBuf::from),
     };
-    prepare_tensorrt_pipeline(config, options, |event| {
+    prepare_tensorrt_pipeline_cancellable(config, options, cancelled, |event| {
         if event.cache_hit {
             progress.cache_hit(true);
         }
@@ -96,6 +99,7 @@ mod tests {
                     cache_directory: Some(cache.clone()),
                 },
                 &operation,
+                &|| false,
             )
             .unwrap();
             let row = serde_json::json!({"run":name,"elapsed_ms":start.elapsed().as_secs_f64()*1000.,"cache_hit":ready.cache_hit,"path":ready.artifacts_path});

@@ -104,7 +104,11 @@ impl AppState {
             elapsed_ms: 0,
         })?;
         let started = Instant::now();
-        crate::tensorrt::prepare(config, request, progress).map_err(|error| {
+        crate::tensorrt::prepare(config, request, progress, &|| {
+            self.shutting_down
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
+        .map_err(|error| {
             let error = GuiError::idle_candidate(error);
             self.pipeline_failed(&error, started);
             progress.report(PreparationPhase::Failed, error.to_string());

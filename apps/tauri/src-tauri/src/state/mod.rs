@@ -5,7 +5,7 @@ use crate::events::{BackendEvent, ErrorReport, EventSink};
 use crate::preparation::PreparationTracker;
 use crate::snapshot::TensorRtPipelineStatus;
 use crate::startup::StartupTracker;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 use vocal_runtime::RuntimeContext;
 use vocal_types::LifecycleState;
 
@@ -38,6 +38,7 @@ struct PendingModelRestore {
 pub struct AppState {
     inner: Arc<Mutex<RuntimeState>>,
     command_lock: Arc<Mutex<()>>,
+    shutting_down: Arc<AtomicBool>,
     reply_to: Option<u64>,
     pub events: Arc<EventSink>,
     preparation: Arc<PreparationTracker>,
@@ -73,6 +74,7 @@ impl AppState {
             })),
             reply_to: None,
             command_lock: Arc::new(Mutex::new(())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             events,
             preparation,
             startup,

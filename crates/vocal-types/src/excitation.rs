@@ -52,6 +52,24 @@ impl Generator {
     }
 }
 
+/// Pack a planar tensor for a compact graph binding. Full-window and
+/// diagnostic runs borrow the original tensor without copying it.
+pub fn packed_tail<'a>(
+    input: &'a [f32],
+    width: usize,
+    skip: usize,
+    scratch: &'a mut Vec<f32>,
+) -> &'a [f32] {
+    if skip == 0 {
+        return input;
+    }
+    scratch.clear();
+    for row in input.chunks_exact(width) {
+        scratch.extend_from_slice(&row[skip..]);
+    }
+    scratch
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

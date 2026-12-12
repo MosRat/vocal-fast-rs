@@ -10,6 +10,7 @@ struct Context {
     plan: Arc<dyn Fft<f32>>,
     window: Vec<f32>,
     buffer: Vec<Complex32>,
+    twiddles: Vec<Complex32>,
     scratch: Vec<Complex32>,
 }
 
@@ -18,7 +19,7 @@ extern "C" fn vocal_cpu_fft_create() -> *mut c_void {
     catch_unwind(|| {
         static PLAN: OnceLock<Arc<dyn Fft<f32>>> = OnceLock::new();
         let plan = PLAN
-            .get_or_init(|| FftPlanner::new().plan_fft_forward(1024))
+            .get_or_init(|| FftPlanner::new().plan_fft_forward(512))
             .clone();
         let context = Context {
             scratch: vec![Complex32::default(); plan.get_inplace_scratch_len()],
@@ -26,7 +27,13 @@ extern "C" fn vocal_cpu_fft_create() -> *mut c_void {
             window: (0..1024)
                 .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / 1024.).cos())
                 .collect(),
-            buffer: vec![Complex32::default(); 1024],
+            buffer: vec![Complex32::default(); 512],
+            twiddles: (0..=512)
+                .map(|k| {
+                    let phase = -std::f64::consts::TAU * k as f64 / 1024.;
+                    Complex32::new(phase.sin() as f32, -phase.cos() as f32)
+                })
+                .collect(),
         };
         Box::into_raw(Box::new(context)).cast()
     })
@@ -57,9 +64,9 @@ unsafe extern "C" fn vocal_cpu_fft_run(
         // SAFETY: Native caller retains valid allocations for this synchronous run.
         let ctx = unsafe { &mut *context.cast::<Context>() };
         let wave = unsafe { std::slice::from_raw_parts(wave, samples) };
-        let frames = samples / 160 + 1;
+        // Pack even/odd real samples in a half-size complex transform.
         for frame in begin..end {
-            for i in 0..1024 {
+            let sample = |i: usize| {
                 let position = (frame * 160 + i) as isize - 512;
                 let reflected = if position < 0 {
                     -position
@@ -68,15 +75,23 @@ unsafe extern "C" fn vocal_cpu_fft_run(
                 } else {
                     position
                 } as usize;
-                ctx.buffer[i] = Complex32::new(wave[reflected] * ctx.window[i], 0.);
+                wave[reflected] * ctx.window[i]
+            };
+            for (i, pair) in ctx.buffer.iter_mut().enumerate() {
+                *pair = Complex32::new(sample(2 * i), sample(2 * i + 1));
             }
             ctx.plan
                 .process_with_scratch(&mut ctx.buffer, &mut ctx.scratch);
-            for (bin, c) in ctx.buffer[..513].iter().enumerate() {
+            // Recover the real spectrum using conjugate symmetry. The mel
+            // matmul consumes a transposed view of contiguous frame rows.
+            for (bin, twiddle) in ctx.twiddles.iter().enumerate() {
+                let a = ctx.buffer[bin % 512];
+                let b = ctx.buffer[(512 - bin) % 512].conj();
+                let c = (a + b) + (a - b) * twiddle;
                 unsafe {
                     magnitude
-                        .add(bin * frames + frame)
-                        .write((c.re * c.re + c.im * c.im).sqrt());
+                        .add(frame * 513 + bin)
+                        .write(0.5 * c.norm_sqr().sqrt());
                 }
             }
         }

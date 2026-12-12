@@ -34,7 +34,7 @@ public:
     for (int i = 0; i < g.pool->get_num_threads(); ++i)
       contexts.push_back(std::make_unique<FftContext>());
     auto md = memory::desc({513, static_cast<int64_t>(frames)},
-                           memory::data_type::f32, memory::format_tag::ab);
+                           memory::data_type::f32, memory::format_tag::ba);
     magnitude = memory(md, g.engine);
     auxiliary_bytes = md.get_size();
     auto output = memory::desc({128, static_cast<int64_t>(frames)},

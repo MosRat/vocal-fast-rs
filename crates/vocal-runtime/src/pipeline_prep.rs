@@ -570,6 +570,16 @@ where
         .map_err(|error| io_at(lock_path, error))?;
 
     let result = (|| -> RuntimeResult<bool> {
+        // A crash between the two publication renames leaves a recoverable
+        // backup. Only this fingerprint's lock holder may touch it.
+        let backup = rollback_path(parent, output_dir);
+        if backup.exists() {
+            if output_dir.exists() {
+                retire_backup(parent, &backup)?;
+            } else {
+                fs::rename(&backup, output_dir).map_err(|e| io_at(&backup, e))?;
+            }
+        }
         // Double-checked cache hit: another process or thread may have just
         // published `output_dir` while we waited on the lock.
         if is_cached() {
@@ -602,28 +612,48 @@ where
     result
 }
 
-/// Publish `temp_dir` to `output_dir` without calling `remove_dir_all` on an
-/// active directory that another process may still be reading. Any existing
-/// `output_dir` is first moved to a `.stale-*` sibling and lazily removed.
+#[cfg(any(test, feature = "tensorrt-rtx"))]
+fn rollback_path(parent: &Path, output: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".rollback-");
+    name.push(
+        output
+            .file_name()
+            .expect("cache output is a child directory"),
+    );
+    parent.join(name)
+}
+
+#[cfg(any(test, feature = "tensorrt-rtx"))]
+fn retire_backup(parent: &Path, backup: &Path) -> RuntimeResult<()> {
+    let unique = NEXT_STAGING_ID.fetch_add(1, Ordering::Relaxed);
+    let stale = parent.join(format!(".stale-{}-{unique}", std::process::id()));
+    fs::rename(backup, stale).map_err(|e| io_at(backup, e))
+}
+
+/// Keep the previous version out of the model-wide garbage collection
+/// namespace until its replacement is committed.
 #[cfg(any(test, feature = "tensorrt-rtx"))]
 fn publish_staged_dir(parent: &Path, temp_dir: &Path, output_dir: &Path) -> RuntimeResult<()> {
-    let mut moved_old: Option<PathBuf> = None;
-    if output_dir.exists() {
-        let unique = NEXT_STAGING_ID.fetch_add(1, Ordering::Relaxed);
-        let stale = parent.join(format!(".stale-{}-{unique}", std::process::id()));
-        fs::rename(output_dir, &stale).map_err(|error| io_at(output_dir, error))?;
-        moved_old = Some(stale);
+    let backup = rollback_path(parent, output_dir);
+    let replacing = output_dir.exists();
+    if replacing {
+        fs::rename(output_dir, &backup).map_err(|e| io_at(output_dir, e))?;
     }
     if let Err(error) = fs::rename(temp_dir, output_dir) {
-        if let Some(stale) = moved_old {
-            let _ = fs::rename(&stale, output_dir);
+        if replacing && let Err(restore) = fs::rename(&backup, output_dir) {
+            return Err(io_at(
+                &backup,
+                std::io::Error::new(
+                    restore.kind(),
+                    format!("publication failed ({error}), rollback failed ({restore})"),
+                ),
+            ));
         }
         return Err(io_at(output_dir, error));
     }
-    if let Some(stale) = moved_old {
-        // Best-effort removal: if another process still holds a file inside the
-        // renamed directory on Windows, leave it for a subsequent sweep.
-        let _ = fs::remove_dir_all(&stale);
+    if replacing {
+        // Readers can hold old files open. The next owner can retry retirement.
+        let _ = retire_backup(parent, &backup);
     }
     Ok(())
 }
@@ -871,6 +901,33 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".stale-"))
             .count();
         assert_eq!(stale_left, 0);
+    }
+
+    #[test]
+    fn another_profile_cannot_sweep_a_live_rollback() {
+        let dir = TestDir::new("rollback");
+        let parent = dir.path();
+        let a = parent.join("a");
+        let b = parent.join("b");
+        fs::create_dir(&a).unwrap();
+        fs::write(a.join("old"), b"previous").unwrap();
+        let backup = rollback_path(parent, &a);
+        fs::rename(&a, &backup).unwrap();
+        build_or_reuse_locked(parent, &parent.join("b.lock"), &b, || false, |_| Ok(false)).unwrap();
+        assert!(backup.join("old").is_file());
+        // Simulate restarting A after a crash between the two renames.
+        assert!(
+            build_or_reuse_locked(
+                parent,
+                &parent.join("a.lock"),
+                &a,
+                || a.join("old").exists(),
+                |_| panic!("should recover the existing cache")
+            )
+            .unwrap()
+        );
+        assert!(publish_staged_dir(parent, &parent.join("missing"), &a).is_err());
+        assert_eq!(fs::read(a.join("old")).unwrap(), b"previous");
     }
 
     #[test]

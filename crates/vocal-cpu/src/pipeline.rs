@@ -34,6 +34,8 @@ pub struct CpuPipeline {
     random: Vec<f32>,
     noise: Vec<f32>,
     seed: u64,
+    compact_random: Vec<f32>,
+    audio_workspace: Vec<f32>,
     matcher: PitchMatcher,
     buffers: PipelineBuffers,
 }
@@ -64,6 +66,11 @@ impl CpuPipeline {
             ("synth", self.synth.memory_usage()),
         ])
     }
+    /// Return an owned output buffer for reuse by the next inference.
+    pub fn recycle_audio(&mut self, audio: Vec<f32>) {
+        self.audio_workspace = audio;
+    }
+
     pub fn has_retrieval_index(&self) -> bool {
         self.index.is_some()
     }
@@ -167,9 +174,18 @@ impl CpuPipeline {
         let pitchf = g.input("pitchf", &[1, frames], DType::F32);
         let length = g.input("p_len", &[1], DType::I32);
         let sid = g.input("sid", &[1], DType::I32);
-        let rnd = g.input("rnd", &[1, c.latent_channels as usize, frames], DType::F32);
+        let crop = config.skip_head_frames;
+        let rnd = g.input(
+            "rnd",
+            &[
+                1,
+                c.latent_channels as usize,
+                frames - crop.saturating_sub(24),
+            ],
+            DType::F32,
+        );
         let upsample = c.upsample_rates.iter().product::<u64>() as usize;
-        let noise = g.input("nsf_noise", &[1, 1, frames * upsample], DType::F32);
+        let noise = g.input("nsf_noise", &[1, 1, (frames - crop) * upsample], DType::F32);
         let audio = models::synth(
             &g,
             &synth,
@@ -220,6 +236,8 @@ impl CpuPipeline {
             index,
             random: vec![0.; frames * c.latent_channels as usize],
             noise: vec![0.; frames * upsample],
+            compact_random: Vec::new(),
+            audio_workspace: Vec::new(),
             seed: 0x1234_5678_9abc_def0,
             matcher: PitchMatcher::default(),
             buffers: PipelineBuffers {
@@ -245,8 +263,24 @@ impl CpuPipeline {
         let started = Instant::now();
         let mut random = std::mem::take(&mut self.random);
         let mut noise = std::mem::take(&mut self.noise);
-        fill_normal(&mut random, &mut self.seed);
-        fill_normal(&mut noise, &mut self.seed);
+        let skip = if debug {
+            0
+        } else {
+            self.config.skip_head_frames
+        };
+        use vocal_types::excitation::Generator;
+        Generator::Xorshift.fill(
+            &mut random,
+            &mut self.seed,
+            self.frames,
+            skip.saturating_sub(24),
+        );
+        Generator::Xorshift.fill(
+            &mut noise,
+            &mut self.seed,
+            self.frames * self.upsample,
+            skip * self.upsample,
+        );
         let result = self.process_inner(wave, conversion, speaker, &random, &noise, debug, false);
         self.random = random;
         self.noise = noise;
@@ -356,14 +390,21 @@ impl CpuPipeline {
         }
         let p_len = (self.frames as i32).to_le_bytes();
         let sid = (speaker as i32).to_le_bytes();
+        let crop = self.config.skip_head_frames;
+        let compact = vocal_types::excitation::packed_tail(
+            random,
+            self.frames,
+            crop.saturating_sub(24),
+            &mut self.compact_random,
+        );
         let all_bindings = [
             ("feats", bytes(feats)),
             ("pitch", pitch_bytes.as_slice()),
             ("pitchf", bytes(pitchf)),
             ("p_len", &p_len),
             ("sid", &sid),
-            ("rnd", bytes(random)),
-            ("nsf_noise", bytes(noise)),
+            ("rnd", bytes(compact)),
+            ("nsf_noise", bytes(&noise[crop * self.upsample..])),
         ];
         let mut active_bindings = [("", &[][..]); 7];
         let mut binding_count = 0;
@@ -373,7 +414,7 @@ impl CpuPipeline {
                 binding_count += 1;
             }
         }
-        let mut audio = Vec::new();
+        let mut audio = std::mem::take(&mut self.audio_workspace);
         self.synth
             .run_f32_into(&active_bindings[..binding_count], "audio", &mut audio)?;
         if audio.iter().any(|x| !x.is_finite()) {
@@ -433,21 +474,5 @@ fn coarse_pitch_into(f0: &[f32], destination: &mut [u8]) {
             .clamp(1., 255.)
             .round_ties_even() as i32;
         bytes.copy_from_slice(&pitch.to_le_bytes());
-    }
-}
-fn fill_normal(values: &mut [f32], seed: &mut u64) {
-    for pair in values.chunks_mut(2) {
-        let mut uniform = || {
-            *seed ^= *seed << 13;
-            *seed ^= *seed >> 7;
-            *seed ^= *seed << 17;
-            ((*seed >> 40) as f32 + 0.5) / 16777216.
-        };
-        let radius = (-2. * uniform().ln()).sqrt();
-        let angle = std::f32::consts::TAU * uniform();
-        pair[0] = radius * angle.cos();
-        if pair.len() == 2 {
-            pair[1] = radius * angle.sin();
-        }
     }
 }

@@ -1,10 +1,10 @@
 #include "internal.h"
-#include <unordered_map>
+#include <array>
 namespace vocal::cpu {
 using namespace dnnl;
 class Gru final : public Kernel {
   primitive operation;
-  std::unordered_map<int, memory> args;
+  std::array<dnnl_exec_arg_t, 6> args;
   memory input, output, weights, recurrent, bias, scratch;
   Tensor canonical;
   uint32_t source;
@@ -90,16 +90,20 @@ public:
                    pd.bias_desc().get_size();
     auxiliary_bytes = canonical.storage->bytes;
     scratch = g.workspace(0, pd.scratchpad_desc());
-    args = {{DNNL_ARG_SRC_LAYER, input},
-            {DNNL_ARG_DST_LAYER, output},
-            {DNNL_ARG_WEIGHTS_LAYER, weights},
-            {DNNL_ARG_WEIGHTS_ITER, recurrent},
-            {DNNL_ARG_BIAS, bias},
-            {DNNL_ARG_SCRATCHPAD, scratch}};
+    // The C++ execute overload builds a temporary vector from a map on
+    // every invocation. All six memory handles are owned by this kernel.
+    args = {{{DNNL_ARG_SRC_LAYER, input.get()},
+             {DNNL_ARG_DST_LAYER, output.get()},
+             {DNNL_ARG_WEIGHTS_LAYER, weights.get()},
+             {DNNL_ARG_WEIGHTS_ITER, recurrent.get()},
+             {DNNL_ARG_BIAS, bias.get()},
+             {DNNL_ARG_SCRATCHPAD, scratch.get()}}};
   }
   void run(Graph &g) override {
     copy_tensor(g.tensors[source], canonical);
-    operation.execute(g.stream, args);
+    error::wrap_c_api(dnnl_primitive_execute(operation.get(), g.stream.get(),
+                                              static_cast<int>(args.size()), args.data()),
+                      "could not execute GRU primitive");
   }
 };
 std::unique_ptr<Kernel> prepare_gru(Graph &g, size_t id) {

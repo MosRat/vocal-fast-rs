@@ -7,6 +7,12 @@
 
 use std::collections::VecDeque;
 
+#[cfg(any(
+    test,
+    feature = "cpu-graph",
+    feature = "directml",
+    feature = "tensorrt-rtx"
+))]
 use vocal_types::AudioFormat;
 
 use crate::EngineError;

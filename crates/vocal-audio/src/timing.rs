@@ -640,6 +640,19 @@ impl AudioLatencyStats {
         actual: Duration,
         expected: Duration,
     ) {
+        self.record_period(&[direction], actual, expected);
+    }
+
+    /// Single-clock hosts have one callback, observed by both endpoints.
+    pub fn record_duplex_period(&self, actual: Duration, expected: Duration) {
+        self.record_period(
+            &[AudioDirection::Capture, AudioDirection::Render],
+            actual,
+            expected,
+        );
+    }
+
+    fn record_period(&self, directions: &[AudioDirection], actual: Duration, expected: Duration) {
         let actual_nanos = actual.as_nanos().min(u64::MAX as u128) as u64;
         let expected_nanos = expected.as_nanos().min(u64::MAX as u128) as u64;
         let jitter_nanos = actual_nanos.abs_diff(expected_nanos);
@@ -648,11 +661,13 @@ impl AudioLatencyStats {
         saturating_add(&self.callback_period_total_nanos, actual_nanos);
         update_max(&self.callback_jitter_max_nanos, jitter_nanos);
         self.callback_jitter_buckets[bucket].fetch_add(1, Ordering::Relaxed);
-        let dir = &self.directions[direction.index()];
-        saturating_add(&dir.callback_periods, 1);
-        saturating_add(&dir.callback_total_nanos, actual_nanos);
-        update_max(&dir.callback_jitter_max_nanos, jitter_nanos);
-        dir.callback_jitter_buckets[bucket].fetch_add(1, Ordering::Relaxed);
+        for direction in directions {
+            let dir = &self.directions[direction.index()];
+            saturating_add(&dir.callback_periods, 1);
+            saturating_add(&dir.callback_total_nanos, actual_nanos);
+            update_max(&dir.callback_jitter_max_nanos, jitter_nanos);
+            dir.callback_jitter_buckets[bucket].fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Record a device clock sample. `qpc_100ns` is the QPC value returned by
@@ -967,6 +982,9 @@ fn update_max(target: &AtomicU64, value: u64) {
 }
 
 fn saturating_add(target: &AtomicU64, value: u64) {
+    if value == 0 {
+        return;
+    }
     let mut current = target.load(Ordering::Relaxed);
     loop {
         let next = current.saturating_add(value);

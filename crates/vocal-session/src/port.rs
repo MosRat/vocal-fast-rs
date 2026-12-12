@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use vocal_audio::{
     AudioClock, AudioDirection, AudioError, AudioLatencySnapshot, AudioLatencyStats,
@@ -53,7 +53,7 @@ pub struct HostPort {
     latency: Arc<AudioLatencyStats>,
     worker_alive: Arc<AtomicBool>,
     controls: SessionControls,
-    last_callback: Option<Instant>,
+    last_callback: Option<vocal_audio::AudioTimestamp>,
     was_passthrough: bool,
     conversion_delay_micros: u64,
     processing_batch_frames: usize,
@@ -196,8 +196,7 @@ impl HostPort {
             self.was_passthrough = false;
             self.mark_discontinuity();
         }
-        self.record_callback_tick(frames);
-        let timestamp = self.clock.now();
+        let timestamp = self.record_callback_tick(frames);
         let mut report = HostProcessReport {
             frames_processed: frames,
             ..HostProcessReport::default()
@@ -246,8 +245,7 @@ impl HostPort {
             self.was_passthrough = false;
             self.mark_discontinuity();
         }
-        self.record_callback_tick(frames);
-        let base_ts = self.clock.now();
+        let base_ts = self.record_callback_tick(frames);
         let mut report = HostProcessReport {
             frames_processed: frames,
             ..HostProcessReport::default()
@@ -377,18 +375,17 @@ impl HostPort {
         Ok(())
     }
 
-    fn record_callback_tick(&mut self, frames: usize) {
-        let now = Instant::now();
+    fn record_callback_tick(&mut self, frames: usize) -> vocal_audio::AudioTimestamp {
+        let now = self.clock.now();
         let expected = Duration::from_secs_f64(
             frames as f64 / f64::from(self.stream.format.sample_rate.max(1)),
         );
-        if let Some(previous) = self.last_callback.replace(now) {
-            let elapsed = now.saturating_duration_since(previous);
-            self.latency
-                .record_callback_period_for(AudioDirection::Capture, elapsed, expected);
-            self.latency
-                .record_callback_period_for(AudioDirection::Render, elapsed, expected);
+        if let Some(previous) = self.last_callback.replace(now)
+            && let Some(elapsed) = self.clock.elapsed_at(previous, now)
+        {
+            self.latency.record_duplex_period(elapsed, expected);
         }
+        now
     }
 
     fn record_queue_stats(&self) {

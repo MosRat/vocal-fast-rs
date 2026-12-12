@@ -76,7 +76,8 @@ pub struct VfProcessReport {
     pub input_overflows: u32,
     pub passthrough: u8,
     pub priming: u8,
-    pub _pad: [u8; 2],
+    /// Active port latency in 100 microsecond units (formerly reserved).
+    pub latency_100us: u16,
 }
 
 #[repr(C)]

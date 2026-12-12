@@ -6,7 +6,7 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -88,7 +88,6 @@ struct FilterInstance {
     sample_rate: u32,
     channels: u16,
     compensate_timestamp: AtomicBool,
-    nominal_latency_ns: AtomicU64,
     last_engine_config: std::sync::Mutex<Option<SubmittedEngineConfig>>,
 }
 
@@ -409,7 +408,6 @@ unsafe extern "C" fn filter_create(settings: *mut c_void, _source: *mut c_void) 
             sample_rate,
             channels,
             compensate_timestamp: AtomicBool::new(false),
-            nominal_latency_ns: AtomicU64::new(0),
             last_engine_config: std::sync::Mutex::new(None),
         });
         // Apply settings BEFORE `Box::into_raw` so any panic drops `instance`
@@ -549,18 +547,6 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
             }
         }
     }
-
-    // Refresh cached nominal latency for optional timestamp compensation,
-    // resetting to 0 when idle or passthrough.
-    let mut status = VfSessionStatus::default();
-    if unsafe { (api.session_get_status)(instance.session, &mut status) } == VfStatus::Ok {
-        let ns = if status.nominal_latency_ms > 0.0 {
-            (status.nominal_latency_ms * 1_000_000.0).round() as u64
-        } else {
-            0
-        };
-        instance.nominal_latency_ns.store(ns, Ordering::Release);
-    }
 }
 
 /// Real-time OBS audio callback. Zero heap allocations, zero locks, wrapped in
@@ -612,7 +598,7 @@ unsafe extern "C" fn filter_audio(
             && report.passthrough == 0
             && instance.compensate_timestamp.load(Ordering::Acquire)
         {
-            let shift_ns = instance.nominal_latency_ns.load(Ordering::Acquire);
+            let shift_ns = u64::from(report.latency_100us) * 100_000;
             if shift_ns > 0 {
                 audio_ref.timestamp = audio_ref.timestamp.saturating_sub(shift_ns);
             }
@@ -654,13 +640,6 @@ fn format_status_banner(data: *mut c_void) -> String {
     let Ok(parsed) = serde_json::from_str::<StatusJsonLite>(&raw) else {
         return raw;
     };
-    let ns = if parsed.nominal_latency_ms > 0.0 {
-        (parsed.nominal_latency_ms * 1_000_000.0).round() as u64
-    } else {
-        0
-    };
-    instance.nominal_latency_ns.store(ns, Ordering::Release);
-
     let mut lines = Vec::new();
     match parsed.state.as_str() {
         "running" => {

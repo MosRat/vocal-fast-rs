@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use vocal_runtime::{
     PrepareTensorRtOptions, RuntimeBackend, RuntimeConfig, RuntimeContext,
-    prepare_tensorrt_pipeline,
+    prepare_tensorrt_pipeline_cancellable,
 };
 use vocal_session::{
     BufferPolicy, HostPort, ProcessingSession, SessionControls, SessionSpec, WorkerThreadSetup,
@@ -911,7 +911,7 @@ fn build_active_runtime(
                 .as_deref()
                 .unwrap_or_default(),
         );
-        let prepared = prepare_tensorrt_pipeline(
+        let prepared = prepare_tensorrt_pipeline_cancellable(
             &runtime_config,
             PrepareTensorRtOptions {
                 model_path: Some(PathBuf::from(model_path)),
@@ -927,6 +927,7 @@ fn build_active_runtime(
                     .map(PathBuf::from),
                 cache_directory: Some(cache_dir),
             },
+            cancelled,
             |event| {
                 core.logger.log(
                     VfLogLevel::Info,

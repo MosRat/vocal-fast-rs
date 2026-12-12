@@ -37,7 +37,7 @@ pub use error::{RuntimeError, RuntimeResult};
 pub use paths::{DataPaths, VOCAL_DATA_DIR_ENV};
 pub use pipeline_prep::{
     PipelinePrepEvent, PipelinePrepStage, PrepareTensorRtOptions, PreparedTensorRt,
-    prepare_tensorrt_pipeline,
+    prepare_tensorrt_pipeline, prepare_tensorrt_pipeline_cancellable,
 };
 pub use state::{
     ModelCatalog, ModelCatalogEntry, ModelCatalogIssue, ModelSummary, RuntimeContext,

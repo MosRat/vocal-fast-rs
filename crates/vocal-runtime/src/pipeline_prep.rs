@@ -100,10 +100,43 @@ pub(crate) fn base_tensorrt_config() -> RuntimeResult<vocal_tensorrt::TensorRtCo
     }
 }
 
+pub fn prepare_tensorrt_pipeline(
+    config: &RuntimeConfig,
+    options: PrepareTensorRtOptions,
+    on_progress: impl FnMut(PipelinePrepEvent),
+) -> RuntimeResult<PreparedTensorRt> {
+    prepare_tensorrt_pipeline_cancellable(config, options, &|| false, on_progress)
+}
+
+fn check_cancelled(cancelled: &dyn Fn() -> bool) -> RuntimeResult<()> {
+    if cancelled() {
+        return Err(crate::RuntimeError::State {
+            state: "cancelled".into(),
+            action: "prepare_tensorrt_pipeline".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Poll while waiting for another process and at each preparation boundary.
+/// Cancellation never interrupts a native builder or a cache rename in flight.
+pub fn prepare_tensorrt_pipeline_cancellable(
+    config: &RuntimeConfig,
+    options: PrepareTensorRtOptions,
+    cancelled: &dyn Fn() -> bool,
+    on_progress: impl FnMut(PipelinePrepEvent),
+) -> RuntimeResult<PreparedTensorRt> {
+    check_cancelled(cancelled)?;
+    let result = prepare_inner(config, options, cancelled, on_progress);
+    check_cancelled(cancelled)?;
+    result
+}
+
 #[cfg(not(feature = "tensorrt-rtx"))]
-pub fn prepare_tensorrt_pipeline<F>(
+fn prepare_inner<F>(
     _config: &RuntimeConfig,
     _options: PrepareTensorRtOptions,
+    _cancelled: &dyn Fn() -> bool,
     _on_progress: F,
 ) -> RuntimeResult<PreparedTensorRt>
 where
@@ -116,9 +149,10 @@ where
 }
 
 #[cfg(feature = "tensorrt-rtx")]
-pub fn prepare_tensorrt_pipeline<F>(
+fn prepare_inner<F>(
     config: &RuntimeConfig,
     options: PrepareTensorRtOptions,
+    cancelled: &dyn Fn() -> bool,
     mut on_progress: F,
 ) -> RuntimeResult<PreparedTensorRt>
 where
@@ -157,6 +191,7 @@ where
         PipelinePrepStage::Inspecting,
         "Inspecting the model bundle and acoustic components",
     ));
+    check_cancelled(cancelled)?;
     let model_path = resolve_model_path(Path::new(&model_path_raw))?;
     let inspection = inspect_model_artifact(&model_path)?;
     if inspection.components.automatic_tensor_rt {
@@ -164,6 +199,7 @@ where
             PipelinePrepStage::Extracting,
             "Checking cached acoustic sources and extracting HuBERT / RMVPE when needed",
         ));
+        check_cancelled(cancelled)?;
         let [hubert, rmvpe] = materialize_acoustic_sources(&model_path, &cache_root)?;
         trt_gui.hubert_source = Some(hubert.display().to_string());
         trt_gui.rmvpe_source = Some(rmvpe.display().to_string());
@@ -242,6 +278,7 @@ where
     trt.validate()
         .map_err(|error| RuntimeError::Config(error.to_string()))?;
 
+    check_cancelled(cancelled)?;
     let backend = crate::detect_tensor_rt_backend();
     if !backend.available {
         return Err(vocal_engine::EngineError::BackendUnavailable(
@@ -281,6 +318,7 @@ where
         PipelinePrepStage::CheckingCache,
         "Checking the pipeline fingerprint and cached plan files",
     ));
+    check_cancelled(cancelled)?;
     if load_valid_artifacts(&manifest_path).is_some_and(|a| a.rvc_version == version) {
         on_progress(PipelinePrepEvent {
             stage: PipelinePrepStage::CheckingCache,
@@ -305,12 +343,14 @@ where
         &parent,
         &lock_path,
         &output_dir,
+        cancelled,
         || load_valid_artifacts(&manifest_path).is_some_and(|a| a.rvc_version == version),
         |temp_dir| {
             on_progress(PipelinePrepEvent::stage(
                 PipelinePrepStage::LoadingWeights,
                 "Reading Synth weights for the plans that need rebuilding",
             ));
+            check_cancelled(cancelled)?;
             let mut loader = ModelLoader::new(Default::default())?;
             let package = if model_path
                 .extension()
@@ -328,8 +368,9 @@ where
                 .validate_rvc_synth()
                 .map_err(|error| RuntimeError::Config(error.to_string()))?;
 
+            check_cancelled(cancelled)?;
             let mut all_cached = true;
-            let artifacts = RvcTrtPipelineArtifacts::compile_with_config_and_plan_cache(
+            let artifacts = RvcTrtPipelineArtifacts::try_compile_with_config_and_plan_cache(
                 &trt,
                 &package,
                 &hubert_source,
@@ -337,6 +378,12 @@ where
                 temp_dir,
                 Some(&plan_cache),
                 |stage| {
+                    let check = || {
+                        check_cancelled(cancelled).map_err(|error| {
+                            vocal_tensorrt::NativeBuildError::Api(error.to_string())
+                        })
+                    };
+                    check()?;
                     if stage.finished {
                         all_cached &= stage.cache_hit;
                     }
@@ -357,6 +404,7 @@ where
                         total_steps: Some(stage.total),
                         cache_hit: false,
                     });
+                    check()
                 },
             )
             .map_err(|error| vocal_engine::EngineError::BackendUnavailable(error.to_string()))?;
@@ -540,7 +588,7 @@ fn compute_pipeline_fingerprint(inputs: PipelineFingerprintInputs<'_>) -> String
 /// Serialize concurrent builds targeting `output_dir` using an exclusive `fs2`
 /// file lock, re-check cache validity once the lock is held, build into a
 /// unique staging directory, and publish by renaming any existing directory
-/// aside to `.stale-*` rather than deleting it in place.
+/// aside until its replacement has been published.
 ///
 /// Returns `Ok(true)` when a cache hit occurred (either via another process
 /// finishing first or all stages hitting cache) and `Ok(false)` when at least
@@ -550,6 +598,7 @@ pub(crate) fn build_or_reuse_locked<Check, Build>(
     parent: &Path,
     lock_path: &Path,
     output_dir: &Path,
+    cancelled: &dyn Fn() -> bool,
     mut is_cached: Check,
     build_into: Build,
 ) -> RuntimeResult<bool>
@@ -565,11 +614,24 @@ where
         .write(true)
         .open(lock_path)
         .map_err(|error| io_at(lock_path, error))?;
-    lock_file
-        .lock_exclusive()
-        .map_err(|error| io_at(lock_path, error))?;
+    loop {
+        check_cancelled(cancelled)?;
+        match FileExt::try_lock_exclusive(&lock_file) {
+            Ok(()) => break,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.raw_os_error().is_some_and(|code| {
+                        Some(code) == fs2::lock_contended_error().raw_os_error()
+                    }) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(io_at(lock_path, e)),
+        }
+    }
 
     let result = (|| -> RuntimeResult<bool> {
+        check_cancelled(cancelled)?;
         // A crash between the two publication renames leaves a recoverable
         // backup. Only this fingerprint's lock holder may touch it.
         let backup = rollback_path(parent, output_dir);
@@ -596,7 +658,9 @@ where
         fs::create_dir_all(&temp_dir).map_err(|error| io_at(&temp_dir, error))?;
 
         let build_result = (|| -> RuntimeResult<bool> {
+            check_cancelled(cancelled)?;
             let all_cached = build_into(&temp_dir)?;
+            check_cancelled(cancelled)?;
             publish_staged_dir(parent, &temp_dir, output_dir)?;
             Ok(all_cached)
         })();
@@ -825,6 +889,54 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_waiter_does_not_need_the_build_lock() {
+        let dir = TestDir::new("cancel-wait");
+        let lock = dir.path().join("held.lock");
+        let held = fs::File::create(&lock).unwrap();
+        FileExt::lock_exclusive(&held).unwrap();
+        let polls = std::cell::Cell::new(0);
+        let result = build_or_reuse_locked(
+            dir.path(),
+            &lock,
+            &dir.path().join("voice"),
+            &|| {
+                polls.set(polls.get() + 1);
+                polls.get() > 1
+            },
+            || panic!("must not check cache"),
+            |_| panic!("must not build"),
+        );
+        assert!(matches!(result,Err(crate::RuntimeError::State{state,..}) if state=="cancelled"));
+        assert_eq!(polls.get(), 2);
+    }
+
+    #[test]
+    fn cancellation_after_build_discards_staging_and_keeps_the_old_cache() {
+        let dir = TestDir::new("cancel-publish");
+        let parent = dir.path();
+        let output = parent.join("voice");
+        fs::create_dir(&output).unwrap();
+        fs::write(output.join("prior"), b"old").unwrap();
+        let cancelled = std::cell::Cell::new(false);
+        let mut stage = None;
+        let result = build_or_reuse_locked(
+            parent,
+            &parent.join("build.lock"),
+            &output,
+            &|| cancelled.get(),
+            || false,
+            |temp| {
+                stage = Some(temp.to_owned());
+                cancelled.set(true);
+                Ok(false)
+            },
+        );
+        assert!(matches!(result,Err(crate::RuntimeError::State{state,..}) if state=="cancelled"));
+        assert!(!stage.unwrap().exists());
+        assert!(output.join("prior").is_file());
+    }
+
+    #[test]
     fn concurrent_builders_compile_once_and_reuse_published_output() {
         let dir = TestDir::new("concurrent");
         let parent = dir.path().join("model-a");
@@ -849,6 +961,7 @@ mod tests {
                         &parent,
                         &lock_path,
                         &output_dir,
+                        &|| false,
                         || manifest.is_file(),
                         |temp_dir| {
                             build_count.fetch_add(1, Ordering::SeqCst);
@@ -885,6 +998,7 @@ mod tests {
             &parent,
             &lock_path,
             &output_dir,
+            &|| false,
             || false,
             |temp_dir| {
                 fs::write(temp_dir.join("new.txt"), b"v2").unwrap();
@@ -913,7 +1027,15 @@ mod tests {
         fs::write(a.join("old"), b"previous").unwrap();
         let backup = rollback_path(parent, &a);
         fs::rename(&a, &backup).unwrap();
-        build_or_reuse_locked(parent, &parent.join("b.lock"), &b, || false, |_| Ok(false)).unwrap();
+        build_or_reuse_locked(
+            parent,
+            &parent.join("b.lock"),
+            &b,
+            &|| false,
+            || false,
+            |_| Ok(false),
+        )
+        .unwrap();
         assert!(backup.join("old").is_file());
         // Simulate restarting A after a crash between the two renames.
         assert!(
@@ -921,6 +1043,7 @@ mod tests {
                 parent,
                 &parent.join("a.lock"),
                 &a,
+                &|| false,
                 || a.join("old").exists(),
                 |_| panic!("should recover the existing cache")
             )

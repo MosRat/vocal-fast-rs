@@ -65,7 +65,7 @@ The Windows package uses TensorRT-RTX 1.7.1.116 and CUDA 13.4.
 Run `& ./scripts/setup-tensorrt.ps1` in the build shell to fetch the pinned SDK.
 The [native SDK review](native-sdk-review.md) covers compatibility and timing.
 GitHub Actions downloads and verifies the archive in an Ubuntu container,
-then installs CUDA on the hosted Windows runner. For local builds, the helper resolves
+then stages CUDA 13.4.3 from verified NVIDIA component archives. For local builds, the helper resolves
 `TENSORRT_RTX_ROOT`/`TRT_RTX_ROOT`/`TENSORRT_ROOT`/`TRT_ROOT` and `CUDA_PATH`
 before copying the runtime DLLs. It also requires and stages the vendor notice
 files so the installer carries the applicable terms:
@@ -75,8 +75,10 @@ files so the installer carries the applicable terms:
 | TensorRT-RTX | `tensorrt_rtx_1_7.dll`, `tensorrt_onnxparser_rtx_1_7.dll` | `licenses/tensorrt-rtx/` |
 | CUDA | `cudart64_*.dll`, `cufft64_*.dll` | `licenses/cuda/` |
 
-TensorRT-RTX notices are `doc/Acknowledgements.txt` and `doc/README.txt`;
-CUDA notices are `EULA.txt`, `LICENSE`, and `README`. The release manifest
+TensorRT-RTX notices are `doc/Acknowledgements.txt` and `doc/README.txt`.
+Hosted builds bundle `cuda_cudart-LICENSE.txt`, `libcufft-LICENSE.txt`,
+`cccl-LICENSE.txt` and the CUDA provenance `README`. A full local toolkit
+provides `EULA.txt`, `LICENSE` and `README`. The release manifest
 records their sizes and SHA-256 hashes. Do not enable TensorRT distribution on
 a runner unless the installed SDK licenses permit redistribution of these
 runtime files and notices.

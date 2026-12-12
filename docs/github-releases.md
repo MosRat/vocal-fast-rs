@@ -20,14 +20,16 @@ This is required because GitHub does not start a new workflow from events
 created with the default `GITHUB_TOKEN`.
 
 TensorRT-RTX is downloaded in an Ubuntu container job and passed to a
-GitHub-hosted Windows runner as a one-day artifact. The Windows job installs
-CUDA 13.4 with `scripts/ci/setup-cuda-ci.ps1`, verifies the installer's NVIDIA
-Authenticode signature, installs nvcc/compiler dependencies, cudart/cuFFT
-development files and NVTX 3 headers, and builds the application. NVTX is
-header-only and adds no runtime DLL. The SDK artifact expires after
-one day. Both the Linux download job and the Windows build use
-[the native SDK manifest](../scripts/native-sdks.json). The default archive
-is NVIDIA's Windows x64 TensorRT-RTX 1.7.1.116 build for CUDA 13.4.
+GitHub-hosted Windows runner as a one-day artifact. Both jobs use
+[the native SDK manifest](../scripts/native-sdks.json). The default Windows x64
+package pairs TensorRT-RTX 1.7.1.116 with CUDA Toolkit 13.4.3.
+
+`scripts/ci/setup-cuda-ci.ps1` checks the SHA-256 of NVIDIA's
+[13.4.3 component manifest](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.4.3.json)
+and each Windows archive. It stages the compiler, CRT, NVVM, CCCL, CUDA
+runtime, cuFFT and NVTX headers under the runner's temporary directory.
+The script verifies the compiler version and exports `CUDA_PATH` for later
+steps. The download totals about 260 MB and leaves the display driver alone.
 
 Leave `tensorrt_url` and `tensorrt_sha256` blank to use the pinned download.
 To use an authorized mirror, supply both inputs for the same SDK version.
@@ -37,9 +39,9 @@ libraries, runtime DLLs, headers and notices. The Windows build checks all
 four version components in `NvInferVersion.h` before packaging.
 
 The build copies the TensorRT SDK's `doc/Acknowledgements.txt` and
-`doc/README.txt` into `licenses/tensorrt-rtx/`. Hosted CUDA installations
-bundle NVIDIA's official CUDA EULA page as `licenses/cuda/EULA.html`, with a
-`README` recording the toolkit version and license source. Local builds with
+`doc/README.txt` into `licenses/tensorrt-rtx/`. Hosted builds include the CUDA runtime,
+cuFFT and CCCL license files from their archives under `licenses/cuda/`.
+The accompanying `README` records the toolkit version, source and manifest hash. Local builds with
 the full CUDA toolkit copy its `EULA.txt`, `LICENSE`, and `README` instead.
 The installer also includes oneDNN and DirectML notices for the enabled
 backends. Enable redistribution only when the applicable SDK licenses permit it.

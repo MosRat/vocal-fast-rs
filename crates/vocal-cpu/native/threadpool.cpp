@@ -21,11 +21,12 @@ void Threadpool::consume() {
   active = false;
 }
 Threadpool::Threadpool(int n, uint32_t spin, bool pin)
-    : count(n), spin_us(spin), masks(performance_core_masks(pin)) {
+    : count(n), spin_us(spin), masks(performance_core_masks(pin)), signals(n) {
   try {
     for (int i = 1; i < n; ++i)
       workers.emplace_back([this, i] {
         ThreadAffinity affinity(masks.empty() ? 0 : masks[i % masks.size()]);
+        auto &generation = signals[i].generation;
         uint64_t seen = 0;
         for (;;) {
           uint64_t gen = generation.load(std::memory_order_acquire);
@@ -54,19 +55,7 @@ Threadpool::Threadpool(int n, uint32_t spin, bool pin)
             if (gen == seen) {
               if (stopping.load(std::memory_order_acquire))
                 return;
-              // Publish sleeping count before taking mutex so a concurrent
-              // caller sees either `sleeping > 0` or we see its new generation.
-              sleeping.fetch_add(1, std::memory_order_seq_cst);
-              {
-                std::unique_lock lock(mutex);
-                work.wait(lock, [&] {
-                  return stopping.load(std::memory_order_acquire) ||
-                         generation.load(std::memory_order_acquire) != seen;
-                });
-              }
-              sleeping.fetch_sub(1, std::memory_order_relaxed);
-              if (stopping.load(std::memory_order_acquire))
-                return;
+              generation.wait(seen, std::memory_order_acquire);
               gen = generation.load(std::memory_order_acquire);
             }
           }
@@ -87,11 +76,11 @@ Threadpool::Threadpool(int n, uint32_t spin, bool pin)
   }
 }
 void Threadpool::shutdown() {
-  {
-    std::lock_guard lock(mutex);
-    stopping.store(true, std::memory_order_seq_cst);
+  stopping.store(true, std::memory_order_release);
+  for (auto &signal : signals) {
+    signal.generation.fetch_add(1, std::memory_order_release);
+    signal.generation.notify_one();
   }
-  work.notify_all();
   for (auto &t : workers)
     t.join();
 }
@@ -107,11 +96,11 @@ void Threadpool::parallel_for(int n, const std::function<void(int, int)> &fn) {
   task_ptr = &fn;
   total = n;
   next.store(0, std::memory_order_relaxed);
-  pending.store(count - 1, std::memory_order_relaxed);
-  generation.fetch_add(1, std::memory_order_seq_cst);
-  if (sleeping.load(std::memory_order_seq_cst) > 0) {
-    std::lock_guard lock(mutex);
-    work.notify_all();
+  const int participants = std::min(n, count);
+  pending.store(participants - 1, std::memory_order_relaxed);
+  for (int i = 1; i < participants; ++i) {
+    signals[i].generation.fetch_add(1, std::memory_order_release);
+    signals[i].generation.notify_one();
   }
   consume();
   if (pending.load(std::memory_order_acquire) > 0) {

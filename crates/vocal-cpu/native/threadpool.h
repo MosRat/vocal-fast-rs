@@ -16,11 +16,16 @@ class Threadpool final : public dnnl::threadpool_interop::threadpool_iface {
   std::vector<uintptr_t> masks;
   std::vector<std::thread> workers;
   std::mutex mutex, job_mutex;
-  std::condition_variable work, done;
+  std::condition_variable done;
+  // One signal per background worker: late sleepers cannot join a different
+  // job or decrement its pending count after a short dispatch completes.
+  struct alignas(64) Signal {
+    std::atomic<uint64_t> generation{0};
+  };
+  std::vector<Signal> signals;
   const std::function<void(int, int)> *task_ptr = nullptr;
-  std::atomic<int> next{0}, pending{0}, sleeping{0};
+  std::atomic<int> next{0}, pending{0};
   int total = 0;
-  std::atomic<uint64_t> generation{0};
   std::atomic<bool> stopping{false};
   std::exception_ptr failure;
   static inline thread_local bool active = false;

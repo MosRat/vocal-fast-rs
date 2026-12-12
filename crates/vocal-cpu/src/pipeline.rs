@@ -144,11 +144,13 @@ impl CpuPipeline {
             let features = models::hubert_for_rvc(&g, &package, &wave, &precision, version)?;
             let frames = features.shape[1];
             g.mark("features", &features);
+            drop(package);
             (compile(g)?, frames)
         };
         let rmvpe = {
             let package = vocal_model::load_cache_shared(&sources.rmvpe)?;
             let g = crate::pitch::build_graph(&package, &config)?;
+            drop(package);
             CpuPitchStage::new(compile(g)?, config.f0.clone())
         };
         let synth = vocal_model::load_voice_cache_shared(&sources.synth)?;

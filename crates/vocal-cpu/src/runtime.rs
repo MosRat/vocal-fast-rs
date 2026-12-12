@@ -10,6 +10,9 @@ use vocal_graph::graph::{GraphBuilder, Tensor};
 
 pub struct CpuGraph {
     native: NonNull<c_void>,
+    // Native constant views borrow these allocations. Drop destroys the graph
+    // before Rust drops any fields. Moving a Vec never moves its backing bytes.
+    _constants: Vec<Vec<u8>>,
     inputs: BTreeMap<String, (usize, Tensor)>,
     outputs: BTreeMap<String, Tensor>,
     nodes: Vec<(String, String)>,
@@ -186,6 +189,7 @@ impl CpuGraph {
             key_tile: config.attention.key_tile as u32,
             token_major_output: config.attention.token_major_output,
         };
+        let mut retained = vec![0u8; nodes.len()];
         let native = NonNull::new(unsafe {
             ffi::vocal_cpu_create(
                 raw.as_ptr(),
@@ -219,6 +223,7 @@ impl CpuGraph {
                 &attention,
                 quantization.as_ptr(),
                 quantization.len(),
+                retained.as_mut_ptr(),
             )
         })
         .ok_or_else(ffi::error)?;
@@ -249,6 +254,11 @@ impl CpuGraph {
                         quantization::operator_name(&nodes, n).unwrap_or_else(|| n.name.clone()),
                     )
                 })
+                .collect(),
+            _constants: nodes
+                .into_iter()
+                .zip(retained)
+                .filter_map(|(node, keep)| (keep != 0).then_some(node.data))
                 .collect(),
             profile: config.profile,
             quantized,

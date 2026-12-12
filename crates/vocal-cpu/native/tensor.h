@@ -16,10 +16,17 @@ inline size_t dtype_bytes(uint32_t d) { return d == 2 ? 2 : d == 5 ? 1 : 4; }
 struct Storage {
   size_t bytes;
   void *data;
+  bool borrowed = false;
+  // Read-only graph constants remain owned by CpuGraph on the Rust side.
+  Storage(size_t n, const uint8_t *view)
+      : bytes(n), data(const_cast<uint8_t *>(view)), borrowed(true) {}
   explicit Storage(size_t n)
       : bytes(n),
         data(::operator new(std::max<size_t>(64, n), std::align_val_t(64))) {}
-  ~Storage() { ::operator delete(data, std::align_val_t(64)); }
+  ~Storage() {
+    if (!borrowed)
+      ::operator delete(data, std::align_val_t(64));
+  }
   Storage(const Storage &) = delete;
 };
 struct Tensor {

@@ -23,10 +23,10 @@ extern "C" void *vocal_cpu_create(const CpuNode *raw, size_t count,
                                   const CpuConvolution *convolution,
                                   const CpuAttention *attention,
                                   const CpuQuantization *quantization,
-                                  size_t quantization_count) {
+                                  size_t quantization_count, uint8_t *retained) {
   size_t current = 0;
   try {
-    require(raw && count > 0 && outputs && output_count > 0, "missing graph nodes or outputs");
+    require(retained && raw && count > 0 && outputs && output_count > 0, "missing graph nodes or outputs");
     require(quantization || quantization_count == 0, "missing quantization descriptors");
     require(threads > 0 && threads <= 256, "invalid thread count");
     require(spin_us <= 1000, "invalid thread spin budget");
@@ -174,14 +174,19 @@ extern "C" void *vocal_cpu_create(const CpuNode *raw, size_t count,
           y.storage = *allocation;
           available.erase(allocation);
         } else {
-          y.storage = std::make_shared<Storage>(y.bytes());
+          // Unaligned byte buffers require a typed, aligned native copy.
+          if (n.op == 1 && reinterpret_cast<uintptr_t>(r.data) % alignof(float) == 0)
+            y.storage = std::make_shared<Storage>(y.bytes(), r.data);
+          else
+            y.storage = std::make_shared<Storage>(y.bytes());
           g.slots.push_back(y.storage);
         }
         reusable[current] = !folded && n.op != 0;
       }
       if (n.op == 1) {
         require(r.data_bytes == y.bytes(), "constant byte size mismatch");
-        std::memcpy(y.data(), r.data, r.data_bytes);
+        if (!y.storage->borrowed)
+          std::memcpy(y.data(), r.data, r.data_bytes);
       }
       if (fuse && (n.op == 24 || n.op == 25)) {
         size_t source = current, next = consumer[source];
@@ -274,6 +279,10 @@ extern "C" void *vocal_cpu_create(const CpuNode *raw, size_t count,
       }
     }
     g.finalize_memory();
+    // finalize_memory keeps a storage root when any live alias references it.
+    for (size_t i = 0; i < count; ++i)
+      retained[i] = raw[i].op == 1 && g.tensors[i].storage &&
+                    g.tensors[i].storage->borrowed;
     return graph.release();
   } catch (const std::exception &e) {
     std::snprintf(error, sizeof(error), "compile node %zu: %s", current, e.what());

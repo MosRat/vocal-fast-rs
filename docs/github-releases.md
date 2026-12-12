@@ -25,18 +25,16 @@ CUDA 13.4 with `scripts/ci/setup-cuda-ci.ps1`, verifies the installer's NVIDIA
 Authenticode signature, installs nvcc/compiler dependencies, cudart/cuFFT
 development files and NVTX 3 headers, and builds the application. NVTX is
 header-only and adds no runtime DLL. The SDK artifact expires after
-one day. Configure these repository variables:
+one day. Both the Linux download job and the Windows build use
+[the native SDK manifest](../scripts/native-sdks.json). The default archive
+is NVIDIA's Windows x64 TensorRT-RTX 1.7.1.116 build for CUDA 13.4.
 
-- `TENSORRT_RTX_DOWNLOAD_URL`: an authorized NVIDIA TensorRT-RTX archive URL.
-- `TENSORRT_RTX_DOWNLOAD_SHA256`: the exact SHA-256 of that archive.
-
+Leave `tensorrt_url` and `tensorrt_sha256` blank to use the pinned download.
+To use an authorized mirror, supply both inputs for the same SDK version.
 An optional `NVIDIA_API_KEY` repository secret is sent as a bearer token when
-the download endpoint requires it. The manual workflows accept
-`tensorrt_url` and `tensorrt_sha256` inputs, which override the repository
-variables. The URL must point to a `.zip`, `.tar.gz`, `.tgz`, or `.tar.zst`
-archive containing the Windows SDK layout (`bin/`, `include/`, `lib/`, and
-`doc/`). The downloader verifies the hash before extraction and checks the
-TensorRT runtime DLL, headers, import library, and notice files.
+configured. The downloader verifies the archive SHA-256 and checks both import
+libraries, runtime DLLs, headers and notices. The Windows build checks all
+four version components in `NvInferVersion.h` before packaging.
 
 The build copies the TensorRT SDK's `doc/Acknowledgements.txt` and
 `doc/README.txt` into `licenses/tensorrt-rtx/`. Hosted CUDA installations
@@ -65,9 +63,24 @@ gh workflow run release.yml --ref main --field publish=false
 gh run watch
 ```
 
-To include the optional TensorRT-RTX package, use the dispatch workflow with
-the hosted download/build enabled. The repository variables described above
-must be configured first:
+To test the TensorRT-RTX installer without creating a tag or publishing,
+enable it explicitly. The CPU and DirectML jobs also run.
+
+```powershell
+gh workflow run release.yml --ref main `
+  --field publish=false `
+  --field include_tensorrt=true
+gh run watch
+```
+
+## Publish a release
+
+Set `--field include_tensorrt=true` on `release-dispatch.yml` to publish all
+three Windows variants. A direct tag push builds CPU and DirectML by default.
+
+The default patch bump reads the synchronized version from the repository.
+Use `--field version=X.Y.Z` to select an exact version. This example publishes
+all three packages with a patch bump.
 
 ```powershell
 gh workflow run release-dispatch.yml --ref main `
@@ -77,33 +90,9 @@ gh workflow run release-dispatch.yml --ref main `
 gh run watch
 ```
 
-For a packaging smoke test without publishing, run `release.yml` directly and
-set both boolean inputs explicitly:
-
-```powershell
-gh workflow run release.yml --ref main `
-  --field publish=false `
-  --field include_tensorrt=true `
-  --field tensorrt_url="$env:TENSORRT_RTX_DOWNLOAD_URL" `
-  --field tensorrt_sha256="$env:TENSORRT_RTX_DOWNLOAD_SHA256"
-gh run watch
-```
-
-## Publish a release
-
-The default patch bump reads the synchronized version from the repository. An
-exact version can be supplied instead; an optional `v` prefix is accepted:
-
-```powershell
-gh workflow run release-dispatch.yml --ref main `
-  --field version=0.2.0 `
-  --field dry_run=false
-gh run watch
-```
-
-The workflow refuses to overwrite an existing tag. Once the tag push starts
-`release.yml`, the final installer and checksum assets appear on the Release
-page. The version helper can be used locally as well:
+The workflow refuses to overwrite an existing tag. Once the dispatched
+`release.yml` run finishes, the installer and checksum assets appear on the
+Release page. You can also run the version helper locally.
 
 ```powershell
 python scripts/ci/release-version.py read

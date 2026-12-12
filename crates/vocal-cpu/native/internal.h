@@ -80,8 +80,8 @@ struct Graph {
   }
   void finalize_memory();
   CpuMemory memory_usage() const;
-  explicit Graph(int n, uint32_t spin, bool pin)
-      : pool(shared_pool(n, spin, pin)),
+  Graph(int n, uint32_t spin, bool pin, const Graph *owner)
+      : pool(owner ? owner->pool : std::make_shared<Threadpool>(n, spin, pin)),
         stream(dnnl::threadpool_interop::make_stream(engine, pool.get())) {}
 };
 std::unique_ptr<Kernel> prepare_dnnl(Graph &, size_t);

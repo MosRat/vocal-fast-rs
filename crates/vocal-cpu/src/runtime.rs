@@ -119,27 +119,28 @@ impl CpuGraph {
     }
 
     pub fn compile(builder: GraphBuilder, config: &CpuConfig) -> Result<Self, CpuError> {
-        Self::compile_impl(builder, config, None, false)
+        Self::compile_impl(builder, config, None, false, None)
     }
     pub fn compile_calibration(
         builder: GraphBuilder,
         config: &CpuConfig,
         recipe: &CpuQuantization,
     ) -> Result<Self, CpuError> {
-        Self::compile_impl(builder, config, Some(recipe), true)
+        Self::compile_impl(builder, config, Some(recipe), true, None)
     }
     pub fn compile_quantized(
         builder: GraphBuilder,
         config: &CpuConfig,
         recipe: &CpuQuantization,
     ) -> Result<Self, CpuError> {
-        Self::compile_impl(builder, config, Some(recipe), false)
+        Self::compile_impl(builder, config, Some(recipe), false, None)
     }
-    fn compile_impl(
+    pub(crate) fn compile_impl(
         builder: GraphBuilder,
         config: &CpuConfig,
         recipe: Option<&CpuQuantization>,
         calibration_only: bool,
+        pool_owner: Option<&Self>,
     ) -> Result<Self, CpuError> {
         config.validate()?;
         if let Some(recipe) = recipe {
@@ -269,6 +270,8 @@ impl CpuGraph {
                 quantization.as_ptr(),
                 quantization.len(),
                 retained.as_mut_ptr(),
+                // Native construction copies the shared_ptr while this graph is borrowed.
+                pool_owner.map_or(std::ptr::null(), |owner| owner.native.as_ptr()),
             )
         })
         .ok_or_else(ffi::error)?;

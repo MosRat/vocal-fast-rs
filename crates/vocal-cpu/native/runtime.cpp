@@ -23,7 +23,8 @@ extern "C" void *vocal_cpu_create(const CpuNode *raw, size_t count,
                                   const CpuConvolution *convolution,
                                   const CpuAttention *attention,
                                   const CpuQuantization *quantization,
-                                  size_t quantization_count, uint8_t *retained) {
+                                  size_t quantization_count, uint8_t *retained,
+                                  const void *pool_owner) {
   size_t current = 0;
   try {
     require(retained && raw && count > 0 && outputs && output_count > 0, "missing graph nodes or outputs");
@@ -37,8 +38,11 @@ extern "C" void *vocal_cpu_create(const CpuNode *raw, size_t count,
                 attention->query_tile <= 32 && attention->key_tile > 0 &&
                 attention->key_tile <= 256, "invalid attention configuration");
     Concurrency concurrency(static_cast<int>(threads));
-    auto graph =
-        std::make_unique<Graph>(static_cast<int>(threads), spin_us, pin);
+    auto owner = static_cast<const Graph *>(pool_owner);
+    require(!owner || owner->pool->get_num_threads() == static_cast<int>(threads),
+            "inconsistent pipeline thread count");
+    auto graph = std::make_unique<Graph>(static_cast<int>(threads), spin_us,
+                                         pin, owner);
     auto &g = *graph;
     ThreadAffinity affinity(g.pool->caller_affinity());
     g.avx2 = avx2;

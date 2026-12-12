@@ -68,6 +68,7 @@ impl Search {
         index: &RetrievalIndex,
         frames: usize,
         cfg: &crate::CpuConfig,
+        pool: &crate::CpuGraph,
     ) -> Result<Self, CpuError> {
         use vocal_graph::{
             Precision,
@@ -91,7 +92,13 @@ impl Search {
                 .chunks_exact(dims)
                 .map(|c| c.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() as f32)
                 .collect();
-            Some(crate::CpuGraph::compile(g, cfg)?)
+            Some(crate::CpuGraph::compile_impl(
+                g,
+                cfg,
+                None,
+                false,
+                Some(pool),
+            )?)
         } else {
             None
         };
@@ -354,12 +361,12 @@ mod tests {
             threads: 6,
             ..Default::default()
         };
-        let mut search = Search::new(&ix, frames, &cfg).unwrap();
         use vocal_graph::graph::{DType, GraphBuilder};
         let g = GraphBuilder::default();
         let input = g.input("x", &[1, 2], DType::F32);
         g.mark("y", &g.leaky(&input, 0.1));
         let mut pool = crate::CpuGraph::compile(g, &cfg).unwrap();
+        let mut search = Search::new(&ix, frames, &cfg, &pool).unwrap();
         search.blend(&mut pool, &ix, &mut rows, 0.5).unwrap();
         let mut scratch = Scratch::default();
         let mut expected = queries.clone();

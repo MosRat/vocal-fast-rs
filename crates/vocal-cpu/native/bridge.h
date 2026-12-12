@@ -40,7 +40,7 @@ struct CpuConvolution {
 void *vocal_cpu_create(const CpuNode *, size_t, const uint32_t *, size_t,
                        size_t, uint32_t, bool, bool, bool, bool, bool, bool, bool,
                        uint32_t, const CpuConvolution *, const CpuAttention *,
-                       const CpuQuantization *, size_t, uint8_t *retained);
+                       const CpuQuantization *, size_t, uint8_t *retained, const void *pool_owner);
 int vocal_cpu_calibration(void *, uint32_t, float *, size_t);
 const char *vocal_cpu_implementation(void *, uint32_t);
 int vocal_cpu_parallel(void *, int, void *, void (*)(void *, int));

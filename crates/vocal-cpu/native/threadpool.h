@@ -42,5 +42,4 @@ public:
   void parallel_for(int, const std::function<void(int, int)> &) override;
   void range(size_t, size_t, const std::function<void(size_t, size_t)> &);
 };
-std::shared_ptr<Threadpool> shared_pool(int, uint32_t, bool);
 } // namespace vocal::cpu

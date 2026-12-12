@@ -128,11 +128,10 @@ impl CpuPipeline {
         calibration_only: bool,
     ) -> Result<Self, CpuError> {
         config.validate()?;
-        let compile = |g| match recipe {
-            Some(recipe) if calibration_only => CpuGraph::compile_calibration(g, &config, recipe),
-            Some(recipe) => CpuGraph::compile_quantized(g, &config, recipe),
-            None => CpuGraph::compile(g, &config),
-        };
+        // One pool per pipeline. Stages within it run sequentially and share
+        // workers, while unrelated sessions never contend for a single job slot.
+        let compile =
+            |g, owner| CpuGraph::compile_impl(g, &config, recipe, calibration_only, owner);
         let precision = PrecisionConfig::fp32();
         // The Synth metadata selects the acoustic layer before compilation.
         // Drop this temporary reference so stage packing keeps bounded lifetimes.
@@ -151,13 +150,13 @@ impl CpuPipeline {
             let frames = features.shape[1];
             g.mark("features", &features);
             drop(package);
-            (compile(g)?, frames)
+            (compile(g, None)?, frames)
         };
         let rmvpe = {
             let package = vocal_model::load_cache_shared(&sources.rmvpe)?;
             let g = crate::pitch::build_graph(&package, &config)?;
             drop(package);
-            CpuPitchStage::new(compile(g)?, config.f0.clone())
+            CpuPitchStage::new(compile(g, Some(&hubert))?, config.f0.clone())
         };
         let synth = vocal_model::load_voice_cache_shared(&sources.synth)?;
         let c = synth.validate_rvc_synth()?;
@@ -206,7 +205,7 @@ impl CpuPipeline {
         // packed oneDNN kernels during compilation.
         let index = vocal_model::RetrievalIndex::from_package(&synth)?;
         drop(synth);
-        let graph = compile(g)?;
+        let graph = compile(g, Some(&hubert))?;
         if index
             .as_ref()
             .is_some_and(|index| index.is_empty() || index.dimensions() != feature_width)
@@ -217,7 +216,7 @@ impl CpuPipeline {
         }
         let search = index
             .as_ref()
-            .map(|ix| crate::retrieval::Search::new(ix, hubert_frames, &config))
+            .map(|ix| crate::retrieval::Search::new(ix, hubert_frames, &config, &hubert))
             .transpose()?;
         Ok(Self {
             search,

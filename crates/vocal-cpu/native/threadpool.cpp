@@ -4,7 +4,6 @@
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #endif
-#include <unordered_map>
 namespace vocal::cpu {
 void Threadpool::consume() {
   active = true;
@@ -122,17 +121,5 @@ void Threadpool::range(size_t n, size_t grain,
   }
   parallel_for(jobs,
                [&](int i, int jobs) { fn(n * i / jobs, n * (i + 1) / jobs); });
-}
-std::shared_ptr<Threadpool> shared_pool(int n, uint32_t spin, bool pin) {
-  static std::mutex mutex;
-  static std::unordered_map<uint64_t, std::weak_ptr<Threadpool>> pools;
-  std::lock_guard lock(mutex);
-  uint64_t key =
-      (static_cast<uint64_t>(n) << 32) | (uint64_t(pin) << 16) | spin;
-  if (auto p = pools[key].lock())
-    return p;
-  auto p = std::make_shared<Threadpool>(n, spin, pin);
-  pools[key] = p;
-  return p;
 }
 } // namespace vocal::cpu

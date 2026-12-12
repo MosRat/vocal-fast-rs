@@ -58,6 +58,7 @@ unsafe extern "C" {
         quantization: *const Quantization,
         quantization_count: usize,
         retained: *mut u8,
+        pool_owner: *const c_void,
     ) -> *mut c_void;
     pub fn vocal_cpu_calibration(
         graph: *mut c_void,

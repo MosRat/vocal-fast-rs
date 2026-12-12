@@ -125,7 +125,7 @@ where
     F: FnMut(PipelinePrepEvent),
 {
     use vocal_model::{
-        ModelLoader, inspect_model_artifact, load_voice_cache_shared, materialize_acoustic_sources,
+        ModelLoader, SynthSource, inspect_model_artifact, materialize_acoustic_sources,
         resolve_model_path,
     };
     use vocal_tensorrt::{GraphReplayMode, PrecisionMode, RvcTrtPipelineArtifacts, RvcTrtProfile};
@@ -318,7 +318,7 @@ where
                 .is_some_and(|extension| {
                     extension.eq_ignore_ascii_case("vfr") || extension.eq_ignore_ascii_case("vfrm")
                 }) {
-                load_voice_cache_shared(&model_path)?
+                SynthSource::open(&model_path)?.weights()?
             } else {
                 let manifest = loader.load_manifest(&model_path)?;
                 let root = model_path.parent().unwrap_or_else(|| Path::new("."));

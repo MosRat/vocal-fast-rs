@@ -84,7 +84,7 @@ pub struct CpuConfig {
 impl Default for CpuConfig {
     fn default() -> Self {
         Self {
-            threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(6)),
+            threads: vocal_types::recommended_cpu_threads(),
             spin_wait_us: 0,
             pin_to_performance_cores: false,
             fuse: true,

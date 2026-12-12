@@ -1,7 +1,7 @@
 {
   "display_name": "Vocal Fast Voice Changer",
   "id": "vocal-fast-obs",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "os_arch": "windows-x64",
   "name": "Vocal Fast Voice Changer",
   "description": "Real-time AI voice conversion audio filter powered by vocal-fast-rs without virtual audio cables.",

@@ -64,7 +64,7 @@ export function createBackendConnection(state: AppState, actions: AppActions, mo
           }
         }
         if (event.sequence <= state.lastEventSequence) return;
-        if (state.lastEventSequence !== 0 && event.sequence > state.lastEventSequence + 1) void resyncSnapshot();
+        if (event.sequence > state.lastEventSequence + 1) void resyncSnapshot();
         state.lastEventSequence = event.sequence;
         if (event.type === 'boot') state.bootStatus = bootGate.observe(event.payload as BootStatus);
         if (event.type === 'snapshot') {

@@ -3,7 +3,13 @@ use crate::{
     state::UiSnapshot,
 };
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use tauri::ipc::Channel;
 
 /// Event envelope sent to the frontend.
@@ -83,6 +89,24 @@ impl BackendEvent {
         }
     }
 
+    fn supersedes(&self, previous: &Self) -> bool {
+        match (self, previous) {
+            (Self::Preparation { payload: new, .. }, Self::Preparation { payload: old, .. }) => {
+                new.operation_id == old.operation_id
+                    && new.phase == old.phase
+                    && new.revision > old.revision
+            }
+            (Self::ModelImport { payload: new, .. }, Self::ModelImport { payload: old, .. }) => {
+                new.job_id == old.job_id && new.phase == old.phase && new.revision > old.revision
+            }
+            (
+                Self::ModelDependency { payload: new, .. },
+                Self::ModelDependency { payload: old, .. },
+            ) => new.job_id == old.job_id && new.phase == old.phase && new.revision > old.revision,
+            _ => false,
+        }
+    }
+
     fn with_sequence(self, sequence: u64) -> Self {
         match self {
             Self::ModelDependency { payload, .. } => Self::ModelDependency { sequence, payload },
@@ -124,6 +148,8 @@ struct Subscriber {
     id: u64,
     channel: Channel<BackendEvent>,
     sequence: u64,
+    draining: bool,
+    queue: VecDeque<Arc<BackendEvent>>,
 }
 
 #[derive(Default)]
@@ -148,6 +174,8 @@ impl EventSink {
             id,
             channel,
             sequence: 0,
+            draining: false,
+            queue: VecDeque::new(),
         });
         Ok(())
     }
@@ -166,47 +194,61 @@ impl EventSink {
     }
 
     pub fn send_except(&self, event: BackendEvent, exclude: Option<u64>) -> GuiResult<()> {
-        // Reserve only delivered sequence numbers. Otherwise a skipped
-        // command echo would look like a dropped event and force a resync.
-        let channels: Vec<_> = self
-            .channels
-            .lock()
-            .map_err(|_| GuiError::Internal("event channel lock poisoned".into()))?
-            .iter_mut()
-            .filter(|s| Some(s.id) != exclude)
-            .map(|s| {
-                s.sequence = s.sequence.saturating_add(1);
-                (s.label.clone(), s.id, s.channel.clone(), s.sequence)
-            })
-            .collect();
-        let mut event = Some(event);
-        let mut failed = Vec::new();
-        let mut iter = channels.into_iter().peekable();
-        while let Some((label, id, channel, sequence)) = iter.next() {
-            let payload = if iter.peek().is_some() {
-                event
-                    .as_ref()
-                    .expect("event present while subscribers remain")
-                    .clone()
-            } else {
-                event.take().expect("event present for final subscriber")
-            };
-            if let Err(error) = channel.send(payload.with_sequence(sequence)) {
-                tracing::debug!(target: "vocal.gui", subscriber = %label, error = %error, "removing closed event channel");
-                failed.push((label, id));
-            }
-        }
-
-        if !failed.is_empty() {
-            let mut current = self
+        // Queue in publication order for every subscriber before any IPC call.
+        // The first writer becomes the drain owner. Concurrent and reentrant
+        // writers only append, so a slow channel cannot reorder another window.
+        let drains = {
+            let mut subscribers = self
                 .channels
                 .lock()
                 .map_err(|_| GuiError::Internal("event channel lock poisoned".into()))?;
-            current.retain(|s| {
-                !failed
-                    .iter()
-                    .any(|(failed_label, failed_id)| failed_label == &s.label && failed_id == &s.id)
-            });
+            let event = Arc::new(event);
+            let mut drains = Vec::new();
+            for sub in subscribers.iter_mut().filter(|s| Some(s.id) != exclude) {
+                // Collapse adjacent updates within a progress phase. Keep
+                // transitions and errors, assigning numbers only on delivery.
+                if let Some(last) = sub.queue.back_mut()
+                    && event.supersedes(last)
+                {
+                    *last = event.clone();
+                } else {
+                    sub.queue.push_back(event.clone());
+                }
+                if !sub.draining {
+                    sub.draining = true;
+                    drains.push((sub.id, sub.channel.clone()));
+                }
+            }
+            drains
+        };
+        for (id, channel) in drains {
+            loop {
+                let (event, sequence) = {
+                    let mut subscribers = self
+                        .channels
+                        .lock()
+                        .map_err(|_| GuiError::Internal("event channel lock poisoned".into()))?;
+                    let Some(sub) = subscribers.iter_mut().find(|s| s.id == id) else {
+                        break;
+                    };
+                    let Some(event) = sub.queue.pop_front() else {
+                        sub.draining = false;
+                        break;
+                    };
+                    sub.sequence = sub.sequence.saturating_add(1);
+                    (event, sub.sequence)
+                };
+                if let Err(error) =
+                    channel.send(Arc::unwrap_or_clone(event).with_sequence(sequence))
+                {
+                    tracing::debug!(target: "vocal.gui", subscriber = id, error = %error, "removing closed event channel");
+                    self.channels
+                        .lock()
+                        .map_err(|_| GuiError::Internal("event channel lock poisoned".into()))?
+                        .retain(|s| s.id != id);
+                    break;
+                }
+            }
         }
         Ok(())
     }
@@ -239,5 +281,58 @@ mod tests {
         assert_eq!(value["type"], "boot");
         assert_eq!(value["sequence"], 0);
         assert!(value["payload"].is_object());
+    }
+    #[test]
+    fn concurrent_publishers_preserve_sequence_even_with_a_slow_window() {
+        use std::sync::{Arc, Barrier, mpsc};
+        let sink = EventSink::default();
+        let seq = |body: tauri::ipc::InvokeResponseBody| {
+            let tauri::ipc::InvokeResponseBody::Json(j) = body else {
+                panic!()
+            };
+            serde_json::from_str::<serde_json::Value>(&j).unwrap()["sequence"]
+                .as_u64()
+                .unwrap()
+        };
+        let gate = Arc::new(Barrier::new(2));
+        let wait = gate.clone();
+        sink.attach(
+            "slow".into(),
+            Channel::new(move |body| {
+                if seq(body) == 1 {
+                    wait.wait();
+                    wait.wait();
+                }
+                Ok(())
+            }),
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        sink.attach(
+            "main".into(),
+            Channel::new(move |body| {
+                tx.send(seq(body)).unwrap();
+                Ok(())
+            }),
+        )
+        .unwrap();
+        let event = || {
+            BackendEvent::boot(crate::snapshot::UiBootStatus {
+                revision: 1,
+                phase: crate::snapshot::BootPhase::Ready,
+                message: None,
+                elapsed_ms: 0,
+                recoverable: false,
+            })
+        };
+        std::thread::scope(|s| {
+            let a = s.spawn(|| sink.send(event()).unwrap());
+            gate.wait();
+            sink.send(event()).unwrap();
+            gate.wait();
+            a.join().unwrap();
+        });
+        let delivered = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(delivered, vec![1, 2]);
     }
 }

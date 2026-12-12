@@ -472,20 +472,20 @@ fn setup_capture(
 > {
     let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
     let device = enumerator
-        .get_default_device(&Direction::Capture)
+        .get_default_device(Direction::Capture)
         .map_err(|e| e.to_string())?;
     let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
     let format = WaveFormat::new(
         32,
         32,
-        &SampleType::Float,
+        SampleType::Float,
         config.format.sample_rate as usize,
         config.format.channels as usize,
         None,
     );
     let stream_mode = stream_mode(&client, config, mode)?;
     client
-        .initialize_client(&format, &Direction::Capture, &stream_mode)
+        .initialize_client(&format, Direction::Capture, stream_mode, None)
         .map_err(|e| e.to_string())?;
     let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
     let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
@@ -512,20 +512,20 @@ fn setup_render(
 > {
     let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
     let device = enumerator
-        .get_default_device(&Direction::Render)
+        .get_default_device(Direction::Render)
         .map_err(|e| e.to_string())?;
     let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
     let format = WaveFormat::new(
         32,
         32,
-        &SampleType::Float,
+        SampleType::Float,
         config.format.sample_rate as usize,
         config.format.channels as usize,
         None,
     );
     let stream_mode = stream_mode(&client, config, mode)?;
     client
-        .initialize_client(&format, &Direction::Render, &stream_mode)
+        .initialize_client(&format, Direction::Render, stream_mode, None)
         .map_err(|e| e.to_string())?;
     let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
     let render = client.get_audiorenderclient().map_err(|e| e.to_string())?;
@@ -590,7 +590,9 @@ struct ComGuard;
 
 impl Drop for ComGuard {
     fn drop(&mut self) {
-        wasapi::deinitialize();
+        // SAFETY: Each endpoint constructs its guard only after initialize_mta
+        // succeeds and drops it on that same thread after its COM clients.
+        unsafe { wasapi::deinitialize() };
     }
 }
 
@@ -868,8 +870,7 @@ fn render_loop(
             let direct_result = match output.try_acquire() {
                 Ok(lease) => {
                     let timestamp = lease.timestamp();
-                    let write_result =
-                        render.write_to_device(frames, f32_bytes(lease.samples()), None);
+                    let write_result = render.write_to_device(f32_bytes(lease.samples()), None);
                     drop(lease);
                     write_result
                         .map(|()| Some(timestamp))
@@ -935,9 +936,7 @@ fn render_loop(
                 stats.dropped_stale,
             );
         }
-        if let Err(error) =
-            render.write_to_device(frames, f32_bytes(&samples[..sample_count]), None)
-        {
+        if let Err(error) = render.write_to_device(f32_bytes(&samples[..sample_count]), None) {
             record_error(&errors, error.to_string());
             break;
         }

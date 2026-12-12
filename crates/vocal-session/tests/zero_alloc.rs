@@ -44,15 +44,14 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn with_zero_alloc_check<R>(f: impl FnOnce() -> R) -> R {
+    static MEASURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _measure = MEASURE.lock().unwrap();
     AUDIO_THREAD_ALLOCS.store(0, Ordering::SeqCst);
     TRACK_ALLOCS.with(|flag| flag.set(true));
     let result = f();
     TRACK_ALLOCS.with(|flag| flag.set(false));
     let allocs = AUDIO_THREAD_ALLOCS.load(Ordering::SeqCst);
-    assert_eq!(
-        allocs, 0,
-        "HostPort callback performed {allocs} heap allocations"
-    );
+    assert_eq!(allocs, 0, "audio path performed {allocs} heap allocations");
     result
 }
 
@@ -118,4 +117,53 @@ fn host_port_callbacks_perform_zero_heap_allocations() {
     thread::sleep(Duration::from_millis(5));
     runtime.stop_processing().unwrap();
     session.stop();
+}
+
+#[test]
+fn passthrough_worker_reuses_its_output_across_batches() {
+    use vocal_audio::{DuplexWorkerAdapter, StreamConfig, StreamIo, WorkerSchedule};
+    use vocal_engine::{BackendKind, EngineConfig, create_engine};
+    let mut engine = create_engine(EngineConfig::portable(
+        BackendKind::Passthrough,
+        ModelDescriptor {
+            id: "zero-alloc".into(),
+            display_name: "Passthrough".into(),
+            architecture: "rvc-v2".into(),
+            sample_rate: 16000,
+            version: "v2".into(),
+        },
+    ))
+    .unwrap();
+    let format = AudioFormat::MONO_16K;
+    let stream = StreamConfig {
+        format,
+        block_frames: 160,
+        queue_blocks: 3,
+    };
+    let (mut device, mut worker) = StreamIo::new(stream).unwrap().split();
+    let mut adapter = DuplexWorkerAdapter::with_batch_frames(&worker, format, format, 160).unwrap();
+    for sequence in 0..9 {
+        device.input.try_push(&[0.25; 160]).unwrap();
+        let mut step = || {
+            adapter
+                .process_batch_into(
+                    &mut worker,
+                    WorkerSchedule::default(),
+                    |fmt, input, _, output| {
+                        engine
+                            .process_samples_into(fmt, input, sequence, Default::default(), output)
+                            .unwrap();
+                        Ok(())
+                    },
+                )
+                .unwrap()
+        };
+        let result = if sequence == 0 {
+            step()
+        } else {
+            with_zero_alloc_check(step)
+        };
+        assert_eq!(result, (160, 160));
+        assert_eq!(device.output.try_pop().unwrap().samples, [0.25; 160]);
+    }
 }

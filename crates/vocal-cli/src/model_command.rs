@@ -8,7 +8,7 @@ use std::{
 
 use serde_json::Value;
 use vocal_model::{
-    RetrievalIndex, Tensor, bundle_rvc_cache, inspect_model_artifact, load_cache, load_manifest,
+    RetrievalIndex, bundle_rvc_cache, inspect_model_artifact, load_cache, load_manifest,
     load_rvc_onnx, load_rvc_pth, load_rvc_pth_auto, write_cache,
 };
 
@@ -136,14 +136,6 @@ fn convert(input: &str, output: &str, args: &[String]) -> CliResult<()> {
         package.manifest.source = (*source).into();
     }
     if let Some(path) = options.get("--index") {
-        // Reject malformed or mismatched FAISS before writing any output.
-        if fs::metadata(path)?.len() > 2 * 1024 * 1024 * 1024 {
-            return Err("retrieval index exceeds 2 GiB".into());
-        }
-        package
-            .tensors
-            .push(Tensor::byte_tensor("aux.retrieval.faiss", fs::read(path)?));
-        RetrievalIndex::from_package(&package)?;
         package.manifest.index_file = Some(
             Path::new(path)
                 .file_name()
@@ -163,7 +155,16 @@ fn convert(input: &str, output: &str, args: &[String]) -> CliResult<()> {
     }
     package.validate_rvc_synth()?;
     publish_cache(output, |temporary| {
-        write_cache(temporary, &package)?;
+        if let Some(path) = options.get("--index") {
+            let mut input = fs::File::open(path)?;
+            let len = input.metadata()?.len();
+            if len > 2 * 1024 * 1024 * 1024 {
+                return Err("retrieval index exceeds 2 GiB".into());
+            }
+            vocal_model::write_cache_with_index(temporary, &package, &mut input, len)?;
+        } else {
+            write_cache(temporary, &package)?;
+        }
         inspect_model_artifact(temporary)?;
         Ok(())
     })?;

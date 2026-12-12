@@ -212,7 +212,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install CUDA toolkit
+      - name: Stage pinned CUDA compiler and runtime components
         shell: pwsh
         run: pwsh -NoProfile -File scripts/ci/setup-cuda-ci.ps1
 

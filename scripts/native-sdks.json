@@ -14,5 +14,9 @@
     "headerCommit": "8700779fe7a09ea7a007cf3d7ab4293c78e41017",
     "packageHash": "4e7cb7ddce8cf837a7a75dc029209b520ca0101470fcdf275c1f49736a3615b9",
     "headerHash": "21eb6af105498026ed91a6ea6deb6850c19cbf5302ec3001aee64f6ff5ec4ccd"
+  },
+  "cudaToolkit": {
+    "version": "13.4.3",
+    "manifestSha256": "1420d5c676cad98a5ff423d529f116fee92f6b99559a3afdad41e782d6a11dba"
   }
 }

@@ -134,7 +134,7 @@ try {
             $trtNoticeFiles += Get-Item -LiteralPath (Join-Path $TensorRtRoot $relative)
         }
         if ($env:CUDA_NOTICE_ROOT) {
-            foreach ($name in @('EULA.html', 'README')) {
+            foreach ($name in @('cuda_cudart-LICENSE.txt', 'libcufft-LICENSE.txt', 'cccl-LICENSE.txt', 'README')) {
                 $cudaNoticeFiles += Get-Item -LiteralPath (Join-Path $env:CUDA_NOTICE_ROOT $name)
             }
         } else {

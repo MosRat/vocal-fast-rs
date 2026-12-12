@@ -114,6 +114,15 @@ struct DependencyState {
     started: Instant,
 }
 
+impl DependencyState {
+    fn changed(&mut self) -> ModelDependencyStatus {
+        self.status.revision = self.status.revision.saturating_add(1);
+        self.status.elapsed_ms =
+            self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        self.status.clone()
+    }
+}
+
 impl DependencyManager {
     pub fn new(listener: impl Fn(ModelDependencyStatus) + Send + Sync + 'static) -> Self {
         Self {
@@ -250,26 +259,28 @@ impl DependencyManager {
     }
 
     pub fn cancel(&self, job_id: u64) -> LibraryResult<ModelDependencyStatus> {
-        {
-            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let status = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if state.status.job_id != job_id {
                 return Err(LibraryError::new(
                     "staleJob",
                     "This dependency operation is no longer current",
                 ));
             }
-            if !state.status.phase.is_active() {
+            if !state.status.phase.is_active() || state.status.phase == DependencyPhase::Cancelling
+            {
                 return Ok(state.status.clone());
             }
+            // Publish intent and phase under the same lock as worker completion.
             state
                 .cancel
                 .store(true, std::sync::atomic::Ordering::Release);
-        }
-        self.update(job_id, |state| {
-            state.phase = DependencyPhase::Cancelling;
-            state.message = "Cancelling dependency preparation".into();
-        });
-        Ok(self.status())
+            state.status.phase = DependencyPhase::Cancelling;
+            state.status.message = "Cancelling dependency preparation".into();
+            state.changed()
+        };
+        self.publish(status.clone());
+        Ok(status)
     }
 
     fn publish(&self, status: ModelDependencyStatus) {
@@ -279,17 +290,21 @@ impl DependencyManager {
     fn update(&self, job_id: u64, change: impl FnOnce(&mut ModelDependencyStatus)) {
         let status = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-            if state.status.job_id != job_id {
+            if state.status.job_id != job_id || !state.status.phase.is_active() {
                 return;
             }
-            change(&mut state.status);
-            state.status.revision = state.status.revision.saturating_add(1);
-            state.status.elapsed_ms = state
-                .started
-                .elapsed()
-                .as_millis()
-                .min(u128::from(u64::MAX)) as u64;
-            state.status.clone()
+            if state.status.phase == DependencyPhase::Cancelling {
+                // Progress may have passed its cancellation check before cancel won.
+                let mut next = state.status.clone();
+                change(&mut next);
+                if next.phase.is_active() {
+                    return;
+                }
+                state.status = next;
+            } else {
+                change(&mut state.status);
+            }
+            state.changed()
         };
         self.publish(status);
     }
@@ -772,6 +787,30 @@ mod tests {
         fs::remove_file(path).unwrap();
         fs::remove_file(sidecar).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn cancellation_and_completion_are_monotonic() {
+        for cancel_first in [false, true] {
+            let jobs = DependencyManager::new(|_| {});
+            {
+                let mut state = jobs.state.lock().unwrap();
+                state.status.job_id = 1;
+                state.status.phase = DependencyPhase::Binding;
+            }
+            if cancel_first {
+                let cancelling = jobs.cancel(1).unwrap();
+                assert_eq!(cancelling.phase, DependencyPhase::Cancelling);
+                jobs.update(1, |s| s.phase = DependencyPhase::Downloading);
+                assert_eq!(jobs.cancel(1).unwrap().revision, cancelling.revision);
+            }
+            jobs.update(1, |s| s.phase = DependencyPhase::Cancelled);
+            let done = jobs.status();
+            jobs.update(1, |s| s.phase = DependencyPhase::Binding);
+            assert_eq!(jobs.cancel(1).unwrap().phase, DependencyPhase::Cancelled);
+            assert_eq!(jobs.status().revision, done.revision);
+            assert!(!jobs.status().phase.is_active());
+        }
     }
 
     #[test]

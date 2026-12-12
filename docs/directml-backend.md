@@ -294,7 +294,7 @@ then computes distances and top-8. Per-vector norms are accumulated in F64
 once on load and stored as FP32 constants, eliminating another full bank pass.
 On the real IVF511 / 19949-vector / nprobe=1 index, the maximum list has 354
 vectors. Auto uses 354 candidates rather than 19949 per feature frame. A
-256 MiB candidate-bank bound keeps auto selection from materializing very
+64 MiB candidate-bank bound keeps auto selection from materializing very
 large padded banks; it falls back to dense search for Flat indexes, large
 nprobe or poorly pruning layouts. Explicit sparse requests exceeding the
 bound return a configuration error.

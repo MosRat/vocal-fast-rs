@@ -56,14 +56,14 @@ pub fn retrieval(
         .and_then(|n| n.checked_mul(width * 4));
     let sparse_supported = index.nlist() > 1
         && candidates < count
-        && sparse_bytes.is_some_and(|n| n <= 256 * 1024 * 1024);
+        && sparse_bytes.is_some_and(|n| n <= 64 * 1024 * 1024);
     let sparse =
         match search {
             crate::RetrievalSearch::Dense => false,
             crate::RetrievalSearch::Auto => sparse_supported,
             crate::RetrievalSearch::Sparse if sparse_supported => true,
             _ => return Err(GraphError::Config(
-                "sparse IVF candidates exceed the 256 MiB window bound or cannot prune this index"
+                "sparse IVF candidates exceed the 64 MiB window bound or cannot prune this index"
                     .into(),
             )),
         };

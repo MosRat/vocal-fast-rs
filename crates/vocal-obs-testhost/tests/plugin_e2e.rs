@@ -78,16 +78,13 @@ fn obs_plugin_loads_external_core_and_streams_planar_audio_end_to_end() {
 
     let stage = TestDir::new("vocal-obs-e2e");
     let plugin_dir = stage.0.join("plugin");
-    let runtime_dir = stage.0.join("runtime");
-
-    // Stage stub obs.dll + vocal-fast-obs.dll in plugin_dir, and vocal_fast_core.dll
-    // in a completely separate runtime_dir linked via runtime-pointer.json.
+    // Match production's external runtime pointer. Copying only the core DLL
+    // strands its oneDNN, DirectML and TensorRT imports in the build directory.
+    let runtime_dir = core_src.parent().expect("core DLL has a directory");
     let staged_obs = plugin_dir.join("obs.dll");
     let staged_plugin = plugin_dir.join("vocal-fast-obs.dll");
-    let staged_core = runtime_dir.join("vocal_fast_core.dll");
     copy_file(&stub_obs_src, &staged_obs);
     copy_file(&plugin_src, &staged_plugin);
-    copy_file(&core_src, &staged_core);
 
     let pointer = serde_json::json!({
         "runtimeDir": runtime_dir.display().to_string(),

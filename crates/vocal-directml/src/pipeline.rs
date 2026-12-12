@@ -169,21 +169,20 @@ pub(crate) fn frontend(
 }
 impl DirectMlPipeline {
     pub fn from_sources(sources: &DirectMlSources) -> Result<Self, DirectMlError> {
+        let source = vocal_model::SynthSource::open(&sources.synth)?;
         let (_, _, sc) = vocal_model::read_rvc_synth_header(&sources.synth)?;
         let prepared = Self::prepare(
             sc,
-            || vocal_model::load_voice_cache_shared(&sources.synth),
+            || source.weights(),
             || vocal_model::load_cache_shared(&sources.hubert),
             || vocal_model::load_cache_shared(&sources.rmvpe),
             || -> Result<_, DirectMlError> {
                 if !sources.enable_retrieval {
                     return Ok(None);
                 }
-                RetrievalIndex::from_vfrm_path(&sources.synth)?
-                    .map(Some)
-                    .ok_or_else(|| {
-                        DirectMlError::Config("retrieval enabled without an index in VFRM".into())
-                    })
+                source.index()?.map(Some).ok_or_else(|| {
+                    DirectMlError::Config("retrieval enabled without an index in VFRM".into())
+                })
             },
             sources.config.clone(),
         )?;

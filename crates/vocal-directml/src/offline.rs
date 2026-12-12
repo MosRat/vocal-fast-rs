@@ -54,14 +54,15 @@ impl DirectMlOfflineGraph {
                 "offline graphs require full context and no tail crop".into(),
             ));
         }
-        let synth = vocal_model::load_voice_cache_shared(&sources.synth)?;
+        let source = vocal_model::SynthSource::open(&sources.synth)?;
+        let synth = source.weights()?;
         let hubert = vocal_model::load_cache_shared(&sources.hubert)?;
         let rmvpe = vocal_model::load_cache_shared(&sources.rmvpe)?;
         let c = synth.validate_rvc_synth()?;
         let version = vocal_model::RvcVersion::from_feature_width(c.feature_width)?;
         hubert.validate_hubert_for_rvc(version)?;
         let index = if sources.enable_retrieval {
-            RetrievalIndex::from_package(&synth)?
+            source.index()?
         } else {
             None
         };

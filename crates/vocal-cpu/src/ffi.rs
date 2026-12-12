@@ -66,6 +66,12 @@ unsafe extern "C" {
         channels: usize,
     ) -> i32;
     pub fn vocal_cpu_implementation(graph: *mut c_void, id: u32) -> *const c_char;
+    pub fn vocal_cpu_parallel(
+        graph: *mut c_void,
+        jobs: i32,
+        data: *mut c_void,
+        task: unsafe extern "C" fn(*mut c_void, i32),
+    ) -> i32;
     pub fn vocal_cpu_run(graph: *mut c_void, bindings: *const Binding, count: usize) -> i32;
     pub fn vocal_cpu_output(graph: *mut c_void, id: u32, data: *mut u8, bytes: usize) -> i32;
     pub fn vocal_cpu_node_ms(graph: *mut c_void, id: u32) -> f64;

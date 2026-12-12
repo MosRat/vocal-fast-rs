@@ -30,6 +30,7 @@ pub struct CpuPipeline {
     rmvpe: CpuPitchStage,
     synth: CpuGraph,
     index: Option<vocal_model::RetrievalIndex>,
+    search: Option<crate::retrieval::Search>,
     random: Vec<f32>,
     noise: Vec<f32>,
     seed: u64,
@@ -44,8 +45,6 @@ struct PipelineBuffers {
     pitchf: Vec<f32>,
     feats: Vec<f32>,
     pitch_bytes: Vec<u8>,
-    retrieval_lists: Vec<(f32, usize)>,
-    retrieval_accum: Vec<f64>,
 }
 pub struct CpuPipelineOutput {
     pub audio: Vec<f32>,
@@ -194,13 +193,18 @@ impl CpuPipeline {
         let graph = compile(g)?;
         if index
             .as_ref()
-            .is_some_and(|index| index.dimensions() != feature_width)
+            .is_some_and(|index| index.is_empty() || index.dimensions() != feature_width)
         {
             return Err(CpuError::Config(
                 "retrieval index dimensions disagree with RVC model version".into(),
             ));
         }
+        let search = index
+            .as_ref()
+            .map(|ix| crate::retrieval::Search::new(ix, hubert_frames, &config))
+            .transpose()?;
         Ok(Self {
+            search,
             config,
             sample_rate: c.sample_rate,
             frames,
@@ -307,24 +311,16 @@ impl CpuPipeline {
             pitchf,
             feats,
             pitch_bytes,
-            retrieval_lists,
-            retrieval_accum,
         } = &mut self.buffers;
         let retrieval_active = self.index.is_some() && conversion.index_ratio > 0.;
         if let Some(index) = &self.index
             && conversion.index_ratio > 0.
         {
             features.copy_from_slice(raw);
-            for row in features.chunks_exact_mut(self.feature_width) {
-                crate::retrieval::blend_with_scratch(
-                    index,
-                    row,
-                    conversion.index_ratio,
-                    self.config.avx2,
-                    retrieval_lists,
-                    retrieval_accum,
-                )?;
-            }
+            self.search
+                .as_mut()
+                .expect("search prepared with index")
+                .blend(&mut self.hubert, index, features, conversion.index_ratio)?;
         }
         let retrieval_ms = stage.elapsed().as_secs_f64() * 1000.;
         let stage = Instant::now();

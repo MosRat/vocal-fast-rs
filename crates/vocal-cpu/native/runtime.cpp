@@ -302,6 +302,17 @@ extern "C" void *vocal_cpu_create(const CpuNode *raw, size_t count,
     return nullptr;
   }
 }
+extern "C" int vocal_cpu_parallel(void *ptr, int jobs, void *data,
+                                  void (*task)(void *, int)) {
+  try {
+    auto &g = *static_cast<Graph *>(ptr);
+    g.pool->parallel_for(jobs, [&](int i, int) { task(data, i); });
+    return 0;
+  } catch (...) {
+    return -1;
+  }
+}
+
 extern "C" int vocal_cpu_run(void *ptr, const CpuBinding *bindings,
                              size_t count) {
   size_t current = 0;

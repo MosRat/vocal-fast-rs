@@ -73,6 +73,51 @@ impl CpuGraph {
         unsafe { ffi::vocal_cpu_memory(self.native.as_ptr(), &mut memory) };
         memory
     }
+    /// Run disjoint jobs synchronously on the existing oneDNN pool.
+    pub(crate) fn parallel<T: Send>(
+        &mut self,
+        jobs: &mut [T],
+        run: fn(&mut T),
+    ) -> Result<(), CpuError> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Work<T> {
+            jobs: *mut T,
+            run: fn(&mut T),
+            failed: AtomicBool,
+        }
+        unsafe extern "C" fn invoke<T>(ptr: *mut c_void, i: i32) {
+            // SAFETY: parallel_for calls each job index exactly once, then joins
+            // all participants before the stack descriptor or slice expires.
+            let work = unsafe { &*ptr.cast::<Work<T>>() };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (work.run)(unsafe { &mut *work.jobs.add(i as usize) });
+            }))
+            .is_err()
+            {
+                work.failed.store(true, Ordering::Relaxed);
+            }
+        }
+        let mut work = Work {
+            jobs: jobs.as_mut_ptr(),
+            run,
+            failed: AtomicBool::new(false),
+        };
+        let count = i32::try_from(jobs.len())
+            .map_err(|_| CpuError::Config("too many retrieval jobs".into()))?;
+        let rc = unsafe {
+            ffi::vocal_cpu_parallel(
+                self.native.as_ptr(),
+                count,
+                std::ptr::from_mut(&mut work).cast(),
+                invoke::<T>,
+            )
+        };
+        if rc != 0 || work.failed.load(Ordering::Relaxed) {
+            return Err(CpuError::Runtime("CPU parallel job failed".into()));
+        }
+        Ok(())
+    }
+
     pub fn compile(builder: GraphBuilder, config: &CpuConfig) -> Result<Self, CpuError> {
         Self::compile_impl(builder, config, None, false)
     }

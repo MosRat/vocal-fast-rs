@@ -49,31 +49,175 @@ unsafe fn avx2_l2(a: &[f32], b: &[f32]) -> f32 {
     }
     lanes.iter().sum::<f32>() + scalar_l2(&a[i..], &b[i..])
 }
-pub(crate) fn blend_with_scratch(
+#[derive(Default)]
+struct Scratch {
+    lists: Vec<(f32, usize)>,
+    accum: Vec<f64>,
+}
+
+pub(crate) struct Search {
+    coarse: Option<crate::CpuGraph>,
+    norms: Vec<f32>,
+    scores: Vec<f32>,
+    workers: Vec<Scratch>,
+    simd: bool,
+}
+
+impl Search {
+    pub(crate) fn new(
+        index: &RetrievalIndex,
+        frames: usize,
+        cfg: &crate::CpuConfig,
+    ) -> Result<Self, CpuError> {
+        use vocal_graph::{
+            Precision,
+            graph::{DType, GraphBuilder},
+        };
+        let dims = index.dimensions();
+        let lists = index.nlist();
+        let mut norms = Vec::new();
+        // Keep scratch bounded for unusual IVF directories. Flat and multi-
+        // probe indexes still use parallel exact L2 on the original vectors.
+        let coarse = if index.nprobe() == 1
+            && lists > 1
+            && frames.saturating_mul(lists) <= 4 * 1024 * 1024
+        {
+            let g = GraphBuilder::default();
+            let queries = g.input("q", &[frames, dims], DType::F32);
+            let centroids = g.constant(index.centroids(), &[lists, dims], Precision::Fp32);
+            g.mark("dots", &g.matmul(&queries, &centroids, true));
+            norms = index
+                .centroids()
+                .chunks_exact(dims)
+                .map(|c| c.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() as f32)
+                .collect();
+            Some(crate::CpuGraph::compile(g, cfg)?)
+        } else {
+            None
+        };
+        #[cfg(target_arch = "x86_64")]
+        let simd = cfg.avx2
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let simd = false;
+        Ok(Self {
+            coarse,
+            norms,
+            scores: Vec::new(),
+            workers: (0..cfg.threads.min(frames))
+                .map(|_| Scratch::default())
+                .collect(),
+            simd,
+        })
+    }
+
+    pub(crate) fn blend(
+        &mut self,
+        pool: &mut crate::CpuGraph,
+        index: &RetrievalIndex,
+        rows: &mut [f32],
+        ratio: f32,
+    ) -> Result<(), CpuError> {
+        if let Some(graph) = &mut self.coarse {
+            graph.run_f32_into(
+                &[("q", crate::runtime::bytes(rows))],
+                "dots",
+                &mut self.scores,
+            )?;
+        }
+        let width = index.dimensions();
+        let block = (rows.len() / width).div_ceil(self.workers.len());
+        let mut parts = rows
+            .chunks_mut(block * width)
+            .zip(&mut self.workers)
+            .enumerate();
+        // CpuConfig limits threads to 256. Keep job descriptors on the stack.
+        assert!(parts.len() <= 256);
+        let mut jobs: [Option<Job<'_>>; 256] = std::array::from_fn(|_| {
+            parts.next().map(|(i, (rows, scratch))| {
+                let start = i * block * self.norms.len();
+                let dots = &self.scores[start..start + rows.len() / width * self.norms.len()];
+                Job {
+                    index,
+                    rows,
+                    ratio,
+                    dots,
+                    norms: &self.norms,
+                    scratch,
+                    simd: self.simd,
+                }
+            })
+        });
+        let count = jobs.iter().take_while(|job| job.is_some()).count();
+        pool.parallel(&mut jobs[..count], |job| job.as_mut().unwrap().run())
+    }
+}
+
+struct Job<'a> {
+    index: &'a RetrievalIndex,
+    rows: &'a mut [f32],
+    ratio: f32,
+    dots: &'a [f32],
+    norms: &'a [f32],
+    scratch: &'a mut Scratch,
+    simd: bool,
+}
+impl Job<'_> {
+    fn run(&mut self) {
+        let dims = self.index.dimensions();
+        for (i, row) in self.rows.chunks_exact_mut(dims).enumerate() {
+            let n = self.norms.len();
+            let list = nearest_list(&self.dots[i * n..(i + 1) * n], self.norms);
+            #[cfg(target_arch = "x86_64")]
+            if self.simd {
+                // SAFETY: features detected once when constructing Search.
+                blend_row(
+                    self.index,
+                    row,
+                    self.ratio,
+                    self.scratch,
+                    list,
+                    |a, b| unsafe { avx2_l2(a, b) },
+                );
+                continue;
+            }
+            blend_row(self.index, row, self.ratio, self.scratch, list, scalar_l2);
+        }
+    }
+}
+
+// The query norm is common to all lists. Recheck close scores with direct
+// squared differences to avoid cancellation changing ties near a boundary.
+fn nearest_list(dots: &[f32], norms: &[f32]) -> Option<usize> {
+    let (mut best, mut second, mut id, mut scale) = (f32::INFINITY, f32::INFINITY, 0, 0f32);
+    for (i, (&dot, &norm)) in dots.iter().zip(norms).enumerate() {
+        let score = norm - 2. * dot;
+        if !score.is_finite() {
+            return None;
+        }
+        scale = scale.max(norm + 2. * dot.abs());
+        if score < best {
+            second = best;
+            best = score;
+            id = i;
+        } else {
+            second = second.min(score);
+        }
+    }
+    (second - best > 0.0001 * scale).then_some(id)
+}
+
+fn blend_row(
     index: &RetrievalIndex,
     row: &mut [f32],
     ratio: f32,
-    simd: bool,
-    lists: &mut Vec<(f32, usize)>,
-    accum: &mut Vec<f64>,
-) -> Result<(), CpuError> {
+    scratch: &mut Scratch,
+    list: Option<usize>,
+    distance: impl Fn(&[f32], &[f32]) -> f32,
+) {
+    let Scratch { lists, accum } = scratch;
     let dims = index.dimensions();
-    if row.len() != dims || index.is_empty() {
-        return Err(CpuError::Config(
-            "invalid retrieval dimensions or empty index".into(),
-        ));
-    }
-    let mut distance: fn(&[f32], &[f32]) -> f32 = scalar_l2;
-    #[cfg(target_arch = "x86_64")]
-    if simd
-        && std::arch::is_x86_feature_detected!("avx2")
-        && std::arch::is_x86_feature_detected!("fma")
-    {
-        distance = |a, b| unsafe { avx2_l2(a, b) };
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = simd;
-
     let nprobe = index.nprobe().min(index.nlist());
     let mut best = [(f32::INFINITY, usize::MAX); 8];
     let offsets = index.offsets();
@@ -90,7 +234,9 @@ pub(crate) fn blend_with_scratch(
         }
     };
 
-    if nprobe == 1 {
+    if let Some(list) = list {
+        scan_list(list);
+    } else if nprobe == 1 {
         let mut best_list = (f32::INFINITY, 0usize);
         for (id, centroid) in index.centroids().chunks_exact(dims).enumerate() {
             let d = distance(row, centroid);
@@ -123,7 +269,7 @@ pub(crate) fn blend_with_scratch(
     let count = best.iter().take_while(|v| v.1 != usize::MAX).count();
     if count == 0 {
         // Empty IVF lists leave the query unblended, matching TRT and DirectML.
-        return Ok(());
+        return;
     }
     let mut weights = [0f64; 8];
     for (w, (score, _)) in weights.iter_mut().zip(&best[..count]) {
@@ -145,7 +291,6 @@ pub(crate) fn blend_with_scratch(
     for (value, &retrieved) in row.iter_mut().zip(accum.iter()) {
         *value = *value * keep + (retrieved as f32) * ratio;
     }
-    Ok(())
 }
 #[cfg(test)]
 mod tests {
@@ -161,5 +306,99 @@ mod tests {
             let expected = scalar_l2(&a[1..], &b[1..]);
             assert!((actual - expected).abs() < expected * 1e-5);
         }
+    }
+
+    fn compare_search(n: usize, d: usize, frames: usize, rounds: usize, probes: u64) {
+        fn header(b: &mut Vec<u8>, kind: &[u8], dims: usize, count: usize) {
+            b.extend(kind);
+            b.extend((dims as i32).to_le_bytes());
+            b.extend((count as u64).to_le_bytes());
+            b.extend([0; 16]);
+            b.push(1);
+            b.extend(1i32.to_le_bytes());
+        }
+        let mut b = Vec::new();
+        header(&mut b, b"IwFl", d, n);
+        b.extend((n as u64).to_le_bytes());
+        b.extend(probes.to_le_bytes());
+        header(&mut b, b"IxF2", d, n);
+        b.extend(((n * d) as u64).to_le_bytes());
+        let mut seed = 5u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed as f32 / u32::MAX as f32 - 0.5
+        };
+        for _ in 0..n * d {
+            b.extend(next().to_le_bytes());
+        }
+        b.push(0);
+        b.extend(0u64.to_le_bytes());
+        b.extend(b"ilar");
+        b.extend((n as u64).to_le_bytes());
+        b.extend(((d * 4) as u64).to_le_bytes());
+        b.extend(b"full");
+        b.extend((n as u64).to_le_bytes());
+        for _ in 0..n {
+            b.extend(1u64.to_le_bytes());
+        }
+        for i in 0..n {
+            for _ in 0..d {
+                b.extend(next().to_le_bytes());
+            }
+            b.extend((i as u64).to_le_bytes());
+        }
+        let ix = RetrievalIndex::from_faiss(&b).unwrap();
+        let queries: Vec<_> = (0..frames * d).map(|_| next()).collect();
+        let mut rows = queries.clone();
+        let cfg = crate::CpuConfig {
+            threads: 6,
+            ..Default::default()
+        };
+        let mut search = Search::new(&ix, frames, &cfg).unwrap();
+        use vocal_graph::graph::{DType, GraphBuilder};
+        let g = GraphBuilder::default();
+        let input = g.input("x", &[1, 2], DType::F32);
+        g.mark("y", &g.leaky(&input, 0.1));
+        let mut pool = crate::CpuGraph::compile(g, &cfg).unwrap();
+        search.blend(&mut pool, &ix, &mut rows, 0.5).unwrap();
+        let mut scratch = Scratch::default();
+        let mut expected = queries.clone();
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            expected.copy_from_slice(&queries);
+            for row in expected.chunks_mut(d) {
+                #[cfg(target_arch = "x86_64")]
+                if search.simd {
+                    blend_row(&ix, row, 0.5, &mut scratch, None, |a, b| unsafe {
+                        avx2_l2(a, b)
+                    });
+                    continue;
+                }
+                blend_row(&ix, row, 0.5, &mut scratch, None, scalar_l2);
+            }
+        }
+        let serial = start.elapsed() / rounds as u32;
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            rows.copy_from_slice(&queries);
+            search.blend(&mut pool, &ix, &mut rows, 0.5).unwrap();
+        }
+        eprintln!(
+            "CPU retrieval {frames} x {d}, {n} lists: serial {serial:?}, batched {:?}",
+            start.elapsed() / rounds as u32
+        );
+        assert_eq!(rows, expected);
+    }
+    #[test]
+    fn batched_search_matches_direct_l2() {
+        assert_eq!(nearest_list(&[1., 1.], &[1., 1.]), None);
+        for probes in [1, 2] {
+            compare_search(31, 32, 17, 2, probes);
+        }
+    }
+    #[test]
+    #[ignore = "synthetic retrieval timing"]
+    fn benchmark_ivf() {
+        compare_search(2048, 768, 140, 15, 1);
     }
 }

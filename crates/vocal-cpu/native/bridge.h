@@ -43,6 +43,7 @@ void *vocal_cpu_create(const CpuNode *, size_t, const uint32_t *, size_t,
                        const CpuQuantization *, size_t, uint8_t *retained);
 int vocal_cpu_calibration(void *, uint32_t, float *, size_t);
 const char *vocal_cpu_implementation(void *, uint32_t);
+int vocal_cpu_parallel(void *, int, void *, void (*)(void *, int));
 int vocal_cpu_run(void *, const CpuBinding *, size_t);
 int vocal_cpu_output(void *, uint32_t, uint8_t *, size_t);
 double vocal_cpu_node_ms(void *, uint32_t);

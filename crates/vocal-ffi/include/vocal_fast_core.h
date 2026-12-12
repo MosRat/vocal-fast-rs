@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define VF_CORE_ABI_MAJOR 1u
-#define VF_CORE_ABI_MINOR 0u
+#define VF_CORE_ABI_MINOR 1u
 #define VF_MAX_CHANNELS 8u
 
 typedef enum VfStatus {
@@ -68,7 +68,7 @@ typedef struct VfProcessReport {
     uint32_t input_overflows;
     uint8_t passthrough;
     uint8_t priming;
-    uint8_t _pad[2];
+    uint16_t latency_100us; /* active port latency, saturated, 0 on ABI 1.0 */
 } VfProcessReport;
 
 typedef struct VfSessionStatus {

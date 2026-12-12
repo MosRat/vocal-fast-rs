@@ -483,7 +483,7 @@ impl SessionInner {
             input_overflows: report.input_overflows.min(u32::MAX as usize) as u32,
             passthrough: u8::from(report.passthrough),
             priming: u8::from(report.priming),
-            _pad: [0; 2],
+            latency_100us: (port.nominal_latency_ms() * 10.0).round() as u16,
         })
     }
 
@@ -535,7 +535,7 @@ impl SessionInner {
             input_overflows: report.input_overflows.min(u32::MAX as usize) as u32,
             passthrough: u8::from(report.passthrough),
             priming: u8::from(report.priming),
-            _pad: [0; 2],
+            latency_100us: (port.nominal_latency_ms() * 10.0).round() as u16,
         })
     }
 

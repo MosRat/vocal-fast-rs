@@ -163,6 +163,8 @@ fn dynamic_dll_abi_round_trip_multi_session_and_error_guards() {
     let mut ch0 = vec![0.42_f32; 1024];
     let mut ch1 = vec![-0.42_f32; 1024];
     let ptrs = [ch0.as_mut_ptr(), ch1.as_mut_ptr()];
+    assert_eq!(std::mem::size_of::<VfProcessReport>(), 16);
+    assert_eq!(std::mem::offset_of!(VfProcessReport, latency_100us), 14);
     let mut report = VfProcessReport::default();
     assert_eq!(
         unsafe { (api.session_process_planar)(session_a, ptrs.as_ptr(), 2, 1024, &mut report) },
@@ -214,6 +216,10 @@ fn dynamic_dll_abi_round_trip_multi_session_and_error_guards() {
         };
         assert_eq!(rc, VfStatus::Ok);
         assert_eq!(report.passthrough, 0);
+        assert_eq!(
+            report.latency_100us,
+            (running_status.nominal_latency_ms * 10.0).round() as u16
+        );
         if report.priming == 0 && ch0[..frames].iter().all(|s| (*s - 0.5).abs() < 0.02) {
             received = true;
             break;

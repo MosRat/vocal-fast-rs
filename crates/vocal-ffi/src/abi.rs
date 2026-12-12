@@ -7,7 +7,7 @@
 use std::ffi::{c_char, c_void};
 
 pub const VF_CORE_ABI_MAJOR: u32 = 1;
-pub const VF_CORE_ABI_MINOR: u32 = 0;
+pub const VF_CORE_ABI_MINOR: u32 = 1;
 
 /// Maximum planar channels supported on the stack inside `process_planar`.
 pub const VF_MAX_CHANNELS: usize = 8;
@@ -121,7 +121,8 @@ pub struct VfProcessReport {
     pub input_overflows: u32,
     pub passthrough: u8,
     pub priming: u8,
-    pub _pad: [u8; 2],
+    /// Active port latency in 100 microsecond units (formerly reserved).
+    pub latency_100us: u16,
 }
 
 /// Lightweight status snapshot for host UI polling (never called on audio thread).

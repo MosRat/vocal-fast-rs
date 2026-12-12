@@ -44,3 +44,5 @@ pub use state::{
     RuntimeEngineStatus, RuntimeErrorInfo, RuntimeMetrics, RuntimeSnapshot,
 };
 pub use vocal_model::ModelArtifactKind;
+#[cfg(feature = "tensorrt-rtx")]
+pub use vocal_tensorrt::RUNTIME_DLL as TENSORRT_RUNTIME_DLL;

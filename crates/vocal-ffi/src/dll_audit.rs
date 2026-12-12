@@ -12,7 +12,11 @@ use std::path::{Path, PathBuf};
 use crate::abi::VfLogLevel;
 use crate::logging::HostLogger;
 
-const WATCHED_RUNTIME_DLLS: &[&str] = &["DirectML.dll", "tensorrt_rtx_1_6.dll"];
+const WATCHED_RUNTIME_DLLS: &[&str] = &[
+    "DirectML.dll",
+    #[cfg(feature = "tensorrt-rtx")]
+    vocal_runtime::TENSORRT_RUNTIME_DLL,
+];
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

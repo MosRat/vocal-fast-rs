@@ -291,7 +291,7 @@ where
 
     let build_json = serde_json::to_vec(&trt.build)?;
     let profile_json = serde_json::to_vec(&trt.profile)?;
-    let runtime_dll_meta = loaded_module_metadata("tensorrt_rtx_1_6.dll");
+    let runtime_dll_meta = loaded_module_metadata(vocal_tensorrt::RUNTIME_DLL);
     let source_meta = [
         file_fingerprint_meta(&model_path)?,
         file_fingerprint_meta(&hubert_source)?,
@@ -468,7 +468,7 @@ fn file_fingerprint_meta(path: &Path) -> RuntimeResult<FileFingerprintMeta> {
     })
 }
 
-/// Resolve metadata of an already-loaded runtime DLL (e.g. `tensorrt_rtx_1_6.dll`)
+/// Resolve metadata of an already-loaded runtime DLL
 /// so the desktop app and the OBS plugin hash the exact same binary even when
 /// `current_exe()` differs (`vocal-fast.exe` vs `obs64.exe`).
 #[cfg(any(test, feature = "tensorrt-rtx"))]

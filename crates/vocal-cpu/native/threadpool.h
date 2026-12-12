@@ -39,6 +39,9 @@ public:
   uintptr_t caller_affinity() const { return masks.empty() ? 0 : masks[0]; }
   bool get_in_parallel() const override { return active; }
   uint64_t get_flags() const override { return 0; }
+  // oneDNN 3.14 calls wait() on its threadpool interface. parallel_for
+  // joins all work before returning. Older headers have no virtual wait().
+  void wait() {}
   void parallel_for(int, const std::function<void(int, int)> &) override;
   void range(size_t, size_t, const std::function<void(size_t, size_t)> &);
 };

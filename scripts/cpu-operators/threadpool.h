@@ -57,6 +57,9 @@ public:
   int get_num_threads() const override { return count; }
   bool get_in_parallel() const override { return active; }
   uint64_t get_flags() const override { return 0; }
+  // oneDNN 3.14 calls wait() on its threadpool interface. parallel_for
+  // joins all work before returning. Older headers have no virtual wait().
+  void wait() {}
   void parallel_for(int n, const std::function<void(int, int)> &fn) override {
     if (active || count == 1 || n == 1) {
       for (int i = 0; i < n; ++i)

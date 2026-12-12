@@ -21,12 +21,16 @@ foreach ($entry in $vcEnvironment) {
         [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
     }
 }
-$source = Join-Path $cache 'onednn-3.10.2'
+$pin = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'native-sdks.json') | ConvertFrom-Json).oneDnn
+$source = Join-Path $cache "onednn-$($pin.version)"
 if (-not (Test-Path (Join-Path $source 'CMakeLists.txt'))) {
-    & git clone --depth 1 --branch v3.10.2 https://github.com/uxlfoundation/oneDNN.git $source
+    & git clone --depth 1 --branch "v$($pin.version)" https://github.com/uxlfoundation/oneDNN.git $source
     if ($LASTEXITCODE -ne 0) { throw 'oneDNN download failed' }
 }
-$build = Join-Path $cache 'onednn-build'
+$revision = & git -C $source rev-parse HEAD
+if ($LASTEXITCODE -ne 0 -or $revision -ne $pin.commit) { throw "Unexpected oneDNN revision at $source" }
+# CMake caches the absolute source directory, so an upgrade needs a fresh build tree.
+$build = Join-Path $cache "onednn-build-$($pin.version)"
 $install = Join-Path $cache 'onednn'
 & cmake -S $source -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=$install" `
     -DDNNL_CPU_RUNTIME=THREADPOOL -DDNNL_GPU_RUNTIME=NONE -DONEDNN_BUILD_GRAPH=OFF `
@@ -39,6 +43,7 @@ if ($LASTEXITCODE -ne 0) { throw 'oneDNN configure failed' }
 if ($LASTEXITCODE -ne 0) { throw 'oneDNN build failed' }
 & cmake --install $build
 if ($LASTEXITCODE -ne 0) { throw 'oneDNN install failed' }
+Set-Content -LiteralPath (Join-Path $install 'vocal-fast-revision.txt') -Value $pin.commit -Encoding ascii
 if (-not $SdkOnly) {
     $benchmarkBuild = Join-Path $cache 'benchmark-build'
     $providerArgs = @('-DVOCAL_BENCH_LEGACY_PROVIDERS=OFF')

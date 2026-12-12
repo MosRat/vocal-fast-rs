@@ -308,6 +308,7 @@ pub struct DuplexWorkerAdapter {
     logical_output_format: AudioFormat,
     batch_samples: usize,
     input_batch: Vec<f32>,
+    converted: Vec<f32>,
     input_timestamp: AudioTimestamp,
     pending_render: Vec<f32>,
     render_offset: usize,
@@ -401,6 +402,7 @@ impl DuplexWorkerAdapter {
             logical_output_scratch,
             logical_output_format,
             batch_samples,
+            converted: allocate_samples(batch_samples.max(input_batch.capacity()))?,
             input_batch,
             input_timestamp: AudioTimestamp::ZERO,
             pending_render,
@@ -447,6 +449,20 @@ impl DuplexWorkerAdapter {
         schedule: WorkerSchedule,
         process: impl FnOnce(AudioFormat, &[f32], bool) -> Result<Vec<f32>, AudioError>,
     ) -> Result<(usize, usize), AudioError> {
+        self.process_batch_into(worker, schedule, |format, input, gap, output| {
+            *output = process(format, input, gap)?;
+            Ok(())
+        })
+    }
+
+    /// Reuse the conversion buffer across batches. The callback fills the
+    /// cleared output with exactly one interleaved sample per input sample.
+    pub fn process_batch_into(
+        &mut self,
+        worker: &mut WorkerIo,
+        schedule: WorkerSchedule,
+        process: impl FnOnce(AudioFormat, &[f32], bool, &mut Vec<f32>) -> Result<(), AudioError>,
+    ) -> Result<(usize, usize), AudioError> {
         let started = std::time::Instant::now();
         self.sync_epoch(worker.input.epoch());
         let published = self.publish_pending(worker, schedule.timeout)?;
@@ -475,10 +491,13 @@ impl DuplexWorkerAdapter {
         if target == 0 || self.input_batch.len() < target {
             return Ok((input_frames, published));
         }
-        let converted = process(
+        let converted = &mut self.converted;
+        converted.clear();
+        process(
             self.processing,
             &self.input_batch[..target],
             self.discontinuity,
+            converted,
         )?;
         self.discontinuity = false;
         if converted.len() != target {
@@ -506,12 +525,12 @@ impl DuplexWorkerAdapter {
             self.render_timestamp = batch_timestamp;
         }
         if let Some(converter) = &mut self.logical_output_converter {
-            converter.process(&converted, &mut self.logical_output_scratch)?;
+            converter.process(converted, &mut self.logical_output_scratch)?;
             self.output_converter
                 .process_append(&self.logical_output_scratch, &mut self.pending_render)?;
         } else {
             self.output_converter
-                .process_append(&converted, &mut self.pending_render)?;
+                .process_append(converted, &mut self.pending_render)?;
         }
         let remaining = schedule
             .timeout

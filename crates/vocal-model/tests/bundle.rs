@@ -269,10 +269,17 @@ fn inventory_selective_load_and_extraction_preserve_components() {
         [1, 2, 3, 4]
     );
     assert!(voice.validate_rvc_synth().is_ok());
+    let synth = cache
+        .load_synth(&fixture.bundle, &ModelLoadConfig::default())
+        .unwrap();
+    assert!(synth.validate_rvc_synth().is_ok());
+    assert!(synth.tensor("aux.retrieval.faiss").is_none());
+    assert!(synth.tensor(HUBERT_BUNDLE_TENSOR).is_none());
+    assert!(synth.tensor(RMVPE_BUNDLE_TENSOR).is_none());
     assert_eq!(
         cache.len(),
-        2,
-        "full and voice-only cache entries must be distinct"
+        3,
+        "each tensor selection has its own cache entry"
     );
     let paths = materialize_acoustic_sources(&fixture.bundle, fixture.root.join("cache")).unwrap();
     assert_eq!(
@@ -389,4 +396,25 @@ fn inventory_rejects_oversized_directory_and_truncated_payload_before_loading() 
         .unwrap();
     assert!(inspect_model_artifact(&path).is_err());
     assert!(load_cache(&path).is_err());
+}
+
+#[test]
+fn separately_streamed_index_must_belong_to_the_same_file_revision() {
+    let fixture = Fixture::new();
+    let source = vocal_model::SynthSource::open(&fixture.bundle).unwrap();
+    assert!(
+        source
+            .weights()
+            .unwrap()
+            .tensor("aux.retrieval.faiss")
+            .is_none()
+    );
+    fs::write(&fixture.bundle, b"replaced").unwrap();
+    assert!(
+        source
+            .index()
+            .unwrap_err()
+            .to_string()
+            .contains("changed during load")
+    );
 }

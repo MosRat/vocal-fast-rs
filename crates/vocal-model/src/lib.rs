@@ -35,7 +35,8 @@ pub use acoustic::{
     HubertFeatureMode,
 };
 pub use bundle::{bundle_rvc_cache, materialize_acoustic_sources};
-pub use cache::{ModelPackageCache, shared_model_cache};
+use cache::Selection;
+pub use cache::{ModelPackageCache, SynthSource, shared_model_cache};
 pub use config::{
     CACHE_ALIGNMENT, CACHE_HEADER_BYTES, CACHE_MAGIC, DEFAULT_MAX_METADATA_BYTES,
     DEFAULT_MAX_TENSOR_BYTES, DEFAULT_MAX_TENSORS, ModelLoadConfig,
@@ -828,19 +829,19 @@ pub fn load_cache_with_config(
     path: impl AsRef<Path>,
     load_config: &ModelLoadConfig,
 ) -> Result<ModelPackage, ModelError> {
-    load_cache_selected(path.as_ref(), load_config, false)
+    load_cache_selected(path.as_ref(), load_config, Selection::All)
 }
 
 pub(crate) fn load_cache_selected(
     path: &Path,
     load_config: &ModelLoadConfig,
-    voice_only: bool,
+    selection: Selection,
 ) -> Result<ModelPackage, ModelError> {
     load_config.validate()?;
     let mut input = io::BufReader::new(fs::File::open(path)?);
     let directory =
         inspection::read_directory(&mut input, 0, fs::metadata(path)?.len(), load_config)?;
-    if voice_only
+    if selection != Selection::All
         || load_config.validate_canonical
             && directory
                 .tensors
@@ -858,7 +859,10 @@ pub(crate) fn load_cache_selected(
     let mut cursor = input.stream_position()?;
     let mut pad_buf = [0_u8; 64];
     for entry in directory.tensors {
-        if voice_only
+        if selection == Selection::Synth && entry.name == "aux.retrieval.faiss" {
+            continue;
+        }
+        if selection != Selection::All
             && matches!(
                 entry.name.as_str(),
                 HUBERT_BUNDLE_TENSOR | RMVPE_BUNDLE_TENSOR

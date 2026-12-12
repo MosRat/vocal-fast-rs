@@ -16,6 +16,13 @@ use std::{
 
 use crate::{ModelError, ModelLoadConfig, ModelPackage, load_cache_selected};
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Selection {
+    All,
+    Voice,
+    Synth,
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ModelCacheKey {
     canonical_path: PathBuf,
@@ -25,14 +32,50 @@ struct ModelCacheKey {
     max_tensors: u64,
     max_tensor_bytes: u64,
     validate_canonical: bool,
-    voice_only: bool,
+    selection: Selection,
+}
+
+/// Keep independently streamed weights and retrieval data on the same file revision.
+pub struct SynthSource(ModelCacheKey);
+
+impl SynthSource {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ModelError> {
+        Ok(Self(ModelCacheKey::from_path(
+            path,
+            &ModelLoadConfig::default(),
+            Selection::Synth,
+        )?))
+    }
+
+    pub fn weights(&self) -> Result<Arc<ModelPackage>, ModelError> {
+        self.0.check_source()?;
+        let package =
+            shared_model_cache().load_synth(&self.0.canonical_path, &ModelLoadConfig::default())?;
+        self.0.check_source()?;
+        Ok(package)
+    }
+
+    pub fn index(&self) -> Result<Option<crate::RetrievalIndex>, ModelError> {
+        self.0.check_source()?;
+        let index = crate::RetrievalIndex::from_vfrm_path(&self.0.canonical_path)?;
+        self.0.check_source()?;
+        Ok(index)
+    }
 }
 
 impl ModelCacheKey {
+    fn check_source(&self) -> Result<(), ModelError> {
+        let meta = fs::metadata(&self.canonical_path)?;
+        if meta.len() != self.file_size || meta.modified().unwrap_or(UNIX_EPOCH) != self.modified {
+            return Err(ModelError::InvalidCache("model changed during load".into()));
+        }
+        Ok(())
+    }
+
     fn from_path(
         path: impl AsRef<Path>,
         config: &ModelLoadConfig,
-        voice_only: bool,
+        selection: Selection,
     ) -> Result<Self, ModelError> {
         let canonical_path = fs::canonicalize(path)?;
         let metadata = fs::metadata(&canonical_path)?;
@@ -44,7 +87,7 @@ impl ModelCacheKey {
             max_tensors: config.max_tensors,
             max_tensor_bytes: config.max_tensor_bytes,
             validate_canonical: config.validate_canonical,
-            voice_only,
+            selection,
         })
     }
 }
@@ -76,7 +119,7 @@ impl ModelPackageCache {
         path: impl AsRef<Path>,
         config: &ModelLoadConfig,
     ) -> Result<Arc<ModelPackage>, ModelError> {
-        self.load_selected(path.as_ref(), config, false)
+        self.load_selected(path.as_ref(), config, Selection::All)
     }
 
     pub fn load_voice(
@@ -84,17 +127,26 @@ impl ModelPackageCache {
         path: impl AsRef<Path>,
         config: &ModelLoadConfig,
     ) -> Result<Arc<ModelPackage>, ModelError> {
-        self.load_selected(path.as_ref(), config, true)
+        self.load_selected(path.as_ref(), config, Selection::Voice)
+    }
+
+    /// Load parameters without embedded acoustic models or raw retrieval bytes.
+    pub fn load_synth(
+        &self,
+        path: impl AsRef<Path>,
+        config: &ModelLoadConfig,
+    ) -> Result<Arc<ModelPackage>, ModelError> {
+        self.load_selected(path.as_ref(), config, Selection::Synth)
     }
 
     fn load_selected(
         &self,
         path: &Path,
         config: &ModelLoadConfig,
-        voice_only: bool,
+        selection: Selection,
     ) -> Result<Arc<ModelPackage>, ModelError> {
         config.validate()?;
-        let key = ModelCacheKey::from_path(path, config, voice_only)?;
+        let key = ModelCacheKey::from_path(path, config, selection)?;
         let entry = {
             let mut entries = self
                 .entries
@@ -112,11 +164,8 @@ impl ModelPackageCache {
         if let Some(package) = current.upgrade() {
             return Ok(package);
         }
-        let package = Arc::new(load_cache_selected(
-            &key.canonical_path,
-            config,
-            voice_only,
-        )?);
+        let package = Arc::new(load_cache_selected(&key.canonical_path, config, selection)?);
+        key.check_source()?;
         *current = Arc::downgrade(&package);
         Ok(package)
     }

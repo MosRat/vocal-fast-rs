@@ -214,6 +214,18 @@ fn encoder(
         )?,
         &mask,
     );
+    // Realtime callers may bind only the latent tail. The encoder still
+    // attends to the full context before dropping the unused prefix.
+    let (stats, mask) = if rnd.shape[2] < stats.shape[2] {
+        let count = rnd.shape[2];
+        let start = stats.shape[2] - count;
+        (
+            g.slice(&stats, 2, start, count, 1),
+            g.slice(&mask, 2, start, count, 1),
+        )
+    } else {
+        (stats, mask)
+    };
     let mean = g.slice(&stats, 1, 0, latent, 1);
     let logs = g.slice(&stats, 1, latent, latent, 1);
     let z = g.mul(
@@ -588,6 +600,13 @@ pub fn synthesize(
     let c = package.validate_rvc_synth()?;
     let l = Layers { g, package };
     let frames = feats.shape[1];
+    let flow_head = skip.saturating_sub(24);
+    let count = frames
+        .checked_sub(flow_head)
+        .ok_or_else(|| GraphError::Config("invalid flow crop".into()))?;
+    if skip >= frames || (rnd.shape[2] != frames && rnd.shape[2] != count) {
+        return Err(GraphError::Config("invalid Synth excitation extent".into()));
+    }
     let (z, mask) = encoder(&l, feats, pitch, length, rnd, &c)?;
     if debug {
         g.mark("encoder_z", &z);
@@ -596,8 +615,7 @@ pub fn synthesize(
         &g.gather(&l.parameter("emb_g.weight", Precision::Fp32)?, sid, 0),
         &[1, c.speaker_channels as usize, 1],
     );
-    let flow_head = skip.saturating_sub(24);
-    let count = frames - flow_head;
+    let flow_head = z.shape[2] - count;
     let z = flow(
         &l,
         &g.slice(&z, 2, flow_head, count, 1),
@@ -608,10 +626,16 @@ pub fn synthesize(
     if debug {
         g.mark("flow_z", &z);
     }
-    let z = g.slice(&z, 2, skip - flow_head, frames - skip, 1);
+    let z = g.slice(&z, 2, skip.min(24), frames - skip, 1);
     let pitchf = g.slice(pitchf, 1, skip, frames - skip, 1);
     let up = c.upsample_rates.iter().product::<u64>() as usize;
-    let noise = g.slice(noise, 2, skip * up, (frames - skip) * up, 1);
+    let noise = if noise.shape[2] == (frames - skip) * up {
+        noise.clone()
+    } else if noise.shape[2] == frames * up {
+        g.slice(noise, 2, skip * up, (frames - skip) * up, 1)
+    } else {
+        return Err(GraphError::Config("invalid NSF noise extent".into()));
+    };
     decode(
         &l,
         &z,

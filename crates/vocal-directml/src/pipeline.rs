@@ -165,27 +165,24 @@ pub(crate) fn frontend(
 }
 impl DirectMlPipeline {
     pub fn from_sources(sources: &DirectMlSources) -> Result<Self, DirectMlError> {
-        let synth = vocal_model::load_voice_cache_shared(&sources.synth)?;
-        let hubert = vocal_model::load_cache_shared(&sources.hubert)?;
-        let rmvpe = vocal_model::load_cache_shared(&sources.rmvpe)?;
-        let index = if sources.enable_retrieval {
-            RetrievalIndex::from_package(&synth)?
-        } else {
-            None
-        };
-        if sources.enable_retrieval && index.is_none() {
-            return Err(DirectMlError::Config(
-                "retrieval enabled without an index in VFRM".into(),
-            ));
-        }
+        let (_, _, sc) = vocal_model::read_rvc_synth_header(&sources.synth)?;
         let prepared = Self::prepare(
-            &synth,
-            &hubert,
-            &rmvpe,
-            index.as_ref(),
+            sc,
+            || vocal_model::load_voice_cache_shared(&sources.synth),
+            || vocal_model::load_cache_shared(&sources.hubert),
+            || vocal_model::load_cache_shared(&sources.rmvpe),
+            || -> Result<_, DirectMlError> {
+                if !sources.enable_retrieval {
+                    return Ok(None);
+                }
+                RetrievalIndex::from_vfrm_path(&sources.synth)?
+                    .map(Some)
+                    .ok_or_else(|| {
+                        DirectMlError::Config("retrieval enabled without an index in VFRM".into())
+                    })
+            },
             sources.config.clone(),
         )?;
-        drop((synth, hubert, rmvpe, index));
         // Loading canonical sources and converting graph constants can free
         // hundreds of MiB on an otherwise idle control thread. Return those
         // pages before the driver allocates its compiled operator resources.
@@ -203,25 +200,32 @@ impl DirectMlPipeline {
         index: Option<&RetrievalIndex>,
         config: DirectMlConfig,
     ) -> Result<Self, DirectMlError> {
-        Self::prepare(synth, hubert, rmvpe, index, config)?.compile()
+        Self::prepare(
+            synth.validate_rvc_synth()?,
+            || Ok(synth),
+            || Ok(hubert),
+            || Ok(rmvpe),
+            || Ok(index),
+            config,
+        )?
+        .compile()
     }
-    fn prepare(
-        synth: &ModelPackage,
-        hubert: &ModelPackage,
-        rmvpe: &ModelPackage,
-        index: Option<&RetrievalIndex>,
+    // Lower each package into graph-owned constants before opening the next.
+    // Borrowed build() inputs use the same lowering without copying weights.
+    fn prepare<
+        P: std::ops::Deref<Target = ModelPackage>,
+        I: std::borrow::Borrow<RetrievalIndex>,
+    >(
+        sc: vocal_model::RvcSynthConfig,
+        load_synth: impl FnOnce() -> Result<P, vocal_model::ModelError>,
+        load_hubert: impl FnOnce() -> Result<P, vocal_model::ModelError>,
+        load_rmvpe: impl FnOnce() -> Result<P, vocal_model::ModelError>,
+        load_index: impl FnOnce() -> Result<Option<I>, DirectMlError>,
         config: DirectMlConfig,
     ) -> Result<PreparedPipeline, DirectMlError> {
         config.validate()?;
         let started = Instant::now();
-        let sc = synth.validate_rvc_synth()?;
         let version = vocal_model::RvcVersion::from_feature_width(sc.feature_width)?;
-        hubert.validate_hubert_for_rvc(version)?;
-        if index.is_some_and(|index| index.dimensions() != version.feature_width()) {
-            return Err(DirectMlError::Config(
-                "retrieval index dimensions disagree with RVC model version".into(),
-            ));
-        }
         let stage_mask = (1u32 << sc.upsample_rates.len()) - 1;
         if (config.precision.synth_fp32_stage_mask | config.precision.synth_noise_fp16_stage_mask)
             & !stage_mask
@@ -252,24 +256,31 @@ impl DirectMlPipeline {
             g.mark("synth_random", &rnd);
             g.mark("synth_noise", &noise);
         }
-        let h = models::hubert_for_rvc(&g, hubert, &wave, &config.precision, version)?;
+        let hubert = load_hubert()?;
+        hubert.validate_hubert_for_rvc(version)?;
+        let h = models::hubert_for_rvc(&g, &hubert, &wave, &config.precision, version)?;
+        drop(hubert);
+        let index = load_index()?;
+        let has_retrieval = index.is_some();
         let hubert_frames = h.shape[1];
         if config.debug_outputs {
             g.mark("hubert_raw", &h);
         }
         let original = h.clone();
         let h = if let Some(index) = index {
-            models::retrieval(&g, &h, index, &rate, config.retrieval_search)?
+            models::retrieval(&g, &h, index.borrow(), &rate, config.retrieval_search)?
         } else {
             h
         };
         if config.debug_outputs {
             g.mark("hubert_features", &h);
         }
-        let pitchf = crate::f0::build(&g, rmvpe, &wave, &threshold, &config)?;
+        let rmvpe = load_rmvpe()?;
+        let pitchf = crate::f0::build(&g, &rmvpe, &wave, &threshold, &config)?;
+        drop(rmvpe);
         let shift = crate::pitch_matching::build(&g, &pitchf, &shift, config.debug_outputs);
         let (mut feats, pitch, pitchf) = frontend(&g, &h, &pitchf, frames, &shift);
-        if index.is_some() && sc.uses_f0 {
+        if has_retrieval && sc.uses_f0 {
             let (raw, _, _) = frontend(
                 &g,
                 &original,
@@ -295,9 +306,15 @@ impl DirectMlPipeline {
             g.mark("pitchf", &pitchf);
             g.mark("pitch", &pitch);
         }
+        let synth = load_synth()?;
+        if synth.validate_rvc_synth()? != sc {
+            return Err(DirectMlError::Config(
+                "voice configuration changed while loading".into(),
+            ));
+        }
         let audio = models::synth(
             &g,
-            synth,
+            &synth,
             &feats,
             &pitch,
             &pitchf,
@@ -321,7 +338,7 @@ impl DirectMlPipeline {
             feature_width: sc.feature_width as usize,
             upsample,
             started,
-            has_retrieval: index.is_some(),
+            has_retrieval,
         })
     }
     pub fn has_retrieval_index(&self) -> bool {

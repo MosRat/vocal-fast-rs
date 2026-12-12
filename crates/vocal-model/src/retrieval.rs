@@ -98,13 +98,38 @@ impl RetrievalIndex {
     /// Stream-parse a FAISS Flat/IVFFlat index directly from a reader of known
     /// byte length `len`, avoiding a second full-index raw byte allocation.
     pub fn from_faiss_reader<R: Read>(reader: &mut R, len: usize) -> Result<Self, ModelError> {
+        Self::parse(reader, len, None, None)
+    }
+
+    pub(crate) fn copy_validated(
+        reader: &mut impl Read,
+        len: usize,
+        width: usize,
+        out: &mut impl std::io::Write,
+    ) -> Result<(), ModelError> {
+        Self::parse(reader, len, Some(width), Some(out)).map(|_| ())
+    }
+
+    // Validate the same byte stream we publish. In copy mode retain only the
+    // IVF list directory and the ID uniqueness bitmap, never vector payloads.
+    fn parse<R: Read>(
+        reader: &mut R,
+        len: usize,
+        width: Option<usize>,
+        copy: Option<&mut dyn std::io::Write>,
+    ) -> Result<Self, ModelError> {
+        let retain = copy.is_none();
         let mut r = Reader {
+            copy,
             reader,
             remaining: len,
             total_len: len,
         };
         let kind = r.tag()?;
         let (dimensions, count) = r.header()?;
+        if width.is_some_and(|w| w != dimensions) {
+            return Err(bad("index feature width does not match the voice model"));
+        }
         let result = match &kind {
             b"IxF2" => {
                 let vectors = r.floats(
@@ -119,7 +144,11 @@ impl RetrievalIndex {
                     centroids: vec![0.0; dimensions],
                     offsets: vec![0, count as i32],
                     vectors,
-                    ids: (0..count as i32).collect(),
+                    ids: if retain {
+                        (0..count as i32).collect()
+                    } else {
+                        Vec::new()
+                    },
                 }
             }
             b"IwFl" => {
@@ -196,22 +225,26 @@ impl RetrievalIndex {
                 if payload != r.remaining() {
                     return Err(bad("truncated or trailing IVF payload"));
                 }
-                let mut vectors = Vec::with_capacity(count * dimensions);
-                let mut ids = Vec::with_capacity(count);
-                let mut offsets = Vec::with_capacity(nlist + 1);
-                let mut seen = vec![false; count];
+                let mut vectors = Vec::with_capacity(if retain { count * dimensions } else { 0 });
+                let mut ids = Vec::with_capacity(if retain { count } else { 0 });
+                let mut offsets = Vec::with_capacity(if retain { nlist + 1 } else { 1 });
+                let mut seen = vec![0u8; count.div_ceil(8)];
                 offsets.push(0);
                 for size in sizes {
                     r.read_floats_into(&mut vectors, size * dimensions, false)?;
                     for _ in 0..size {
                         let id = r.usize()?;
-                        if id >= count || seen[id] {
+                        if id >= count || seen[id / 8] & (1 << (id % 8)) != 0 {
                             return Err(bad("RVC requires unique IDs in 0..ntotal"));
                         }
-                        seen[id] = true;
-                        ids.push(id as i32);
+                        seen[id / 8] |= 1 << (id % 8);
+                        if retain {
+                            ids.push(id as i32);
+                        }
                     }
-                    offsets.push(ids.len() as i32);
+                    if retain {
+                        offsets.push(ids.len() as i32);
+                    }
                 }
                 Self {
                     dimensions,
@@ -239,12 +272,13 @@ fn bad(message: &str) -> ModelError {
     ModelError::UnsupportedModel(format!("RVC retrieval index: {message}"))
 }
 
-struct Reader<'a, R: Read> {
+struct Reader<'a, 'b, R: Read> {
+    copy: Option<&'b mut dyn std::io::Write>,
     reader: &'a mut R,
     remaining: usize,
     total_len: usize,
 }
-impl<R: Read> Reader<'_, R> {
+impl<R: Read> Reader<'_, '_, R> {
     fn remaining(&self) -> usize {
         self.remaining
     }
@@ -255,6 +289,9 @@ impl<R: Read> Reader<'_, R> {
         self.reader
             .read_exact(buf)
             .map_err(|_| bad("truncated index"))?;
+        if let Some(out) = &mut self.copy {
+            out.write_all(buf)?;
+        }
         self.remaining -= buf.len();
         Ok(())
     }
@@ -308,7 +345,7 @@ impl<R: Read> Reader<'_, R> {
         Ok((d as usize, count))
     }
     fn floats(&mut self, count: usize, length_prefix: bool) -> Result<Vec<f32>, ModelError> {
-        let mut values = Vec::with_capacity(count);
+        let mut values = Vec::new();
         self.read_floats_into(&mut values, count, length_prefix)?;
         Ok(values)
     }
@@ -328,7 +365,9 @@ impl<R: Read> Reader<'_, R> {
         if remaining_bytes > self.remaining {
             return Err(bad("truncated index"));
         }
-        dst.reserve(count);
+        if self.copy.is_none() {
+            dst.reserve(count);
+        }
         // Stream in 16 KiB aligned chunks (4096 f32s) directly into `dst`.
         let mut buf = [0_u8; 16 * 1024];
         while remaining_bytes > 0 {
@@ -339,7 +378,9 @@ impl<R: Read> Reader<'_, R> {
                 if !value.is_finite() {
                     return Err(bad("non-finite vector"));
                 }
-                dst.push(value);
+                if self.copy.is_none() {
+                    dst.push(value);
+                }
             }
             remaining_bytes -= chunk_bytes;
         }
@@ -370,6 +411,12 @@ mod tests {
     #[test]
     fn flat_and_malformed_inputs() {
         let b = flat();
+        let mut copied = Vec::new();
+        RetrievalIndex::copy_validated(&mut b.as_slice(), b.len(), 2, &mut copied).unwrap();
+        assert_eq!(copied, b);
+        assert!(
+            RetrievalIndex::copy_validated(&mut b.as_slice(), b.len(), 3, &mut Vec::new()).is_err()
+        );
         let ix = RetrievalIndex::from_faiss(&b).unwrap();
         assert_eq!(ix.vectors(), &[0., 1., 2., 3.]);
         assert_eq!(ix.ids(), &[0, 1]);
@@ -404,6 +451,12 @@ mod tests {
             b.extend(v.to_le_bytes());
             b.extend(id.to_le_bytes());
         }
+        let mut copied = Vec::new();
+        RetrievalIndex::copy_validated(&mut b.as_slice(), b.len(), 2, &mut copied).unwrap();
+        assert_eq!(copied, b);
+        assert!(
+            RetrievalIndex::copy_validated(&mut b.as_slice(), b.len(), 3, &mut Vec::new()).is_err()
+        );
         let ix = RetrievalIndex::from_faiss(&b).unwrap();
         assert_eq!(ix.offsets(), &[0, 1, 2]);
         assert_eq!(ix.ids(), &[1, 0]);

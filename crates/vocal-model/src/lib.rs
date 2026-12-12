@@ -558,7 +558,51 @@ pub fn write_cache_with_config(
     package: &ModelPackage,
     load_config: &ModelLoadConfig,
 ) -> Result<(), ModelError> {
+    write_cache_inner(path.as_ref(), package, load_config, None)
+}
+
+/// Append a FAISS byte tensor without retaining the index in memory. Input
+/// must start at byte zero. Reject malformed, truncated or growing sources
+/// before the temporary VFRM is published.
+pub fn write_cache_with_index(
+    path: impl AsRef<Path>,
+    package: &ModelPackage,
+    reader: &mut dyn Read,
+    len: u64,
+) -> Result<(), ModelError> {
+    if len == 0 || len > DEFAULT_MAX_TENSOR_BYTES || package.tensor("aux.retrieval.faiss").is_some()
+    {
+        return Err(ModelError::InvalidCache(
+            "invalid or duplicate retrieval index".into(),
+        ));
+    }
+    write_cache_inner(
+        path.as_ref(),
+        package,
+        &ModelLoadConfig::default(),
+        Some((reader, len)),
+    )
+}
+
+fn write_cache_inner(
+    path: &Path,
+    package: &ModelPackage,
+    load_config: &ModelLoadConfig,
+    mut index: Option<(&mut dyn Read, u64)>,
+) -> Result<(), ModelError> {
     load_config.validate()?;
+    let external = index.as_ref().map(|&(_, len)| Tensor {
+        name: "aux.retrieval.faiss".into(),
+        dtype: TensorDType::U8,
+        shape: vec![len],
+        data: Vec::new(),
+    });
+    let entries = package
+        .tensors
+        .iter()
+        .map(|t| (t, t.data.len() as u64))
+        .chain(external.iter().map(|t| (t, t.shape[0])));
+    let tensor_count = package.tensors.len() + usize::from(external.is_some());
     if load_config.validate_canonical {
         validate_canonical_package(package)?;
     }
@@ -566,7 +610,7 @@ pub fn write_cache_with_config(
         &serde_json::json!({"manifest": package.manifest, "metadata": package.metadata}),
     )?;
     if config.len() as u64 > load_config.max_metadata_bytes
-        || package.tensors.len() as u64 > load_config.max_tensors
+        || tensor_count as u64 > load_config.max_tensors
     {
         return Err(ModelError::InvalidCache(
             "cache metadata or tensor count too large".into(),
@@ -575,23 +619,21 @@ pub fn write_cache_with_config(
     for tensor in &package.tensors {
         tensor.validate()?;
     }
-    let directory_len = package
-        .tensors
-        .iter()
-        .map(|t| 8 + t.name.len() as u64 + 8 * t.shape.len() as u64 + 16)
+    let directory_len = entries
+        .clone()
+        .map(|(t, _)| 8 + t.name.len() as u64 + 8 * t.shape.len() as u64 + 16)
         .sum::<u64>();
     let directory_offset = CACHE_HEADER_BYTES + config.len() as u64;
     let data_offset = align_up(directory_offset + directory_len, CACHE_ALIGNMENT);
-    let mut offsets = Vec::with_capacity(package.tensors.len());
+    let mut offsets = Vec::with_capacity(tensor_count);
     let mut cursor = data_offset;
-    for tensor in &package.tensors {
+    for (_, len) in entries.clone() {
         cursor = align_up(cursor, CACHE_ALIGNMENT);
         offsets.push(cursor);
         cursor = cursor
-            .checked_add(tensor.data.len() as u64)
+            .checked_add(len)
             .ok_or_else(|| ModelError::InvalidCache("cache size overflows".into()))?;
     }
-    let path = path.as_ref();
     let temp_id = {
         static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -613,13 +655,13 @@ pub fn write_cache_with_config(
         write_u32(&mut out, 0)?;
         write_u32(&mut out, CACHE_HEADER_BYTES as u32)?;
         write_u64(&mut out, config.len() as u64)?;
-        write_u64(&mut out, package.tensors.len() as u64)?;
+        write_u64(&mut out, tensor_count as u64)?;
         write_u64(&mut out, directory_len)?;
         write_u64(&mut out, data_offset)?;
         write_u64(&mut out, 0)?;
         write_u64(&mut out, 0)?;
         out.write_all(&config)?;
-        for (tensor, &offset) in package.tensors.iter().zip(&offsets) {
+        for ((tensor, len), &offset) in entries.clone().zip(&offsets) {
             write_u32(&mut out, tensor.name.len() as u32)?;
             out.write_all(&[tensor.dtype as u8, tensor.shape.len() as u8])?;
             write_u16(&mut out, 0)?;
@@ -628,16 +670,36 @@ pub fn write_cache_with_config(
                 write_u64(&mut out, dim)?;
             }
             write_u64(&mut out, offset)?;
-            write_u64(&mut out, tensor.data.len() as u64)?;
+            write_u64(&mut out, len)?;
         }
         pad_to(&mut out, data_offset - directory_offset - directory_len)?;
         let mut written = data_offset;
-        for (tensor, &offset) in package.tensors.iter().zip(&offsets) {
+        for ((tensor, len), &offset) in entries.clone().zip(&offsets) {
             let pad = offset - written;
             pad_to(&mut out, pad)?;
             written += pad;
-            out.write_all(&tensor.data)?;
-            written += tensor.data.len() as u64;
+            if tensor.data.is_empty()
+                && let Some((source, _)) = index
+                    .as_mut()
+                    .filter(|_| tensor.name == "aux.retrieval.faiss")
+            {
+                let mut reader = io::BufReader::with_capacity(128 * 1024, source);
+                RetrievalIndex::copy_validated(
+                    &mut reader,
+                    usize::try_from(len)
+                        .map_err(|_| ModelError::InvalidCache("index size overflow".into()))?,
+                    package.manifest.feature_dims(),
+                    &mut out,
+                )?;
+                if reader.read(&mut [0])? != 0 {
+                    return Err(ModelError::InvalidCache(
+                        "retrieval index grew during import".into(),
+                    ));
+                }
+            } else {
+                out.write_all(&tensor.data)?;
+            }
+            written += len;
         }
         out.flush()?;
         out.get_ref().sync_all()?;
@@ -993,6 +1055,39 @@ mod tests {
                 Tensor::byte_tensor("retrieval.faiss", vec![4, 5]),
             ],
         }
+    }
+    #[test]
+    fn streamed_index_matches_owned_cache_and_rejects_bad_payloads_atomically() {
+        let mut package = fixture();
+        let path = std::env::temp_dir().join(format!("stream-index-{}.vfrm", std::process::id()));
+        package.manifest.version = "v2".into();
+        let width = package.manifest.feature_dims();
+        let mut data = b"IxF2".to_vec();
+        data.extend((width as i32).to_le_bytes());
+        data.extend(1u64.to_le_bytes());
+        data.extend([0; 16]);
+        data.push(1);
+        data.extend(1i32.to_le_bytes());
+        data.extend((width as u64).to_le_bytes());
+        data.resize(data.len() + width * 4, 0);
+        let len = data.len() as u64;
+        write_cache_with_index(&path, &package, &mut data.as_slice(), len).unwrap();
+        let original = fs::read(&path).unwrap();
+        for bad_len in [len - 1, len + 1] {
+            assert!(
+                write_cache_with_index(&path, &package, &mut data.as_slice(), bad_len).is_err()
+            );
+        }
+        data[45..49].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(write_cache_with_index(&path, &package, &mut data.as_slice(), len).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        data[45..49].fill(0);
+        package
+            .tensors
+            .push(Tensor::byte_tensor("aux.retrieval.faiss", data));
+        write_cache(&path, &package).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::remove_file(path).unwrap();
     }
     #[test]
     fn cache_round_trip_preserves_tensor_directory() {

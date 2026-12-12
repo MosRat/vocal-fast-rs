@@ -378,8 +378,9 @@ impl TensorRtOfflinePipeline {
         let artifacts = if let Some(cached) = cached {
             cached
         } else {
-            let package =
-                vocal_model::load_voice_cache_shared(&self.sources.synth).map_err(backend_error)?;
+            let package = vocal_model::SynthSource::open(&self.sources.synth)
+                .and_then(|s| s.weights())
+                .map_err(backend_error)?;
             let profile = RvcTrtProfile::for_offline(samples).map_err(backend_error)?;
             tracing::info!(samples, path = %dir.display(), "building offline TensorRT plans");
             let mut config = self.config.clone();

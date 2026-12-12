@@ -159,11 +159,15 @@ impl DirectMlOfflineGraph {
             && controls.index_ratio > 0.
         {
             let mut blended = raw.clone();
-            let batch = self.hubert_frames.min(128);
+            let (batch, mode) = crate::pipeline::retrieval::search_plan(
+                index,
+                self.hubert_frames.min(128),
+                self.config.retrieval_search,
+            );
             let build = Instant::now();
             let mut graph = self
                 .device
-                .compile_retrieval_with_search(index, batch, self.config.retrieval_search)
+                .compile_retrieval_with_search(index, batch, mode)
                 .map_err(|e| stage(e, "retrieval build"))?;
             preparation_ms += build.elapsed().as_secs_f64() * 1000.;
             let ratio = controls.index_ratio.to_le_bytes();

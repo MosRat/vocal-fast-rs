@@ -1,8 +1,10 @@
+pub(crate) mod retrieval;
 use crate::{
     DirectMlConfig, DirectMlDevice, DirectMlError, DirectMlGraph, GraphOutput, Precision,
     graph::{DType, GraphBuilder, Op, Tensor},
     models,
 };
+use retrieval::{PreparedRetrieval, Retrieval};
 use std::time::Instant;
 use vocal_model::{ModelPackage, RetrievalIndex};
 
@@ -43,7 +45,7 @@ pub struct DirectMlPipeline {
     pub feature_width: usize,
     pub upsample: usize,
     pub build_ms: f64,
-    has_retrieval: bool,
+    retrieval: Option<Retrieval>,
     seed: u64,
     compact_random: Vec<f32>,
     audio_workspace: Vec<f32>,
@@ -70,7 +72,7 @@ struct PreparedPipeline {
     latent_channels: usize,
     feature_width: usize,
     upsample: usize,
-    has_retrieval: bool,
+    retrieval: Option<PreparedRetrieval>,
     started: Instant,
 }
 impl PreparedPipeline {
@@ -83,6 +85,10 @@ impl PreparedPipeline {
             "compiling native DirectML RVC graph"
         );
         let device = DirectMlDevice::from_config(&self.config)?;
+        let retrieval = self
+            .retrieval
+            .map(|stage| stage.compile(&device))
+            .transpose()?;
         let graph = device.compile(&self.builder)?;
         let names = [
             "waveform",
@@ -90,7 +96,8 @@ impl PreparedPipeline {
             "pitch_shift",
             "auto_pitch_enabled",
             "auto_pitch_target",
-            "index_ratio",
+            "original",
+            "retrieved",
             "protect",
             "p_len",
             "sid",
@@ -117,7 +124,7 @@ impl PreparedPipeline {
             feature_width: self.feature_width,
             upsample: self.upsample,
             build_ms: self.started.elapsed().as_secs_f64() * 1000.,
-            has_retrieval: self.has_retrieval,
+            retrieval,
             compact_random: Vec::new(),
             audio_workspace: Vec::new(),
             seed: 0x1234_5678_9abc_def0,
@@ -247,9 +254,31 @@ impl DirectMlPipeline {
         let upsample = sc.upsample_rates.iter().product::<u64>() as usize;
         let g = GraphBuilder::default();
         let wave = g.input("waveform", &[1, config.window_samples], DType::F32);
+        let hubert = load_hubert()?;
+        hubert.validate_hubert_for_rvc(version)?;
+        let h = models::hubert_for_rvc(&g, &hubert, &wave, &config.precision, version)?;
+        drop(hubert);
+        let hubert_frames = h.shape[1];
+        // Only indexed voices need a dispatch boundary. Keep one copy of
+        // each model and switch search on/off without recompilation.
+        let (g, wave, original, h, retrieval) = if let Some(index) = load_index()? {
+            g.mark("features", &h);
+            let retrieval =
+                PreparedRetrieval::new(g, &h.shape, index.borrow(), config.retrieval_search)?;
+            let g = GraphBuilder::default();
+            let wave = g.input("waveform", &[1, config.window_samples], DType::F32);
+            let original = g.input("original", &h.shape, DType::F32);
+            let retrieved = g.input("retrieved", &h.shape, DType::F32);
+            (g, wave, original, retrieved, Some(retrieval))
+        } else {
+            if config.debug_outputs {
+                g.mark("hubert_raw", &h);
+                g.mark("hubert_features", &h);
+            }
+            (g, wave, h.clone(), h, None)
+        };
         let threshold = g.input("threshold", &[1], DType::F32);
         let shift = g.input("pitch_shift", &[1], DType::F32);
-        let rate = g.input("index_ratio", &[1], DType::F32);
         let protect = g.input("protect", &[1], DType::F32);
         let length = g.input("p_len", &[1], DType::I32);
         let sid = g.input("sid", &[1], DType::I32);
@@ -277,31 +306,12 @@ impl DirectMlPipeline {
             g.mark("synth_random", &rnd);
             g.mark("synth_noise", &noise);
         }
-        let hubert = load_hubert()?;
-        hubert.validate_hubert_for_rvc(version)?;
-        let h = models::hubert_for_rvc(&g, &hubert, &wave, &config.precision, version)?;
-        drop(hubert);
-        let index = load_index()?;
-        let has_retrieval = index.is_some();
-        let hubert_frames = h.shape[1];
-        if config.debug_outputs {
-            g.mark("hubert_raw", &h);
-        }
-        let original = h.clone();
-        let h = if let Some(index) = index {
-            models::retrieval(&g, &h, index.borrow(), &rate, config.retrieval_search)?
-        } else {
-            h
-        };
-        if config.debug_outputs {
-            g.mark("hubert_features", &h);
-        }
         let rmvpe = load_rmvpe()?;
         let pitchf = crate::f0::build(&g, &rmvpe, &wave, &threshold, &config)?;
         drop(rmvpe);
         let shift = crate::pitch_matching::build(&g, &pitchf, &shift, config.debug_outputs);
         let (mut feats, pitch, pitchf) = frontend(&g, &h, &pitchf, frames, &shift);
-        if has_retrieval && sc.uses_f0 {
+        if retrieval.is_some() && sc.uses_f0 {
             let (raw, _, _) = frontend(
                 &g,
                 &original,
@@ -359,7 +369,7 @@ impl DirectMlPipeline {
             feature_width: sc.feature_width as usize,
             upsample,
             started,
-            has_retrieval,
+            retrieval,
         })
     }
     /// Return an owned output buffer for reuse by the next inference.
@@ -368,7 +378,7 @@ impl DirectMlPipeline {
     }
 
     pub fn has_retrieval_index(&self) -> bool {
-        self.has_retrieval
+        self.retrieval.is_some()
     }
     /// Shape/precision changes require a newly compiled graph. Expose its
     /// actual policy read-only so callers cannot silently change replay rules.
@@ -376,7 +386,12 @@ impl DirectMlPipeline {
         &self.config
     }
     pub fn memory(&self) -> crate::GraphMemory {
-        self.graph.memory()
+        let mut memory = self.graph.memory();
+        if let Some(stages) = &self.retrieval {
+            memory += stages.encoder.memory();
+            memory += stages.search.memory();
+        }
+        memory
     }
     pub fn reset(&mut self) -> Result<(), DirectMlError> {
         self.graph.reset_states()?;
@@ -454,7 +469,7 @@ impl DirectMlPipeline {
             || !(-96. ..=96.).contains(&semitones)
             || !index_ratio.is_finite()
             || !(0. ..=1.).contains(&index_ratio)
-            || (index_ratio > 0. && !self.has_retrieval)
+            || (index_ratio > 0. && self.retrieval.is_none())
             || !protect.is_finite()
             || !(0. ..=1.).contains(&protect)
             || random.len() != self.frames * self.latent_channels
@@ -473,18 +488,16 @@ impl DirectMlPipeline {
         let auto_enabled = f32::from(u8::from(auto_pitch.enabled)).to_le_bytes();
         let auto_target = auto_pitch.target_hz.to_le_bytes();
         let shift = 2f32.powf(semitones / 12.).to_le_bytes();
-        let ratio = index_ratio.to_le_bytes();
         let len = (valid_frames as i32).to_le_bytes();
         let sid = (speaker as i32).to_le_bytes();
         let protect = protect.to_le_bytes();
-        fn bytes(slice: &[f32]) -> &[u8] {
-            unsafe {
-                std::slice::from_raw_parts(
-                    slice.as_ptr() as *const u8,
-                    std::mem::size_of_val(slice),
-                )
-            }
-        }
+        let mut timings = crate::GpuTimings::default();
+        let mut stage_ms = 0.;
+        let (original, retrieved): (&[f32], &[f32]) = if let Some(stages) = &mut self.retrieval {
+            stages.run(waveform, index_ratio, &mut timings, &mut stage_ms)?
+        } else {
+            (&[], &[])
+        };
         let crop = if self.config.debug_outputs {
             0
         } else {
@@ -502,19 +515,20 @@ impl DirectMlPipeline {
             ("pitch_shift", &shift),
             ("auto_pitch_enabled", &auto_enabled),
             ("auto_pitch_target", &auto_target),
-            ("index_ratio", &ratio),
+            ("original", bytes(original)),
+            ("retrieved", bytes(retrieved)),
             ("protect", &protect),
             ("p_len", &len),
             ("sid", &sid),
             ("rnd", bytes(compact)),
             ("nsf_noise", bytes(&noise[crop * self.upsample..])),
         ];
-        let mut ordered = [("", &[][..]); 11];
+        let mut ordered = [("", &[][..]); 12];
         for (slot, index) in ordered.iter_mut().zip(&self.input_order) {
             *slot = candidates[*index];
         }
         let inputs = &ordered[..self.input_order.len()];
-        let (audio, result) = if self.config.debug_outputs {
+        let (audio, mut result) = if self.config.debug_outputs {
             let result = self.graph.run(inputs)?;
             (result.f32("audio")?, result)
         } else {
@@ -524,6 +538,13 @@ impl DirectMlPipeline {
                 std::mem::take(&mut self.audio_workspace),
             )?
         };
+        result.gpu_timings += timings;
+        result.gpu_ms += timings.dispatch_ms;
+        result.total_ms += stage_ms;
+        if self.config.debug_outputs && !original.is_empty() {
+            result.push_f32("hubert_raw", original);
+            result.push_f32("hubert_features", retrieved);
+        }
         if audio.iter().any(|v| !v.is_finite()) {
             return Err(DirectMlError::Runtime(
                 "non-finite DirectML audio output".into(),
@@ -540,4 +561,9 @@ impl DirectMlPipeline {
 
 pub(crate) fn fill_normal(values: &mut [f32], seed: &mut u64) {
     vocal_types::excitation::Generator::Xorshift.fill(values, seed, values.len().max(1), 0);
+}
+
+fn bytes(slice: &[f32]) -> &[u8] {
+    // Each f32 is initialized and the byte view never outlives the input.
+    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast(), std::mem::size_of_val(slice)) }
 }

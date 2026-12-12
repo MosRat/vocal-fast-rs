@@ -203,20 +203,21 @@ impl DirectMlDevice {
                 },
                 error,
             )?;
+            let inputs: Vec<_> = source
+                .iter()
+                .enumerate()
+                .filter(|(i, n)| {
+                    active[*i]
+                        && matches!(n.op, Op::Input)
+                        && !states.iter().any(|(t, _)| t.id as usize == *i)
+                })
+                .map(|(_, n)| (n.name.clone(), n.tensor.elements() * n.tensor.dtype.bytes()))
+                .collect();
             let graph = DirectMlGraph {
                 raw,
                 device: self.clone(),
-                binding_workspace: Vec::new(),
-                inputs: source
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, n)| {
-                        active[*i]
-                            && matches!(n.op, Op::Input)
-                            && !states.iter().any(|(t, _)| t.id as usize == *i)
-                    })
-                    .map(|(_, n)| (n.name.clone(), n.tensor.elements() * n.tensor.dtype.bytes()))
-                    .collect(),
+                binding_workspace: Vec::with_capacity(inputs.len()),
+                inputs,
                 outputs: output
                     .iter()
                     .enumerate()
@@ -273,6 +274,29 @@ pub struct GraphMemory {
     pub constant_resource_count: u64,
     pub constant_allocation_bytes: u64,
     pub io_allocation_bytes: u64,
+}
+impl std::ops::AddAssign for GraphMemory {
+    fn add_assign(&mut self, other: Self) {
+        self.constant_bytes += other.constant_bytes;
+        self.constant_buffer_bytes += other.constant_buffer_bytes;
+        self.staging_bytes += other.staging_bytes;
+        self.initialization_temporary_bytes += other.initialization_temporary_bytes;
+        self.execution_temporary_bytes += other.execution_temporary_bytes;
+        self.persistent_bytes += other.persistent_bytes;
+        self.input_bytes += other.input_bytes;
+        self.output_bytes += other.output_bytes;
+        self.host_io_bytes += other.host_io_bytes;
+        self.io_resource_count += other.io_resource_count;
+        self.io_buffer_bytes += other.io_buffer_bytes;
+        self.upload_copies += other.upload_copies;
+        self.readback_copies += other.readback_copies;
+        self.source_nodes += other.source_nodes;
+        self.lowered_nodes += other.lowered_nodes;
+        self.gemm_bias_fusions += other.gemm_bias_fusions;
+        self.constant_resource_count += other.constant_resource_count;
+        self.constant_allocation_bytes += other.constant_allocation_bytes;
+        self.io_allocation_bytes += other.io_allocation_bytes;
+    }
 }
 unsafe impl Send for DirectMlGraph {}
 /// Native GPU timestamps, without diagnostic tensor downloads. Dispatch also
@@ -414,20 +438,34 @@ impl DirectMlGraph {
         inputs: &[(&str, &[u8])],
         mut values: Vec<f32>,
     ) -> Result<(Vec<f32>, GraphOutput), DirectMlError> {
-        if self.outputs.len() != 1 || self.outputs[0].0 != name || self.outputs[0].2 != DType::F32 {
+        let len = self.outputs.first().map_or(0, |t| t.1 / 4);
+        values.resize(len, 0.);
+        let result = self.run_f32_into(name, inputs, &mut values)?;
+        Ok((values, result))
+    }
+    pub(crate) fn run_f32_into(
+        &mut self,
+        name: &str,
+        inputs: &[(&str, &[u8])],
+        values: &mut [f32],
+    ) -> Result<GraphOutput, DirectMlError> {
+        if self.outputs.len() != 1
+            || self.outputs[0].0 != name
+            || self.outputs[0].2 != DType::F32
+            || self.outputs[0].1 != std::mem::size_of_val(values)
+        {
             return Err(DirectMlError::Graph(
-                "direct audio output requires one F32 host output".into(),
+                "expected one matching F32 host output".into(),
             ));
         }
-        values.resize(self.outputs[0].1 / 4, 0.);
         let out = [ffi::Binding {
             data: values.as_mut_ptr().cast(),
-            bytes: std::mem::size_of_val(values.as_slice()),
+            bytes: std::mem::size_of_val(values),
         }];
         let (gpu_timings, total_ms) = self.execute(inputs, &out)?;
         let mut result = GraphOutput::timings(gpu_timings.dispatch_ms, total_ms);
         result.gpu_timings = gpu_timings;
-        Ok((values, result))
+        Ok(result)
     }
     fn execute(
         &mut self,

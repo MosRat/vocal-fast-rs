@@ -134,11 +134,52 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a DirectML GPU and VOCAL_TEST_DML_ROLLING_SOURCES"]
+    #[ignore = "requires DirectML GPU"]
     fn rolling_pitch_compiles_without_exposing_the_median() {
         use crate::{DirectMlControls, DirectMlPipeline, F0Config, pipeline::DirectMlSources};
 
-        let path = std::env::var_os("VOCAL_TEST_DML_ROLLING_SOURCES").unwrap();
+        // Exercise feedback plus the single host output without model files.
+        let g = GraphBuilder::default();
+        let history = g.input("history", &[1, 281], DType::F32);
+        let tail = g.input("tail", &[1, 28], DType::F32);
+        let next = g.concat(&[g.slice(&history, 1, 25, 253, 1), tail], 1);
+        g.feedback(&history, &next);
+        let manual = g.input("manual", &[1], DType::F32);
+        let shift = build(&g, &next, &manual, false);
+        g.mark("scaled", &g.mul(&next, &shift));
+        let mut graph = DirectMlDevice::new(0).unwrap().compile(&g).unwrap();
+        let mut reference = PitchMatcher::default();
+        let mut pitches = [0.; 281];
+        let target = AutoPitchConfig {
+            enabled: true,
+            target_hz: 255.,
+        };
+        for _ in 0..12 {
+            pitches.copy_within(25..278, 0);
+            pitches[253..].fill(175.);
+            let semitones = reference.resolve(&pitches, target, 0., true);
+            let (actual, _) = graph
+                .run_f32(
+                    "scaled",
+                    &[
+                        ("tail", &bytes(&[175.; 28])),
+                        ("manual", &1f32.to_le_bytes()),
+                        ("auto_pitch_enabled", &1f32.to_le_bytes()),
+                        ("auto_pitch_target", &target.target_hz.to_le_bytes()),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(actual.len(), pitches.len());
+            for (a, b) in actual.iter().zip(pitches) {
+                assert!((a - b * 2f32.powf(semitones / 12.)).abs() < 0.001);
+            }
+        }
+        drop(graph);
+
+        // Also exercise the complete voice graph when a fixture is supplied.
+        let Some(path) = std::env::var_os("VOCAL_TEST_DML_ROLLING_SOURCES") else {
+            return;
+        };
         let mut sources = DirectMlSources::load(path).unwrap();
         assert!(matches!(sources.config.f0, F0Config::Rolling { .. }));
         let wave = (0..sources.config.window_samples)

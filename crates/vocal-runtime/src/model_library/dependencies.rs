@@ -457,6 +457,7 @@ fn execute(
         None,
     )?;
     check_cancel(cancel)?;
+    fs::create_dir_all(root.join("bound"))?;
     let output = bound_model_path(&model, &(hs.clone(), rs.clone()), &root)
         .ok_or_else(|| LibraryError::new("cache", "Could not create a stable bound model path"))?;
     if !valid_complete(&output) {
@@ -614,15 +615,17 @@ fn bound_model_path(
     shared: &(AcousticDependencyStatus, AcousticDependencyStatus),
     root: &Path,
 ) -> Option<PathBuf> {
+    let bound = root.join("bound");
+    if !bound.is_dir() {
+        return None;
+    }
     let h = shared.0.path.as_ref()?;
     let r = shared.1.path.as_ref()?;
     let mut hash = Sha256::new();
-    hash.update(file_hash_cached(model).ok()?);
-    hash.update(file_hash_cached(h).ok()?);
-    hash.update(file_hash_cached(r).ok()?);
+    hash.update(file_hash_cached(model, &bound).ok()?);
+    hash.update(file_hash_cached(h, &bound).ok()?);
+    hash.update(file_hash_cached(r, &bound).ok()?);
     let digest = hash.finalize();
-    let bound = root.join("bound");
-    let _ = fs::create_dir_all(&bound);
     Some(bound.join(format!("{:x}.vfrm", digest)))
 }
 
@@ -631,22 +634,69 @@ fn valid_complete(path: &Path) -> bool {
         .is_ok_and(|inspection| inspection.components.automatic_tensor_rt)
 }
 
-type FileHashKey = (PathBuf, u64, u128);
-
-fn file_hash_cached(path: &Path) -> LibraryResult<[u8; 32]> {
-    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<FileHashKey, [u8; 32]>>> =
-        std::sync::OnceLock::new();
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let stat = fs::metadata(&canonical)?;
-    let mtime_nanos = stat
+// One bounded sidecar per canonical path. Misses (including read-only
+// caches and old formats) are harmless. Never trust a partial record.
+fn hash_key(path: &Path, stat: &fs::Metadata) -> Option<[u8; 32]> {
+    let nanos = stat
         .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    let key = (canonical.clone(), stat.len(), mtime_nanos);
-    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(&digest) = guard.get(&key)
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let mut key = Sha256::new();
+    key.update(b"vocal-file-hash-v1");
+    key.update(path.as_os_str().as_encoded_bytes());
+    key.update(stat.len().to_le_bytes());
+    key.update(nanos.to_le_bytes());
+    Some(key.finalize().into())
+}
+
+fn read_digest(path: &Path, key: [u8; 32]) -> Option<[u8; 32]> {
+    let mut bytes = [0u8; 96];
+    let mut file = File::open(path).ok()?;
+    if file.metadata().ok()?.len() != 96 {
+        return None;
+    }
+    file.read_exact(&mut bytes).ok()?;
+    if bytes[..32] != key || Sha256::digest(&bytes[..64])[..] != bytes[64..] {
+        return None;
+    }
+    bytes[32..64].try_into().ok()
+}
+
+fn store_digest(path: &Path, key: [u8; 32], digest: [u8; 32]) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let temp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let Ok(mut file) = File::create_new(&temp) else {
+        return;
+    };
+    let mut bytes = [0; 96];
+    bytes[..32].copy_from_slice(&key);
+    bytes[32..64].copy_from_slice(&digest);
+    let checksum = Sha256::digest(&bytes[..64]);
+    bytes[64..].copy_from_slice(&checksum);
+    let written = file.write_all(&bytes);
+    drop(file);
+    if written.is_err() || fs::rename(&temp, path).is_err() {
+        let _ = fs::remove_file(temp);
+    }
+}
+
+fn file_hash_cached(path: &Path, bound: &Path) -> LibraryResult<[u8; 32]> {
+    let canonical = fs::canonicalize(path)?;
+    let key = hash_key(&canonical, &fs::metadata(&canonical)?);
+    let sidecar = bound.join(format!(
+        ".{:x}.sha256",
+        Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+    ));
+    if let Some(key) = key
+        && let Some(digest) = read_digest(&sidecar, key)
     {
         return Ok(digest);
     }
@@ -661,11 +711,14 @@ fn file_hash_cached(path: &Path) -> LibraryResult<[u8; 32]> {
         hash.update(&bytes[..count]);
     }
     let digest: [u8; 32] = hash.finalize().into();
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() > 256 {
-            guard.clear();
+    if let Some(key) = key {
+        if Some(key) != hash_key(&canonical, &fs::metadata(&canonical)?) {
+            return Err(LibraryError::new(
+                "cache",
+                "Dependency changed during hashing",
+            ));
         }
-        guard.insert(key, digest);
+        store_digest(&sidecar, key, digest);
     }
     Ok(digest)
 }
@@ -689,6 +742,36 @@ mod tests {
             assert_eq!(artifact.source.as_deref(), Some(SHARED_REPOSITORY));
         }
         assert!(bound_model_path(Path::new("missing.vfrm"), &shared, &root).is_none());
+    }
+
+    #[test]
+    fn dependency_hash_survives_reopen_and_rejects_corruption_and_replacement() {
+        let dir = std::env::temp_dir().join(format!("vocal-digest-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("voice");
+        fs::write(&path, b"abc").unwrap();
+        let first = file_hash_cached(&path, &dir).unwrap();
+        let sidecar = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|p| p.extension().is_some_and(|e| e == "sha256"))
+            .unwrap();
+        let key = hash_key(
+            &fs::canonicalize(&path).unwrap(),
+            &fs::metadata(&path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_digest(&sidecar, key), Some(first));
+        fs::write(&sidecar, [0; 96]).unwrap();
+        assert_eq!(read_digest(&sidecar, key), None);
+        assert_eq!(file_hash_cached(&path, &dir).unwrap(), first);
+        fs::write(&path, b"changed").unwrap();
+        assert_ne!(file_hash_cached(&path, &dir).unwrap(), first);
+        assert_eq!(read_digest(&sidecar, key), None);
+        fs::remove_file(path).unwrap();
+        fs::remove_file(sidecar).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

@@ -37,6 +37,8 @@ struct Node {
   uint32_t op = 0;
   std::vector<uint32_t> inputs;
   std::vector<int32_t> attrs;
+  Shape concat_order;
+  std::vector<uint8_t> concat_dense;
   float values[4] = {};
   bool folded = false, alias = false;
   ActivationPostOp activation = ActivationPostOp::None;

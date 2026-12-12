@@ -30,10 +30,12 @@ Shape layout_strides(const Shape &shape, const Shape &axes) {
   return s;
 }
 bool Tensor::contiguous() const {
-  auto s = contiguous_strides(shape);
-  for (size_t i = 0; i < s.size(); ++i)
-    if (shape[i] > 1 && strides[i] != s[i])
+  int64_t stride = 1;
+  for (size_t i = shape.size(); i-- > 0;) {
+    if (shape[i] > 1 && strides[i] != stride)
       return false;
+    stride *= shape[i];
+  }
   return true;
 }
 Shape Tensor::order() const {

@@ -245,17 +245,13 @@ static void concat(Graph &g, size_t id) {
   auto &n = g.nodes[id];
   auto &y = g.tensors[id];
   size_t axis = n.attrs[0];
-  auto axes = y.order();
+  const auto &axes = n.concat_order;
   size_t inner = 1, p = 0;
   while (p < axes.size() && axes[p] != static_cast<int64_t>(axis)) {
     inner *= y.shape[axes[p++]];
   }
   size_t rows = y.elements() / (inner * y.shape[axis]);
-  std::vector<uint8_t> input_dense(n.inputs.size());
-  for (size_t idx = 0; idx < n.inputs.size(); ++idx) {
-    auto &x = g.tensors[n.inputs[idx]];
-    input_dense[idx] = (x.dense() && x.order() == axes) ? 1 : 0;
-  }
+  const auto &input_dense = n.concat_dense;
   g.pool->range(rows, 128, [&](size_t begin, size_t end) {
     for (size_t row = begin; row < end; ++row) {
       size_t remaining = row, coords[8] = {};

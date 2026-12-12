@@ -67,7 +67,7 @@ extern "C" void *vocal_cpu_create(const CpuNode *raw, size_t count,
     }
     std::vector<size_t> last(count), root(count), consumer(count, count),
         users(count, 0), activation_source(count, count);
-    std::vector<bool> reusable(count, false), released(count, false);
+    std::vector<std::vector<size_t>> release_at(count + 1);
     for (size_t i = 0; i < count; ++i) {
       require(raw[i].rank <= 8 && (!raw[i].input_count || raw[i].inputs) &&
                   (!raw[i].attr_count || raw[i].attrs) && (!raw[i].data_bytes || raw[i].data),
@@ -90,11 +90,13 @@ extern "C" void *vocal_cpu_create(const CpuNode *raw, size_t count,
     }
     std::vector<std::shared_ptr<Storage>> available;
     for (current = 0; current < count; ++current) {
-      for (size_t i = 0; i < current; ++i)
-        if (reusable[i] && !released[i] && last[i] < current) {
+      // Views can extend the root's lifetime after it was scheduled.
+      for (auto i : release_at[current]) {
+        if (last[i] < current)
           available.push_back(g.tensors[i].storage);
-          released[i] = true;
-        }
+        else if (last[i] < count)
+          release_at[last[i] + 1].push_back(i);
+      }
       const auto &r = raw[current];
       size_t residual_target = count;
       auto &n = g.nodes[current];
@@ -181,7 +183,15 @@ extern "C" void *vocal_cpu_create(const CpuNode *raw, size_t count,
             y.storage = std::make_shared<Storage>(y.bytes());
           g.slots.push_back(y.storage);
         }
-        reusable[current] = !folded && n.op != 0;
+        if (!folded && n.op != 0 && last[current] < count)
+          release_at[last[current] + 1].push_back(current);
+      }
+      if (n.op == 33) {
+        n.concat_order = y.order();
+        for (auto input : n.inputs) {
+          const auto &x = g.tensors[input];
+          n.concat_dense.push_back(x.dense() && x.order() == n.concat_order);
+        }
       }
       if (n.op == 1) {
         require(r.data_bytes == y.bytes(), "constant byte size mismatch");

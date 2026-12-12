@@ -188,7 +188,32 @@ impl RvcTrtPipelineArtifacts {
         rmvpe_onnx: impl AsRef<Path>,
         output_dir: impl AsRef<Path>,
         cache_directory: Option<&Path>,
-        progress: impl FnMut(PlanBuildProgress),
+        mut progress: impl FnMut(PlanBuildProgress),
+    ) -> Result<Self, NativeBuildError> {
+        Self::try_compile_with_config_and_plan_cache(
+            config,
+            package,
+            hubert_onnx,
+            rmvpe_onnx,
+            output_dir,
+            cache_directory,
+            |event| {
+                progress(event);
+                Ok(())
+            },
+        )
+    }
+
+    /// A failed progress callback stops before starting the next native plan.
+    /// A builder already in a driver call must return before it can be stopped.
+    pub fn try_compile_with_config_and_plan_cache(
+        config: &TensorRtConfig,
+        package: &ModelPackage,
+        hubert_onnx: impl AsRef<Path>,
+        rmvpe_onnx: impl AsRef<Path>,
+        output_dir: impl AsRef<Path>,
+        cache_directory: Option<&Path>,
+        progress: impl FnMut(PlanBuildProgress) -> Result<(), NativeBuildError>,
     ) -> Result<Self, NativeBuildError> {
         let mut build = config.build.clone();
         // Diagnostics are a separate public group, but these three switches
@@ -224,7 +249,7 @@ impl RvcTrtPipelineArtifacts {
             output_dir,
             profile,
             cache.as_deref(),
-            |_| {},
+            |_| Ok(()),
         )
     }
 
@@ -235,7 +260,7 @@ impl RvcTrtPipelineArtifacts {
         output_dir: impl AsRef<Path>,
         profile: RvcTrtProfile,
         cache_directory: Option<&Path>,
-        mut progress: impl FnMut(PlanBuildProgress),
+        mut progress: impl FnMut(PlanBuildProgress) -> Result<(), NativeBuildError>,
     ) -> Result<Self, NativeBuildError> {
         profile.validate()?;
         let model_config = package
@@ -277,7 +302,7 @@ impl RvcTrtPipelineArtifacts {
                 finished: false,
                 cache_hit: false,
                 elapsed_ms: 0.,
-            });
+            })?;
             let started = Instant::now();
             let source = match name {
                 "hubert" => Some(hubert_onnx),
@@ -364,7 +389,7 @@ impl RvcTrtPipelineArtifacts {
                 finished: true,
                 cache_hit,
                 elapsed_ms: started.elapsed().as_secs_f64() * 1000.,
-            });
+            })?;
             Ok(path)
         };
         let precision = builder_options.precision;

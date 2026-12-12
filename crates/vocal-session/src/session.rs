@@ -115,6 +115,10 @@ pub enum SessionError {
     SpawnFailed(String),
     #[error("model worker exited before receiving its engine")]
     WorkerStartupFailed,
+    #[error("model worker startup cancelled by stop")]
+    WorkerStartupCancelled,
+    #[error("model worker initialization failed: {0}")]
+    WorkerInitialization(String),
 }
 
 enum EngineLease {
@@ -130,16 +134,31 @@ enum EngineLease {
 }
 
 impl EngineLease {
-    fn activate(&self) -> Result<(), (String, String)> {
+    /// A stop during setup cancels activation without failing the runtime.
+    fn initialize(&mut self) -> Result<bool, (String, String)> {
         match self {
             Self::Runtime {
                 runtime,
                 generation,
                 ..
-            } => runtime
-                .activate_worker(*generation)
+            } => {
+                // RuntimeContext already reset the engine in start_processing.
+                match runtime.activate_worker(*generation) {
+                    Ok(()) => Ok(true),
+                    Err(RuntimeError::State { .. })
+                        if runtime.snapshot().is_ok_and(|s| {
+                            s.lifecycle == vocal_types::LifecycleState::Stopping
+                        }) =>
+                    {
+                        Ok(false)
+                    }
+                    Err(error) => Err((error.code().into(), error.to_string())),
+                }
+            }
+            Self::Direct { engine, .. } => engine
+                .reset_stream()
+                .map(|_| true)
                 .map_err(|error| (error.code().into(), error.to_string())),
-            Self::Direct { .. } => Ok(()),
         }
     }
 
@@ -421,6 +440,7 @@ impl ProcessingSession {
         // Spawn first so a failed OS thread creation leaves any runtime engine
         // lease untouched.
         let (lease_tx, lease_rx) = std::sync::mpsc::sync_channel::<EngineLease>(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let worker_alive = Arc::new(AtomicBool::new(true));
@@ -438,21 +458,10 @@ impl ProcessingSession {
                     worker_alive_flag.store(false, Ordering::Release);
                     return;
                 };
-                let _thread_guard = worker_setup.map(|setup| setup(&worker));
-                let mut lease = Some(lease);
+                let mut lease = lease;
+                let mut ready = Some(ready_tx);
                 let mut failure: Option<(String, String)> = None;
                 let mut report_message: Option<String> = None;
-
-                if let Some(active_lease) = lease.as_ref()
-                    && let Err((code, message)) = active_lease.activate()
-                {
-                    worker_telemetry.failures.fetch_add(1, Ordering::Relaxed);
-                    report_message = Some(message.clone());
-                    failure = Some((code, message));
-                    worker_alive_flag.store(false, Ordering::Release);
-                    worker_stop.store(true, Ordering::Release);
-                }
-
                 let schedule = WorkerSchedule {
                     input_policy: WorkerInputPolicy::Fifo,
                     timeout: Some(WORKER_WAIT),
@@ -460,16 +469,18 @@ impl ProcessingSession {
                 let mut sequence = 0_u64;
 
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if failure.is_some() {
-                        return;
+                    let _thread_guard = worker_setup.map(|setup| setup(&worker));
+                    match lease.initialize() {
+                        Ok(true) => {}
+                        Ok(false) => return,
+                        Err(error) => {
+                            worker_telemetry.failures.fetch_add(1, Ordering::Relaxed);
+                            report_message = Some(error.1.clone());
+                            failure = Some(error);
+                            return;
+                        }
                     }
-                    if let Some(active_lease) = lease.as_mut()
-                        && let Err(error) = active_lease.engine_mut().reset_stream()
-                    {
-                        failure = Some((error.code().into(), error.to_string()));
-                        report_message = Some(error.to_string());
-                        worker_telemetry.failures.fetch_add(1, Ordering::Relaxed);
-                        worker_stop.store(true, Ordering::Release);
+                    if ready.take().unwrap().send(Ok(())).is_err() {
                         return;
                     }
                     while !worker_stop.load(Ordering::Acquire) {
@@ -479,12 +490,7 @@ impl ProcessingSession {
                             schedule,
                             |format, input, discontinuity, output| {
                                 let step_started = Instant::now();
-                                let Some(active_lease) = lease.as_mut() else {
-                                    return Err(AudioError::Processing(
-                                        "model worker lost its engine ownership".into(),
-                                    ));
-                                };
-                                let engine = active_lease.engine_mut();
+                                let engine = lease.engine_mut();
                                 if let Err(error) = (|| {
                                     if discontinuity {
                                         engine.reset_stream()?;
@@ -557,10 +563,15 @@ impl ProcessingSession {
                     *guard = Some(message.clone());
                 }
                 worker_alive_flag.store(false, Ordering::Release);
-                if let Some(active_lease) = lease.take() {
-                    active_lease.complete(failure);
-                }
-                if let (Some(message), Some(callback)) = (report_message, on_failure) {
+                lease.complete(failure);
+                if let Some(ready) = ready {
+                    // The constructor owns startup errors. Do not invoke a callback
+                    // that might need a lock still held by its caller.
+                    let error = report_message
+                        .map(SessionError::WorkerInitialization)
+                        .unwrap_or(SessionError::WorkerStartupCancelled);
+                    let _ = ready.send(Err(error));
+                } else if let (Some(message), Some(callback)) = (report_message, on_failure) {
                     callback(message);
                 }
             })
@@ -578,6 +589,14 @@ impl ProcessingSession {
             error.0.complete(None);
             let _ = join.join();
             return Err(SessionError::WorkerStartupFailed);
+        }
+
+        if let Err(error) = ready_rx
+            .recv()
+            .unwrap_or(Err(SessionError::WorkerStartupFailed))
+        {
+            let _ = join.join();
+            return Err(error);
         }
 
         Ok(Self {

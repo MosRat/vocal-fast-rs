@@ -369,3 +369,55 @@ fn engine_error_nan_and_panic_all_passthrough_and_complete_worker() {
         session.stop();
     }
 }
+
+#[test]
+fn stop_during_worker_setup_returns_the_lease_without_failing() {
+    let runtime = RuntimeContext::new(RuntimeConfig::default()).unwrap();
+    runtime.load_model_descriptor(test_descriptor()).unwrap();
+    runtime.start_processing().unwrap();
+    let other = runtime.clone();
+    let fmt = AudioFormat::MONO_48K;
+    let result = ProcessingSession::start_with_host_port_and_setup(
+        runtime.clone(),
+        SessionSpec::host_callback(fmt, fmt, fmt),
+        SessionControls::default(),
+        None,
+        Some(Box::new(move |_| {
+            other.stop_processing().unwrap();
+            Box::new(())
+        })),
+    );
+    assert!(matches!(
+        result,
+        Err(vocal_session::SessionError::WorkerStartupCancelled)
+    ));
+    assert_eq!(
+        runtime.snapshot().unwrap().lifecycle,
+        LifecycleState::Stopped
+    );
+    runtime.unload_model().unwrap();
+}
+
+#[test]
+fn setup_panic_returns_the_engine_and_fails_start_synchronously() {
+    let runtime = RuntimeContext::new(RuntimeConfig::default()).unwrap();
+    runtime.load_model_descriptor(test_descriptor()).unwrap();
+    runtime.start_processing().unwrap();
+    let fmt = AudioFormat::MONO_48K;
+    let result = ProcessingSession::start_with_host_port_and_setup(
+        runtime.clone(),
+        SessionSpec::host_callback(fmt, fmt, fmt),
+        SessionControls::default(),
+        None,
+        Some(Box::new(|_| panic!("injected setup panic"))),
+    );
+    assert!(matches!(
+        result,
+        Err(vocal_session::SessionError::WorkerInitialization(_))
+    ));
+    assert_eq!(
+        runtime.snapshot().unwrap().lifecycle,
+        LifecycleState::Failed
+    );
+    runtime.unload_model().unwrap();
+}

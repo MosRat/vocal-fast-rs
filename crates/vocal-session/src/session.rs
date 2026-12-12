@@ -474,10 +474,10 @@ impl ProcessingSession {
                     }
                     while !worker_stop.load(Ordering::Acquire) {
                         let conversion = worker_controls.get();
-                        let step = adapter.process_batch_once(
+                        let step = adapter.process_batch_into(
                             &mut worker,
                             schedule,
-                            |format, input, discontinuity| {
+                            |format, input, discontinuity, output| {
                                 let step_started = Instant::now();
                                 let Some(active_lease) = lease.as_mut() else {
                                     return Err(AudioError::Processing(
@@ -485,23 +485,16 @@ impl ProcessingSession {
                                     ));
                                 };
                                 let engine = active_lease.engine_mut();
-                                let converted = match (|| {
+                                if let Err(error) = (|| {
                                     if discontinuity {
                                         engine.reset_stream()?;
                                     }
-                                    engine.process_samples(format, input, sequence, conversion)
+                                    engine.process_samples_into(
+                                        format, input, sequence, conversion, output,
+                                    )
                                 })() {
-                                    Ok(converted) => converted,
-                                    Err(error) => {
-                                        failure = Some((error.code().into(), error.to_string()));
-                                        return Err(AudioError::Processing(error.to_string()));
-                                    }
-                                };
-                                if converted.samples.iter().any(|sample| !sample.is_finite()) {
-                                    let message =
-                                        "model worker produced non-finite audio output".to_owned();
-                                    failure = Some(("audio.non_finite".into(), message.clone()));
-                                    return Err(AudioError::Processing(message));
+                                    failure = Some((error.code().into(), error.to_string()));
+                                    return Err(AudioError::Processing(error.to_string()));
                                 }
                                 worker_telemetry.processing_micros.fetch_add(
                                     step_started.elapsed().as_micros() as u64,
@@ -516,7 +509,7 @@ impl ProcessingSession {
                                     .processed_blocks
                                     .fetch_add(1, Ordering::Relaxed);
                                 sequence = sequence.wrapping_add(1);
-                                Ok(converted.samples)
+                                Ok(())
                             },
                         );
                         match step {

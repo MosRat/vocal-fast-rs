@@ -290,9 +290,13 @@ impl RuntimeContext {
                 let _ = reply.send(outcome);
             }))
             .map_err(|_| RuntimeError::ControlClosed("runtime control actor stopped".into()))?;
-        result
-            .recv()
-            .map_err(|_| RuntimeError::ControlClosed("runtime control response dropped".into()))?
+        result.recv().map_err(|_| {
+            // Unwinding drops the reply sender before the actor's outer
+            // exit guard. A disconnected reply already means retirement.
+            self.actor_alive
+                .store(false, std::sync::atomic::Ordering::Release);
+            RuntimeError::ControlClosed("runtime control response dropped".into())
+        })?
     }
 
     pub fn set_config_store(&self, store: crate::ConfigStore) -> RuntimeResult<()> {

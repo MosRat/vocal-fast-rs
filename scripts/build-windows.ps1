@@ -94,9 +94,16 @@ try {
     $trtNoticeFiles = @()
     $cudaNoticeFiles = @()
     $resources = [ordered]@{}
+    $sdks = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'native-sdks.json') | ConvertFrom-Json
     if ($features -contains "cpu-graph") {
         $defaultCpuRoot = Join-Path $env:LOCALAPPDATA "vocal-fast/cpu-operators/onednn"
-        if (-not $CpuRoot -and -not $env:VOCAL_CPU_ONEDNN_ROOT -and -not $env:ONEDNN_ROOT -and -not (Test-Path (Join-Path $defaultCpuRoot "include/oneapi/dnnl/dnnl.hpp"))) {
+        $pin = $sdks.oneDnn
+        $revision = Join-Path $defaultCpuRoot 'include/oneapi/dnnl/dnnl_version_hash.h'
+        if (-not $CpuRoot -and -not $env:VOCAL_CPU_ONEDNN_ROOT -and -not $env:ONEDNN_ROOT -and
+            (-not (Test-Path $revision) -or -not (Select-String -LiteralPath $revision -SimpleMatch -Pattern $pin.commit -Quiet) -or
+             -not (Test-Path (Join-Path $defaultCpuRoot 'include/oneapi/dnnl/dnnl.hpp')) -or
+             -not (Test-Path (Join-Path $defaultCpuRoot 'lib/dnnl.lib')) -or
+             -not (Test-Path (Join-Path $defaultCpuRoot 'bin/dnnl.dll')))) {
             Push-Location $repoRoot
             try { & (Join-Path $PSScriptRoot "setup-cpu.ps1") } finally { Pop-Location }
         }

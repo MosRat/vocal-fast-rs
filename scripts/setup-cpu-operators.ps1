@@ -43,7 +43,10 @@ if ($LASTEXITCODE -ne 0) { throw 'oneDNN configure failed' }
 if ($LASTEXITCODE -ne 0) { throw 'oneDNN build failed' }
 & cmake --install $build
 if ($LASTEXITCODE -ne 0) { throw 'oneDNN install failed' }
-Set-Content -LiteralPath (Join-Path $install 'vocal-fast-revision.txt') -Value $pin.commit -Encoding ascii
+$revisionHeader = Join-Path $install 'include/oneapi/dnnl/dnnl_version_hash.h'
+if (-not (Select-String -LiteralPath $revisionHeader -SimpleMatch -Pattern $pin.commit -Quiet)) {
+    throw "Installed oneDNN SDK does not match revision $($pin.commit)"
+}
 if (-not $SdkOnly) {
     $benchmarkBuild = Join-Path $cache 'benchmark-build'
     $providerArgs = @('-DVOCAL_BENCH_LEGACY_PROVIDERS=OFF')

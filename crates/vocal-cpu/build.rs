@@ -1,7 +1,11 @@
+#[path = "../build-support/runtime_dll.rs"]
+mod runtime_dll;
+
 use std::{env, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../build-support/runtime_dll.rs");
     if env::var_os("CARGO_FEATURE_NATIVE").is_none() {
         return;
     }
@@ -120,25 +124,7 @@ fn main() {
             profile.join("examples"),
         ] {
             std::fs::create_dir_all(&dir).unwrap();
-            let dest = dir.join("dnnl.dll");
-            let source_meta = source.metadata().unwrap();
-            if dest.metadata().ok().is_some_and(|m| {
-                m.len() == source_meta.len() && m.modified().ok() == source_meta.modified().ok()
-            }) {
-                continue;
-            }
-            if dest.exists() {
-                std::fs::remove_file(&dest).unwrap();
-            }
-            std::fs::copy(&source, &dest).unwrap();
-            if let Ok(modified) = source_meta.modified() {
-                std::fs::File::options()
-                    .write(true)
-                    .open(&dest)
-                    .unwrap()
-                    .set_times(std::fs::FileTimes::new().set_modified(modified))
-                    .unwrap();
-            }
+            runtime_dll::deploy(&source, &dir).expect("deploy oneDNN runtime DLL");
         }
     } else {
         println!(

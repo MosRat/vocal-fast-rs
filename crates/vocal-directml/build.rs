@@ -1,7 +1,11 @@
+#[path = "../build-support/runtime_dll.rs"]
+mod runtime_dll;
+
 use std::{env, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../build-support/runtime_dll.rs");
     println!("cargo:rustc-check-cfg=cfg(directml_native)");
     if env::var_os("CARGO_FEATURE_NATIVE").is_none() {
         return;
@@ -72,21 +76,12 @@ fn main() {
         profile.join("examples"),
     ] {
         std::fs::create_dir_all(&dest).unwrap();
-        deploy(
-            &root.join("bin/x64-win/DirectML.dll"),
-            &dest.join("DirectML.dll"),
-        );
+        runtime_dll::deploy(&root.join("bin/x64-win/DirectML.dll"), &dest)
+            .expect("deploy DirectML runtime DLL");
         // debug_layer is a runtime choice, including release validation runs.
         let debug = root.join("bin/x64-win/DirectML.Debug.dll");
         if debug.is_file() {
-            deploy(&debug, &dest.join("DirectML.Debug.dll"));
+            runtime_dll::deploy(&debug, &dest).expect("deploy DirectML debug DLL");
         }
-    }
-}
-
-fn deploy(source: &std::path::Path, destination: &std::path::Path) {
-    let data = std::fs::read(source).expect("read DirectML runtime DLL");
-    if std::fs::read(destination).ok().as_deref() != Some(data.as_slice()) {
-        std::fs::write(destination, data).expect("deploy DirectML runtime DLL");
     }
 }

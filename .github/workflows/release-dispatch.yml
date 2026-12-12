@@ -27,12 +27,12 @@ on:
         default: false
         type: boolean
       tensorrt_url:
-        description: "Authorized TensorRT-RTX archive URL; blank uses repository variable"
+        description: "Authorized TensorRT-RTX archive URL; blank uses pinned SDK"
         required: false
         default: ""
         type: string
       tensorrt_sha256:
-        description: "SHA-256 for the TensorRT-RTX archive; blank uses repository variable"
+        description: "SHA-256 for the TensorRT-RTX archive; blank uses pinned SDK"
         required: false
         default: ""
         type: string
@@ -142,6 +142,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
           INCLUDE_TENSORRT: ${{ inputs.include_tensorrt }}
-          TENSORRT_URL: ${{ inputs.tensorrt_url || vars.TENSORRT_RTX_DOWNLOAD_URL }}
-          TENSORRT_SHA256: ${{ inputs.tensorrt_sha256 || vars.TENSORRT_RTX_DOWNLOAD_SHA256 }}
+          TENSORRT_URL: ${{ inputs.tensorrt_url }}
+          TENSORRT_SHA256: ${{ inputs.tensorrt_sha256 }}
         run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" --field publish=true --field include_tensorrt="$INCLUDE_TENSORRT" --field tensorrt_url="$TENSORRT_URL" --field tensorrt_sha256="$TENSORRT_SHA256"

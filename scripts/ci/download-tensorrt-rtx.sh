@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${TENSORRT_RTX_URL:?TENSORRT_RTX_URL must point to an authorized TensorRT-RTX archive}"
-: "${TENSORRT_RTX_SHA256:?TENSORRT_RTX_SHA256 must contain the archive SHA-256}"
+pin="$(dirname "$0")/../native-sdks.json"
+if [[ -z "${TENSORRT_RTX_URL:-}" && -z "${TENSORRT_RTX_SHA256:-}" ]]; then
+  TENSORRT_RTX_URL="$(jq -er '.tensorRtRtx.windowsX64' "$pin")"
+  TENSORRT_RTX_SHA256="$(jq -er '.tensorRtRtx.sha256' "$pin")"
+fi
+if [[ -z "${TENSORRT_RTX_URL:-}" || ! "${TENSORRT_RTX_SHA256:-}" =~ ^[[:xdigit:]]{64}$ ]]; then
+  echo "Provide both the authorized TensorRT-RTX URL and its SHA-256, or leave both blank" >&2
+  exit 2
+fi
+abi="$(jq -er '.tensorRtRtx.version | split(".") | .[:2] | join("_")' "$pin")"
 
 workspace="${GITHUB_WORKSPACE:-$(pwd)}"
 download_dir="$workspace/.tensorrt-download"
@@ -36,10 +44,12 @@ dll="$(find "$extract_dir" -type f -iname 'tensorrt_rtx_*.dll' -print -quit)"
 [[ -n "$dll" ]] || { echo "TensorRT runtime DLL was not found in the archive" >&2; exit 3; }
 sdk_root="$(dirname "$(dirname "$dll")")"
 for required in \
-  "bin/tensorrt_rtx_1_6.dll" \
-  "bin/tensorrt_onnxparser_rtx_1_6.dll" \
+  "bin/tensorrt_rtx_${abi}.dll" \
+  "bin/tensorrt_onnxparser_rtx_${abi}.dll" \
   "include/NvInfer.h" \
-  "lib/tensorrt_rtx_1_6.lib" \
+  "include/NvInferVersion.h" \
+  "lib/tensorrt_rtx_${abi}.lib" \
+  "lib/tensorrt_onnxparser_rtx_${abi}.lib" \
   "doc/Acknowledgements.txt" \
   "doc/README.txt"; do
   [[ -f "$sdk_root/$required" ]] || {

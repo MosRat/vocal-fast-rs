@@ -21,16 +21,19 @@ $pipelinePath = (Resolve-Path $Pipeline).Path
 $modelPath = (Resolve-Path $Model).Path
 $inputPath = (Resolve-Path $Audio).Path
 
-$trtRoot = if ($env:TRT_RTX_ROOT) {
+$trt = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'native-sdks.json') -Raw | ConvertFrom-Json).tensorRtRtx
+$trtRoot = if ($env:TENSORRT_RTX_ROOT) {
+    $env:TENSORRT_RTX_ROOT
+} elseif ($env:TRT_RTX_ROOT) {
     $env:TRT_RTX_ROOT
 } else {
-    "C:/Program Files/NVIDIA Corporation/TensorRT-RTX/1.6.1.120"
+    Join-Path $env:ProgramFiles "NVIDIA Corporation/TensorRT-RTX/$($trt.version)"
 }
 $trtBin = Join-Path $trtRoot "bin"
 $cudaRoot = if ($env:CUDA_PATH) {
     $env:CUDA_PATH
 } else {
-    "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.4"
+    Join-Path $env:ProgramFiles "NVIDIA GPU Computing Toolkit/CUDA/v$($trt.cuda)"
 }
 $cudaBin = Join-Path $cudaRoot "bin"
 $cudaBinX64 = Join-Path $cudaBin "x64"

@@ -17,12 +17,12 @@ on:
         default: false
         type: boolean
       tensorrt_url:
-        description: "Authorized TensorRT-RTX archive URL; blank uses repository variable"
+        description: "Authorized TensorRT-RTX archive URL; blank uses pinned SDK"
         required: false
         default: ""
         type: string
       tensorrt_sha256:
-        description: "SHA-256 for the TensorRT-RTX archive; blank uses repository variable"
+        description: "SHA-256 for the TensorRT-RTX archive; blank uses pinned SDK"
         required: false
         default: ""
         type: string
@@ -160,7 +160,7 @@ jobs:
       - name: Install container tools
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends --yes ca-certificates curl file git tar unzip zstd
+          DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends --yes ca-certificates curl file git jq tar unzip zstd
 
       - name: Check out source
         uses: actions/checkout@v7.0.1
@@ -169,8 +169,8 @@ jobs:
 
       - name: Download and verify TensorRT-RTX archive
         env:
-          TENSORRT_RTX_URL: ${{ inputs.tensorrt_url || vars.TENSORRT_RTX_DOWNLOAD_URL }}
-          TENSORRT_RTX_SHA256: ${{ inputs.tensorrt_sha256 || vars.TENSORRT_RTX_DOWNLOAD_SHA256 }}
+          TENSORRT_RTX_URL: ${{ inputs.tensorrt_url }}
+          TENSORRT_RTX_SHA256: ${{ inputs.tensorrt_sha256 }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
         run: |
           bash scripts/ci/download-tensorrt-rtx.sh
@@ -231,8 +231,7 @@ jobs:
         env:
           TRT_ROOT: ${{ runner.temp }}/tensorrt-rtx-sdk
         run: |
-          if (-not (Test-Path (Join-Path $env:TRT_ROOT "bin/tensorrt_rtx_1_6.dll"))) { throw "Downloaded TensorRT-RTX runtime DLL is missing" }
-          if (-not (Test-Path (Join-Path $env:TRT_ROOT "include/NvInfer.h"))) { throw "Downloaded TensorRT-RTX headers are missing" }
+          & ./scripts/verify-tensorrt.ps1 -Root $env:TRT_ROOT
           if (-not $env:CUDA_PATH) { throw "CUDA action did not set CUDA_PATH" }
 
       - name: Check native TensorRT code and run its hardware-independent tests

@@ -121,15 +121,16 @@ try {
         Write-Host "CPU operator SDK: $CpuRoot"
     }
     if ($Backend -eq "TensorRt") {
-        $TensorRtRoot = Resolve-SdkRoot $TensorRtRoot @("TENSORRT_RTX_ROOT", "TRT_RTX_ROOT", "TENSORRT_ROOT", "TRT_ROOT") "C:/Program Files/NVIDIA Corporation/TensorRT-RTX/1.6.1.120"
-        $CudaRoot = Resolve-SdkRoot $CudaRoot @("CUDA_PATH") "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.4"
+        $trt = $sdks.tensorRtRtx
+        $localSdk = Join-Path $repoRoot "target/tensorrt-rtx-sdk/TensorRT-RTX-$($trt.version)"
+        $defaultSdk = if (Test-Path -LiteralPath $localSdk) { $localSdk } else { Join-Path $env:ProgramFiles "NVIDIA Corporation/TensorRT-RTX/$($trt.version)" }
+        $TensorRtRoot = Resolve-SdkRoot $TensorRtRoot @("TENSORRT_RTX_ROOT", "TRT_RTX_ROOT", "TENSORRT_ROOT", "TRT_ROOT") $defaultSdk
+        $trtLibraries = & (Join-Path $PSScriptRoot 'verify-tensorrt.ps1') -Root $TensorRtRoot
+        $CudaRoot = Resolve-SdkRoot $CudaRoot @("CUDA_PATH") (Join-Path $env:ProgramFiles "NVIDIA GPU Computing Toolkit/CUDA/v$($trt.cuda)")
         $env:TENSORRT_RTX_ROOT = $TensorRtRoot
         $env:CUDA_PATH = $CudaRoot
         $env:VOCAL_TRT_COPY_DLLS = "1"
         foreach ($relative in @("doc/Acknowledgements.txt", "doc/README.txt")) {
-            if (-not (Test-Path -LiteralPath (Join-Path $TensorRtRoot $relative))) {
-                throw "TensorRT-RTX notice file missing: $relative in $TensorRtRoot"
-            }
             $trtNoticeFiles += Get-Item -LiteralPath (Join-Path $TensorRtRoot $relative)
         }
         if ($env:CUDA_NOTICE_ROOT) {
@@ -143,7 +144,7 @@ try {
         }
         # Never bundle all DLLs left in a previous target directory. These are
         # the linked runtime dependencies; weights and plans stay user-managed.
-        foreach ($name in @("tensorrt_rtx_1_6.dll", "tensorrt_onnxparser_rtx_1_6.dll")) {
+        foreach ($name in $trtLibraries) {
             $runtimeFiles += Get-Item -LiteralPath (Join-Path $TensorRtRoot "bin/$name")
         }
         foreach ($pattern in @("cudart64_*.dll", "cufft64_*.dll")) {

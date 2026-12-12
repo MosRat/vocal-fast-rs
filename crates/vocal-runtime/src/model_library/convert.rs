@@ -7,8 +7,8 @@ use std::{
     sync::atomic::AtomicBool,
 };
 use vocal_model::{
-    RetrievalIndex, Tensor, bundle_rvc_cache, inspect_model_artifact, load_rvc_pth_auto,
-    materialize_acoustic_sources, write_cache,
+    bundle_rvc_cache, inspect_model_artifact, load_rvc_pth_auto, materialize_acoustic_sources,
+    write_cache,
 };
 type Progress<'a> =
     &'a mut dyn FnMut(ImportPhase, String, Option<String>, u64, Option<u64>) -> LibraryResult<()>;
@@ -181,22 +181,21 @@ pub(crate) fn execute(
             let mut package = load_rvc_pth_auto(&model, &request.display_name, &source)?;
             package.manifest.id = unique.clone();
             if let Some(path) = &index {
-                let data = read_bounded(path, MAX_FILE, cancel)?;
-                let parsed = RetrievalIndex::from_faiss(&data)?;
-                if parsed.dimensions() != package.manifest.feature_dims() {
-                    return Err(LibraryError::new(
-                        "invalidIndex",
-                        "Retrieval index feature width does not match the voice model",
-                    ));
-                }
-                drop(parsed);
+                let (mut source, len) = open_index(path, MAX_FILE, cancel)?;
                 package.manifest.index_file = path.file_name().map(|s| s.to_string_lossy().into());
-                package
-                    .tensors
-                    .push(Tensor::byte_tensor("aux.retrieval.faiss", data));
+                let result =
+                    vocal_model::write_cache_with_index(&synth, &package, &mut source, len);
+                check_cancel(cancel)?;
+                match result {
+                    Err(vocal_model::ModelError::UnsupportedModel(message)) => {
+                        return Err(LibraryError::new("invalidIndex", message));
+                    }
+                    other => other?,
+                }
+            } else {
+                check_cancel(cancel)?;
+                write_cache(&synth, &package)?;
             }
-            check_cancel(cancel)?;
-            write_cache(&synth, &package)?;
             drop(package);
         }
         "vfr" | "vfrm" => {
@@ -376,25 +375,31 @@ fn extension(path: &Path) -> String {
         .unwrap_or_default()
         .to_ascii_lowercase()
 }
-fn read_bounded(path: &Path, max: u64, cancel: &AtomicBool) -> LibraryResult<Vec<u8>> {
-    if fs::metadata(path)?.len() > max {
+#[derive(Debug)]
+struct IndexReader<'a> {
+    file: File,
+    cancel: &'a AtomicBool,
+}
+impl Read for IndexReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(std::io::Error::other("import cancelled"));
+        }
+        self.file.read(buf)
+    }
+}
+fn open_index<'a>(
+    path: &Path,
+    max: u64,
+    cancel: &'a AtomicBool,
+) -> LibraryResult<(IndexReader<'a>, u64)> {
+    check_cancel(cancel)?;
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > max {
         return Err(LibraryError::new("size", "File exceeds import limits"));
     }
-    let mut file = File::open(path)?;
-    let mut data = Vec::new();
-    let mut bytes = [0; 128 * 1024];
-    loop {
-        check_cancel(cancel)?;
-        let n = file.read(&mut bytes)?;
-        if n == 0 {
-            break;
-        }
-        if data.len() as u64 + n as u64 > max {
-            return Err(LibraryError::new("size", "File grew beyond import limits"));
-        }
-        data.extend_from_slice(&bytes[..n]);
-    }
-    Ok(data)
+    Ok((IndexReader { file, cancel }, len))
 }
 fn copy_cancel(input: &Path, output: &Path, cancel: &AtomicBool) -> LibraryResult<()> {
     let mut from = File::open(input)?;
@@ -530,18 +535,22 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let expected = fs::read(&path).unwrap();
         let limit = expected.len() as u64;
+        let cancel = AtomicBool::new(false);
+        let (mut reader, len) = open_index(&path, limit, &cancel).unwrap();
+        assert_eq!(len, limit);
+        let mut bytes = vec![0; expected.len()];
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        assert!(reader.read(&mut bytes).is_err());
         assert_eq!(
-            read_bounded(&path, limit, &AtomicBool::new(false)).unwrap(),
-            expected
-        );
-        assert_eq!(
-            read_bounded(&path, limit - 1, &AtomicBool::new(false))
+            open_index(&path, limit - 1, &AtomicBool::new(false))
                 .unwrap_err()
                 .code,
             "size"
         );
         assert_eq!(
-            read_bounded(&path, limit, &AtomicBool::new(true))
+            open_index(&path, limit, &AtomicBool::new(true))
                 .unwrap_err()
                 .code,
             "cancelled"

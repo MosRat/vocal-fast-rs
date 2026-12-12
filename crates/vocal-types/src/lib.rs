@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 mod config;
 mod error;
+pub mod excitation;
 mod pitch_matching;
 mod state;
 

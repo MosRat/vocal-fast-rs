@@ -1064,6 +1064,22 @@ impl PinnedHostRing {
         stream: &CudaStream,
         fill: impl FnOnce(&mut [f32]),
     ) -> Result<usize, NativeBuildError> {
+        self.upload_f32_rows(destination, count, 0, 1, stream, fill)
+    }
+
+    pub(crate) fn upload_f32_rows(
+        &mut self,
+        destination: &CudaBuffer,
+        width: usize,
+        skip: usize,
+        rows: usize,
+        stream: &CudaStream,
+        fill: impl FnOnce(&mut [f32]),
+    ) -> Result<usize, NativeBuildError> {
+        let count = width
+            .checked_mul(rows)
+            .filter(|_| skip <= width && rows > 0)
+            .ok_or_else(|| NativeBuildError::Argument("invalid pinned upload shape".into()))?;
         if !cfg!(target_endian = "little") {
             return Err(NativeBuildError::Argument(
                 "pinned host f32 staging requires a little-endian host".into(),
@@ -1094,7 +1110,28 @@ impl PinnedHostRing {
             };
             fill(slice);
         }
-        destination.upload_async_pinned(slot, bytes, stream)?;
+        if skip == 0 {
+            destination.upload_async_pinned(slot, bytes, stream)?;
+        } else if skip < width {
+            let mut error = ptr::null_mut();
+            let code = unsafe {
+                ffi::vocal_cuda_upload_rows(
+                    destination.raw,
+                    slot.raw(),
+                    width * 4,
+                    skip * 4,
+                    rows,
+                    stream.handle.0,
+                    &mut error,
+                )
+            };
+            if code != 0 {
+                return Err(NativeBuildError::Api(ffi::native_message(
+                    error,
+                    "CUDA tail upload failed",
+                )));
+            }
+        }
         Ok(index)
     }
 

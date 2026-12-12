@@ -1,4 +1,5 @@
 use crate::{CudaBuffer, CudaStream, NativeBuildError, PinnedHostRing};
+use vocal_types::excitation::Generator;
 
 pub(super) struct AcousticInputBuffers {
     pub(super) waveform: CudaBuffer,
@@ -60,22 +61,35 @@ impl SynthState {
         synth_frames: usize,
         up: usize,
         uses_f0: bool,
+        skip: usize,
         stream: &CudaStream,
     ) -> Result<(), NativeBuildError> {
         let rnd_count = latent.saturating_mul(synth_frames);
         let state = &mut self.random_state;
-        self.last_rnd_slot =
-            self.rnd_host_ring
-                .upload_f32_with(&self.rnd, rnd_count, stream, |dst| {
-                    fill_standard_normal(dst, state);
-                })?;
+        let flow_skip = skip.saturating_sub(24);
+        self.last_rnd_slot = self.rnd_host_ring.upload_f32_rows(
+            &self.rnd,
+            synth_frames,
+            flow_skip,
+            latent,
+            stream,
+            |dst| {
+                Generator::Lcg.fill(dst, state, synth_frames, flow_skip);
+            },
+        )?;
         self.last_rnd_len = rnd_count;
         if uses_f0 && let Some(noise_ring) = &mut self.noise_host_ring {
             let noise_count = synth_frames.saturating_mul(up);
-            self.last_noise_slot =
-                noise_ring.upload_f32_with(&self.nsf_noise, noise_count, stream, |dst| {
-                    fill_standard_normal(dst, state);
-                })?;
+            self.last_noise_slot = noise_ring.upload_f32_rows(
+                &self.nsf_noise,
+                noise_count,
+                skip * up,
+                1,
+                stream,
+                |dst| {
+                    Generator::Lcg.fill(dst, state, noise_count, skip * up);
+                },
+            )?;
             self.last_noise_len = noise_count;
         }
         Ok(())
@@ -98,24 +112,4 @@ impl SynthState {
         }
         Ok(out)
     }
-}
-
-pub(super) fn fill_standard_normal(values: &mut [f32], state: &mut u64) {
-    for pair in values.chunks_mut(2) {
-        let u1 = next_uniform(state);
-        let u2 = next_uniform(state);
-        let radius = (-2.0_f32 * u1.ln()).sqrt();
-        let angle = std::f32::consts::TAU * u2;
-        pair[0] = radius * angle.cos();
-        if let Some(value) = pair.get_mut(1) {
-            *value = radius * angle.sin();
-        }
-    }
-}
-
-fn next_uniform(state: &mut u64) -> f32 {
-    *state = state
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1);
-    ((*state >> 32) as f32 + 1.0) / 4_294_967_297.0
 }

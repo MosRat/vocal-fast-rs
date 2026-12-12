@@ -102,6 +102,7 @@ struct PipelineShapeKey {
     synth_return_frames: usize,
     f0_advance_frames: usize,
     streaming_f0: bool,
+    protect_active: bool,
 }
 
 struct StageEvents {
@@ -190,6 +191,12 @@ struct RetrievalState {
     protect: f32,
 }
 
+impl RetrievalState {
+    fn protect_active(&self) -> bool {
+        self.protection.is_some() && self.last_ratio > 0. && self.protect < 0.5
+    }
+}
+
 struct ActiveFrames {
     hubert: usize,
     rvc: usize,
@@ -215,6 +222,7 @@ pub struct RvcTrtPipeline {
     graphs: GraphCacheState,
     cufft_frontends: Vec<(usize, CufftFrontend)>,
     contexts: StageContexts,
+    audio_workspace: Vec<f32>,
     stage_events: StageEvents,
     input: AcousticInputBuffers,
     retrieval: RetrievalState,
@@ -312,6 +320,11 @@ impl RvcTrtPipeline {
         policy: vocal_types::AutoPitchConfig,
     ) -> Result<(), NativeBuildError> {
         self.pitch_matcher.set(manual, policy, &self.streams.main)
+    }
+
+    /// Return the downloaded buffer to the pipeline for the next block.
+    pub fn recycle_audio(&mut self, audio: Vec<f32>) {
+        self.audio_workspace = audio;
     }
 
     /// Enable intermediate downloads for parity/debug reports. Keep this off

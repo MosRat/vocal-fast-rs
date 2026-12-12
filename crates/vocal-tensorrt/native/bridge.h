@@ -255,6 +255,9 @@ extern "C" int vocal_faiss_gpu_blend(
 extern "C" int vocal_cuda_host_alloc(size_t bytes, HostMemory** out, char** error) noexcept;
 extern "C" void vocal_cuda_host_free(HostMemory* memory) noexcept;
 extern "C" void* vocal_cuda_host_ptr(HostMemory* memory) noexcept;
+extern "C" int vocal_cuda_upload_rows(
+    Memory* memory, HostMemory* source, size_t pitch, size_t skip,
+    size_t rows, Stream* stream, char** error) noexcept;
 extern "C" int vocal_cuda_upload_async(
     Memory* memory, size_t destination_offset, HostMemory* source,
     size_t source_offset, size_t bytes, Stream* stream, char** error) noexcept;

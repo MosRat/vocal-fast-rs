@@ -120,6 +120,7 @@ impl RvcTrtPipeline {
                 && key.synth_skip_head == synth_skip_head
                 && key.synth_return_frames == synth_return_frames
                 && key.f0_advance_frames == advance_frames
+                && key.protect_active == self.retrieval.protect_active()
                 && key.streaming_f0 == streaming_f0
         });
         if !same_shape {
@@ -245,6 +246,11 @@ impl RvcTrtPipeline {
             synth_frames,
             up,
             self.config.uses_f0,
+            if self.synthesis.synth_tail_mode && !self.debug_intermediates {
+                synth_skip_head
+            } else {
+                0
+            },
             &self.streams.main,
         )?;
         // SAFETY: pipeline-owned buffers cover the configured shapes and remain live through execution.
@@ -303,6 +309,7 @@ impl RvcTrtPipeline {
             synth_skip_head,
             synth_return_frames,
             f0_advance_frames: advance_frames,
+            protect_active: self.retrieval.protect_active(),
             streaming_f0,
         };
         self.active.hubert = hubert_frames;

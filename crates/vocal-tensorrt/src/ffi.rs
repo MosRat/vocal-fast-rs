@@ -327,6 +327,15 @@ unsafe extern "C" {
     ) -> i32;
     pub(crate) fn vocal_cuda_host_free(handle: *mut HostMemory);
     pub(crate) fn vocal_cuda_host_ptr(handle: *mut HostMemory) -> *mut c_void;
+    pub(crate) fn vocal_cuda_upload_rows(
+        destination: *mut Memory,
+        source: *mut HostMemory,
+        pitch: usize,
+        skip: usize,
+        rows: usize,
+        stream: *mut Stream,
+        error: *mut *mut c_char,
+    ) -> i32;
     pub(crate) fn vocal_cuda_upload_async(
         destination: *mut Memory,
         destination_offset: usize,

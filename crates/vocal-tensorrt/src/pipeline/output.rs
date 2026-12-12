@@ -91,7 +91,8 @@ impl RvcTrtPipeline {
             .stage_events
             .synth_start
             .elapsed(&self.stage_events.synth_end)?;
-        let mut audio = vec![0_f32; audio_samples];
+        let mut audio = std::mem::take(&mut self.audio_workspace);
+        audio.resize(audio_samples, 0.);
         if let Some(slot) = audio_host_slot {
             self.input.audio_host_ring.copy_f32(slot, &mut audio)?;
         } else {

@@ -266,6 +266,7 @@ impl RvcTrtPipeline {
         let mut pipeline = Self {
             config,
             profile: p.clone(),
+            audio_workspace: Vec::new(),
             contexts: StageContexts {
                 _workspace: workspace,
                 _parallel_hubert: parallel_hubert,

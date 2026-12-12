@@ -183,6 +183,20 @@ extern "C" void* vocal_cuda_host_ptr(vocal::HostMemory* memory) noexcept {
     return memory ? memory->ptr : nullptr;
 }
 
+extern "C" int vocal_cuda_upload_rows(
+    vocal::Memory* memory, vocal::HostMemory* source, size_t pitch, size_t skip,
+    size_t rows, vocal::Stream* stream, char** error) noexcept {
+    return vocal::guarded(error, [&] {
+        vocal::require(memory && source && stream && stream->stream && pitch > skip && rows &&
+                       rows <= memory->bytes / pitch && rows <= source->bytes / pitch,
+                       "invalid CUDA row upload");
+        auto* dst = static_cast<unsigned char*>(memory->ptr) + skip;
+        auto* src = static_cast<unsigned char*>(source->ptr) + skip;
+        vocal::cuda_check(cudaMemcpy2DAsync(dst, pitch, src, pitch, pitch - skip, rows,
+                                            cudaMemcpyHostToDevice, stream->stream));
+    });
+}
+
 extern "C" int vocal_cuda_upload_async(
     vocal::Memory* memory, size_t destination_offset,
     vocal::HostMemory* source, size_t source_offset, size_t bytes,

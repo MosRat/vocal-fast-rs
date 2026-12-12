@@ -167,7 +167,9 @@ impl RvcTrtPipeline {
 
     fn enqueue_retrieval(&self, stream: &CudaStream) -> Result<(), NativeBuildError> {
         if let Some(index) = self.retrieval.index.as_ref() {
-            if let Some(protection) = &self.retrieval.protection {
+            if self.retrieval.protect_active()
+                && let Some(protection) = &self.retrieval.protection
+            {
                 protection.save_raw(&self.input.hubert_features, self.active.hubert, stream)?;
             }
             index.blend(
@@ -181,7 +183,9 @@ impl RvcTrtPipeline {
     }
 
     fn enqueue_retrieval_protection(&self) -> Result<(), NativeBuildError> {
-        if let Some(protection) = &self.retrieval.protection {
+        if self.retrieval.protect_active()
+            && let Some(protection) = &self.retrieval.protection
+        {
             protection.apply(
                 &self.bindings.feats,
                 &self.bindings.pitchf,

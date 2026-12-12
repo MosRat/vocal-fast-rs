@@ -1,6 +1,5 @@
 use super::{
     GraphReplayMode, RvcCudaGraphStats, RvcRealtimeConfig, RvcTrtProfile, SYNTH_RANDOM_SEED,
-    buffers::fill_standard_normal,
     profile::{frame_shape, realtime_crop_for_samples},
 };
 
@@ -215,7 +214,7 @@ fn audio_download_rejects_unwritten_static_tail_capacity() {
 fn synth_random_source_is_finite_and_not_a_repeating_tone() {
     let mut state = SYNTH_RANDOM_SEED;
     let mut values = vec![0.0_f32; 4096];
-    fill_standard_normal(&mut values, &mut state);
+    vocal_types::excitation::Generator::Lcg.fill(&mut values, &mut state, 4096, 0);
     assert!(values.iter().all(|value| value.is_finite()));
     assert!(values.iter().any(|value| value.abs() > 2.0));
     assert_ne!(&values[..32], &values[32..64]);
@@ -233,4 +232,80 @@ fn legacy_profile_remains_available_for_old_manifests() {
         (3200, 6400, 12800)
     );
     profile.validate().expect("legacy profile is ordered");
+}
+
+#[test]
+#[ignore = "requires a static realtime TRT plan, indexed voice and matching f32 window"]
+fn compact_upload_matches_full_excitation_across_protection_toggles()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{RvcTrtPipeline, RvcTrtPipelineArtifacts, TensorRtConfig};
+    let path = |key: &str| -> Result<std::path::PathBuf, std::env::VarError> {
+        Ok(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(std::env::var(key)?))
+    };
+    let manifest = path("VOCAL_TEST_TRT_ARTIFACTS")?;
+    let mut artifacts: RvcTrtPipelineArtifacts =
+        serde_json::from_slice(&std::fs::read(&manifest)?)?;
+    assert!(artifacts.synth_tail_mode);
+    for plan in [
+        &mut artifacts.hubert_plan,
+        &mut artifacts.rmvpe_plan,
+        &mut artifacts.frontend_plan,
+        &mut artifacts.synth_plan,
+    ]
+    .into_iter()
+    .chain(artifacts.rmvpe_full_plan.iter_mut())
+    .chain(artifacts.rmvpe_realtime_plan.iter_mut())
+    {
+        if plan.is_relative() {
+            *plan = manifest.parent().unwrap().join(plan.file_name().unwrap());
+        }
+    }
+    let voice = vocal_model::load_voice_cache_shared(path("VOCAL_TEST_TRT_VOICE")?)?;
+    let ix = vocal_model::RetrievalIndex::from_package(&voice)?.unwrap();
+    let cfg = TensorRtConfig::from_env()?;
+    let mut pipeline = RvcTrtPipeline::load_with_runtime_config_and_retrieval(
+        &artifacts,
+        voice.validate_rvc_synth()?,
+        cfg.runtime,
+        cfg.diagnostics,
+        Some(&ix),
+    )?;
+    let wave: Vec<_> = std::fs::read(path("VOCAL_TEST_TRT_WAVE")?)?
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect();
+    let mut reference = Vec::new();
+    for debug in [true, false] {
+        pipeline.reset_streaming_state()?;
+        pipeline.enable_debug_intermediates(debug);
+        for (i, (ratio, protect)) in [(0.5, 0.33), (0., 0.33), (0.5, 0.5), (0.5, 0.33)]
+            .into_iter()
+            .enumerate()
+        {
+            pipeline.set_retrieval_ratio(ratio)?;
+            pipeline.set_protect(protect)?;
+            let out = pipeline.process_realtime(&wave, 0, 25)?;
+            assert!(out.audio.iter().all(|s| s.is_finite()));
+            if debug {
+                reference.push(out.audio);
+            } else {
+                let delta = out
+                    .audio
+                    .iter()
+                    .zip(&reference[i])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                eprintln!("block {i}, max |delta| {delta}");
+                assert_eq!(out.audio.len(), reference[i].len());
+                assert!(delta < 1e-5);
+                pipeline.recycle_audio(out.audio);
+            }
+        }
+    }
+    Ok(())
 }

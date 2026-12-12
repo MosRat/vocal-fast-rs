@@ -478,3 +478,46 @@ pub(crate) fn bytes(values: &[f32]) -> &[u8] {
     // Byte slice is borrowed only during a synchronous native run.
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), std::mem::size_of_val(values)) }
 }
+
+#[test]
+fn equal_thread_settings_do_not_serialize_independent_pipelines() {
+    use std::{sync::mpsc, time::Duration};
+    let compile = || {
+        let graph = GraphBuilder::default();
+        let input = graph.input("x", &[1, 2], vocal_graph::graph::DType::F32);
+        graph.mark("y", &graph.leaky(&input, 0.1));
+        CpuGraph::compile(
+            graph,
+            &CpuConfig {
+                threads: 2,
+                ..CpuConfig::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut first = compile();
+    let mut second = compile();
+    let (started, active) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let (finished, observed) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            first
+                .parallel(&mut [Some((started, wait)), None], |job| {
+                    if let Some((started, wait)) = job {
+                        started.send(()).unwrap();
+                        let _ = wait.recv_timeout(Duration::from_secs(10));
+                    }
+                })
+                .unwrap();
+        });
+        active.recv_timeout(Duration::from_secs(5)).unwrap();
+        scope.spawn(move || {
+            second.parallel(&mut [0, 0], |x| *x += 1).unwrap();
+            let _ = finished.send(());
+        });
+        let result = observed.recv_timeout(Duration::from_secs(5));
+        let _ = release.send(());
+        result.expect("second pool waited for the first pool's job slot");
+    });
+}

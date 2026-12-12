@@ -51,7 +51,7 @@ impl CpuF0Config {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CpuConfig {
-    /// Persistent intra-op pool, shared by graphs with identical thread policies.
+    /// Thread count for the persistent pool shared by stages of this pipeline.
     pub threads: usize,
     /// Bounded worker spin between operators, then sleep. Zero saves power.
     pub spin_wait_us: u32,

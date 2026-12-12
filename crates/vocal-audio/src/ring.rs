@@ -29,6 +29,7 @@ impl<T> DerefMut for CachePadded<T> {
 }
 
 struct RingSlot {
+    epoch: UnsafeCell<u64>,
     sequence: UnsafeCell<u64>,
     timestamp: UnsafeCell<AudioTimestamp>,
 }
@@ -80,6 +81,7 @@ impl RingInner {
             .map_err(|error| AudioError::AllocationFailed(error.to_string()))?;
         for _ in 0..config.queue_blocks {
             slots.push(RingSlot {
+                epoch: UnsafeCell::new(0),
                 sequence: UnsafeCell::new(0),
                 timestamp: UnsafeCell::new(AudioTimestamp::ZERO),
             });
@@ -355,6 +357,14 @@ impl AudioRing {
 
     /// Split ownership for a device callback and a worker thread.
     pub fn split(self) -> (AudioProducer, AudioConsumer) {
+        self.split_with_capture(None)
+    }
+
+    pub(crate) fn split_with_capture(
+        self,
+        capture: Option<&AudioConsumer>,
+    ) -> (AudioProducer, AudioConsumer) {
+        let epoch = capture.map_or_else(|| Arc::new(AtomicU64::new(0)), |c| Arc::clone(&c.epoch));
         let config = self.inner.config;
         let write = self.inner.write.0.load(Ordering::Relaxed);
         let read = self.inner.read.0.load(Ordering::Relaxed);
@@ -367,6 +377,8 @@ impl AudioRing {
                 write,
                 cached_read: read,
                 next_sequence,
+                epoch: Arc::clone(&epoch),
+                is_render: capture.is_some(),
             },
             AudioConsumer {
                 inner: self.inner,
@@ -374,6 +386,8 @@ impl AudioRing {
                 read,
                 cached_write: write,
                 primed,
+                epoch,
+                playback_epoch: capture.map(|_| 0),
             },
         )
     }
@@ -386,6 +400,8 @@ pub struct AudioProducer {
     write: usize,
     cached_read: usize,
     next_sequence: u64,
+    epoch: Arc<AtomicU64>,
+    is_render: bool,
 }
 
 impl AudioProducer {
@@ -393,6 +409,9 @@ impl AudioProducer {
     /// Aborting a reservation or waiting for output space is not audio loss.
     pub fn mark_discontinuity(&mut self) {
         self.next_sequence = self.next_sequence.wrapping_add(1);
+        if !self.is_render {
+            self.epoch.fetch_add(1, Ordering::Release);
+        }
     }
 
     pub fn config(&self) -> StreamConfig {
@@ -422,6 +441,7 @@ impl AudioProducer {
     ) -> Result<AudioWriteLease<'_>, AudioError> {
         let (index, sequence) = self.reserve()?;
         Ok(AudioWriteLease {
+            epoch: self.epoch.load(Ordering::Acquire),
             producer: self,
             index,
             sequence,
@@ -454,6 +474,7 @@ impl AudioProducer {
             Err(error) => return Err(error),
         };
         let mut lease = AudioWriteLease {
+            epoch: self.epoch.load(Ordering::Acquire),
             producer: self,
             index,
             sequence,
@@ -537,6 +558,7 @@ impl RingWakeHandle {
 /// aborts the reservation and leaves the queue index unchanged.
 #[must_use = "fill the slot and call commit(), or drop it to abort"]
 pub struct AudioWriteLease<'a> {
+    pub(crate) epoch: u64,
     producer: &'a mut AudioProducer,
     index: usize,
     sequence: u64,
@@ -571,6 +593,7 @@ impl AudioWriteLease<'_> {
     #[cfg(all(windows, feature = "wasapi-backend"))]
     pub(crate) fn mark_discontinuity(&mut self) {
         self.producer.mark_discontinuity();
+        self.epoch = self.producer.epoch.load(Ordering::Acquire);
         self.sequence = self.producer.next_sequence;
     }
 
@@ -588,6 +611,7 @@ impl AudioWriteLease<'_> {
         unsafe {
             *slot.sequence.get() = sequence;
             *slot.timestamp.get() = self.timestamp;
+            *slot.epoch.get() = self.epoch;
         }
         let pushed = inner.pushed.0.load(Ordering::Relaxed).wrapping_add(1);
         inner.pushed.0.store(pushed, Ordering::Relaxed);
@@ -627,14 +651,48 @@ pub struct AudioConsumer {
     read: usize,
     cached_write: usize,
     primed: bool,
+    epoch: Arc<AtomicU64>,
+    playback_epoch: Option<u64>,
 }
 
 impl AudioConsumer {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    // A model invocation or a blocked publish can finish after capture has
+    // restarted. Skip obsolete slots even below prefill, including late commits.
+    fn discard_previous_playback(&mut self) {
+        let Some(previous) = self.playback_epoch else {
+            return;
+        };
+        // Use a single bounded snapshot for eviction, prefill and acquisition.
+        self.cached_write = self.inner.write.0.load(Ordering::Acquire);
+        let epoch = self.epoch();
+        if previous != epoch {
+            self.reset_priming();
+            self.playback_epoch = Some(epoch);
+        }
+        while self.read != self.cached_write {
+            // SAFETY: cached_write only covers slots acquired from the producer.
+            let slot = &self.inner.slots[self.read % self.inner.slots.len()];
+            if unsafe { *slot.epoch.get() } == epoch {
+                break;
+            }
+            drop(self.acquire_published());
+            self.inner.dropped_stale.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Only the consumer changes this local gate; callbacks never lock or wait.
     pub fn ready_for_playback(&mut self) -> bool {
+        self.discard_previous_playback();
         if !self.primed {
-            let write = self.inner.write.0.load(Ordering::Acquire);
-            self.primed = self.inner.distance(write, self.read) >= self.inner.prefill_blocks;
+            if self.playback_epoch.is_none() {
+                self.cached_write = self.inner.write.0.load(Ordering::Acquire);
+            }
+            self.primed =
+                self.inner.distance(self.cached_write, self.read) >= self.inner.prefill_blocks;
         }
         self.primed
     }
@@ -669,21 +727,30 @@ impl AudioConsumer {
         }
         let read = self.read;
         if read == self.cached_write {
+            if self.playback_epoch.is_some() {
+                return Err(AudioError::QueueEmpty);
+            }
             self.cached_write = self.inner.write.0.load(Ordering::Acquire);
             if read == self.cached_write {
                 return Err(AudioError::QueueEmpty);
             }
         }
+        Ok(self.acquire_published())
+    }
+
+    fn acquire_published(&mut self) -> AudioReadLease<'_> {
+        let read = self.read;
         let slot_index = read % self.inner.slots.len();
         // SAFETY: the acquire load above makes the published slot visible.
         let sequence = unsafe { *self.inner.slots[slot_index].sequence.get() };
         let timestamp = unsafe { *self.inner.slots[slot_index].timestamp.get() };
-        Ok(AudioReadLease {
+        AudioReadLease {
+            epoch: unsafe { *self.inner.slots[slot_index].epoch.get() },
             consumer: self,
             index: read,
             sequence,
             timestamp,
-        })
+        }
     }
 
     pub fn try_pop(&mut self) -> Result<AudioChunk, AudioError> {
@@ -783,6 +850,7 @@ impl AudioConsumer {
 /// this value is dropped.
 #[must_use = "keep the lease alive while reading the slot"]
 pub struct AudioReadLease<'a> {
+    pub(crate) epoch: u64,
     consumer: &'a mut AudioConsumer,
     index: usize,
     sequence: u64,
@@ -790,6 +858,10 @@ pub struct AudioReadLease<'a> {
 }
 
 impl AudioReadLease<'_> {
+    pub(crate) fn capture_epoch(&self) -> u64 {
+        self.consumer.epoch()
+    }
+
     pub fn samples(&self) -> &[f32] {
         // SAFETY: the consumer owns this published slot until the lease drops.
         unsafe { &*self.consumer.inner.slot_samples(self.index) }

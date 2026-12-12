@@ -74,7 +74,8 @@ impl StreamIo {
 
     pub fn split(self) -> (DeviceIo, WorkerIo) {
         let (input_producer, input_consumer) = self.input.split();
-        let (output_producer, output_consumer) = self.output.split();
+        let (output_producer, output_consumer) =
+            self.output.split_with_capture(Some(&input_consumer));
         (
             DeviceIo {
                 input: input_producer,
@@ -207,8 +208,9 @@ impl WorkerIo {
         &mut self,
     ) -> Result<(AudioReadLease<'_>, AudioWriteLease<'_>), AudioError> {
         let Self { input, output } = self;
-        let output = output.try_acquire()?;
+        let mut output = output.try_acquire()?;
         let input = input.try_acquire()?;
+        output.epoch = input.epoch;
         Ok((input, output))
     }
 
@@ -391,6 +393,7 @@ pub struct BlockDrainer {
     offset: usize,
     current_timestamp: AudioTimestamp,
     stats: DrainStats,
+    epoch: u64,
 }
 
 impl BlockDrainer {
@@ -402,6 +405,7 @@ impl BlockDrainer {
             offset: config.block_samples(),
             current_timestamp: AudioTimestamp::ZERO,
             stats: DrainStats::default(),
+            epoch: 0,
         })
     }
 
@@ -417,6 +421,11 @@ impl BlockDrainer {
             return Err(AudioError::PartialFrame);
         }
         let mut report = DrainReport::default();
+        let epoch = consumer.epoch();
+        if self.epoch != epoch {
+            self.reset();
+            self.epoch = epoch;
+        }
         if !consumer.ready_for_playback() {
             output.fill(0.0);
             return Ok(report);
@@ -488,6 +497,11 @@ impl BlockDrainer {
             .is_multiple_of(self.config.format.channels as usize)
         {
             return Err(AudioError::PartialFrame);
+        }
+        let epoch = consumer.epoch();
+        if self.epoch != epoch {
+            self.reset();
+            self.epoch = epoch;
         }
         if !consumer.ready_for_playback() {
             output.fill(0.0);

@@ -162,9 +162,9 @@ impl HostPort {
     pub fn mark_discontinuity(&mut self) {
         self.assembler.reset();
         self.drainer.reset();
-        while self.device.output.try_acquire().is_ok() {}
-        self.device.output.reset_priming();
         self.device.input.mark_discontinuity();
+        // Re-arm and discard pre-gap render slots even below prefill.
+        self.device.output.ready_for_playback();
         self.latency.record_discontinuity();
     }
 

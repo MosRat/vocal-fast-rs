@@ -313,6 +313,7 @@ pub struct DuplexWorkerAdapter {
     render_offset: usize,
     render_timestamp: AudioTimestamp,
     discontinuity: bool,
+    epoch: u64,
     last_sequence: Option<u64>,
 }
 
@@ -406,6 +407,7 @@ impl DuplexWorkerAdapter {
             render_offset: 0,
             render_timestamp: AudioTimestamp::ZERO,
             discontinuity: false,
+            epoch: 0,
             last_sequence: None,
         })
     }
@@ -446,6 +448,7 @@ impl DuplexWorkerAdapter {
         process: impl FnOnce(AudioFormat, &[f32], bool) -> Result<Vec<f32>, AudioError>,
     ) -> Result<(usize, usize), AudioError> {
         let started = std::time::Instant::now();
+        self.sync_epoch(worker.input.epoch());
         let published = self.publish_pending(worker, schedule.timeout)?;
         if published > 0
             || self.pending_render.len() - self.render_offset >= self.render.block_samples()
@@ -517,6 +520,28 @@ impl DuplexWorkerAdapter {
         Ok((input_frames, published + emitted))
     }
 
+    fn reset_history(&mut self) {
+        self.last_sequence = None;
+        self.input_converter.reset();
+        self.output_converter.reset();
+        if let Some(converter) = &mut self.logical_output_converter {
+            converter.reset();
+        }
+        self.input_batch.clear();
+        self.input_timestamp = AudioTimestamp::ZERO;
+        self.pending_render.clear();
+        self.render_offset = 0;
+        self.render_timestamp = AudioTimestamp::ZERO;
+        self.discontinuity = true;
+    }
+
+    fn sync_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.reset_history();
+        }
+    }
+
     fn receive_input(
         &mut self,
         worker: &mut WorkerIo,
@@ -530,6 +555,11 @@ impl DuplexWorkerAdapter {
             worker.input.discard_stale();
         }
         let input = worker.input.try_acquire()?;
+        let epoch = input.capture_epoch();
+        self.sync_epoch(epoch);
+        if input.epoch != epoch {
+            return Ok(0);
+        }
         let sequence = input.sequence();
         let timestamp = input
             .timestamp()
@@ -540,17 +570,7 @@ impl DuplexWorkerAdapter {
             .last_sequence
             .is_some_and(|previous| sequence != previous.wrapping_add(1))
         {
-            self.input_converter.reset();
-            self.output_converter.reset();
-            if let Some(converter) = &mut self.logical_output_converter {
-                converter.reset();
-            }
-            self.input_batch.clear();
-            self.input_timestamp = AudioTimestamp::ZERO;
-            self.pending_render.clear();
-            self.render_offset = 0;
-            self.render_timestamp = AudioTimestamp::ZERO;
-            self.discontinuity = true;
+            self.reset_history();
         }
         self.last_sequence = Some(sequence);
         let before = self.input_batch.len();
@@ -589,7 +609,12 @@ impl DuplexWorkerAdapter {
             if !worker.output.wait_for_capacity(remaining) {
                 return Ok(frames);
             }
+            if worker.input.epoch() != self.epoch {
+                self.sync_epoch(worker.input.epoch());
+                break;
+            }
             let mut lease = worker.output.try_acquire_at(self.render_timestamp)?;
+            lease.epoch = self.epoch;
             lease.samples_mut().copy_from_slice(
                 &self.pending_render[self.render_offset..self.render_offset + slot_samples],
             );
@@ -652,6 +677,96 @@ mod tests {
         assert_eq!(emitted, (0, 160));
         assert_eq!(device.output.try_pop().unwrap().samples, vec![3.; 160]);
         assert_eq!(worker.stats().output.dropped_full, 0);
+    }
+
+    #[test]
+    fn gap_discards_queued_input_unprimed_render_and_late_publication() {
+        use super::super::{StreamIo, StreamQueueConfig};
+        let stream = StreamConfig {
+            format: format(16000, 1),
+            block_frames: 16,
+            queue_blocks: 3,
+        };
+        let (mut device, mut worker) = StreamIo::new_with_queue_config(
+            stream,
+            StreamQueueConfig::new(2, 3).with_render_prefill(3),
+        )
+        .unwrap()
+        .split();
+        let mut adapter = DuplexWorkerAdapter::new(&worker, stream.format).unwrap();
+        worker.output.try_push(&[1.; 16]).unwrap();
+        let mut late = worker.output.try_acquire().unwrap();
+        late.samples_mut().fill(1.);
+        device.input.try_push(&[1.; 16]).unwrap();
+        device.input.try_push(&[1.; 16]).unwrap();
+        assert!(matches!(
+            device.input.try_push(&[1.; 16]),
+            Err(AudioError::QueueFull)
+        ));
+        assert!(!device.output.ready_for_playback());
+        assert!(device.output.is_empty());
+        late.commit();
+        assert!(!device.output.ready_for_playback());
+        assert!(device.output.is_empty());
+        let schedule = WorkerSchedule {
+            timeout: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            adapter
+                .process_batch_once(&mut worker, schedule, |_, _, _| panic!("obsolete input"))
+                .unwrap();
+        }
+        for i in 0..3 {
+            device.input.try_push(&[2.; 16]).unwrap();
+            adapter
+                .process_batch_once(&mut worker, schedule, |_, samples, gap| {
+                    assert_eq!(gap, i == 0);
+                    Ok(samples.to_vec())
+                })
+                .unwrap();
+            assert_eq!(device.output.ready_for_playback(), i == 2);
+        }
+        assert_eq!(device.output.try_pop().unwrap().samples, [2.; 16]);
+    }
+
+    #[test]
+    fn gap_cancels_backpressured_tail_and_inflight_batch() {
+        use super::super::{StreamIo, StreamQueueConfig};
+        let stream = StreamConfig {
+            format: format(16000, 1),
+            block_frames: 16,
+            queue_blocks: 2,
+        };
+        let (mut device, mut worker) =
+            StreamIo::new_with_queue_config(stream, StreamQueueConfig::new(2, 1))
+                .unwrap()
+                .split();
+        let mut adapter =
+            DuplexWorkerAdapter::with_batch_frames(&worker, stream.format, stream.format, 32)
+                .unwrap();
+        let schedule = WorkerSchedule {
+            timeout: Some(std::time::Duration::ZERO),
+            ..Default::default()
+        };
+        for i in 0..4 {
+            if i == 2 {
+                device.input.mark_discontinuity();
+                assert!(device.output.try_pop().is_err());
+            }
+            device.input.try_push(&[1.; 16]).unwrap();
+            adapter
+                .process_batch_once(&mut worker, schedule, |_, samples, gap| {
+                    assert_eq!(gap, i == 3);
+                    if gap {
+                        device.input.mark_discontinuity();
+                    }
+                    Ok(samples.to_vec())
+                })
+                .unwrap();
+        }
+        assert!(device.output.is_empty());
+        assert!(adapter.pending_render.is_empty());
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub struct CpuExecutionConfig {
 
 impl CpuExecutionConfig {
     pub fn recommended_threads() -> usize {
-        std::thread::available_parallelism().map_or(1, |n| n.get().min(6))
+        vocal_types::recommended_cpu_threads()
     }
 
     pub fn resolved_threads(&self) -> usize {
@@ -44,7 +44,13 @@ mod tests {
     #[test]
     fn automatic_pool_is_bounded_and_scheduling_is_validated() {
         let mut config = CpuExecutionConfig::default();
-        assert!((1..=6).contains(&config.resolved_threads()));
+        assert!((1..=12).contains(&config.resolved_threads()));
+        assert_eq!(
+            config.resolved_threads(),
+            vocal_types::recommended_cpu_threads()
+        );
+        config.threads = 6;
+        assert_eq!(config.resolved_threads(), 6);
         assert!(config.validate().is_ok());
         config.threads = 257;
         assert!(config.validate().is_err());

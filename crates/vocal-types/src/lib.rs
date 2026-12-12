@@ -8,7 +8,9 @@ pub mod excitation;
 mod pitch_matching;
 mod state;
 
-pub use config::{AudioProcessingConfig, AutoPitchConfig, ConversionConfig};
+pub use config::{
+    AudioProcessingConfig, AutoPitchConfig, ConversionConfig, recommended_cpu_threads,
+};
 pub use error::TypesError;
 pub use pitch_matching::{PitchMatcher, estimate_pitch_offset, pitch_calibration_frames};
 pub use state::{LifecycleState, ProcessingStatus};

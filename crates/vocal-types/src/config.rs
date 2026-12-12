@@ -2,6 +2,34 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AudioFormat, TypesError};
 
+/// Shared default for native graphs, the controller and its capability report.
+/// Preserve the small-machine policy. On larger hosts leave at least six
+/// logical processors outside the requested count and cap each pool at 12.
+pub fn recommended_cpu_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| cpu_threads_for(n.get()))
+}
+
+fn cpu_threads_for(available: usize) -> usize {
+    available.saturating_sub(6).clamp(6, 12).min(available)
+}
+
+#[test]
+fn automatic_threads_scale_only_when_there_is_headroom() {
+    for (available, expected) in [
+        (1, 1),
+        (4, 4),
+        (6, 6),
+        (8, 6),
+        (12, 6),
+        (14, 8),
+        (16, 10),
+        (20, 12),
+        (64, 12),
+    ] {
+        assert_eq!(cpu_threads_for(available), expected);
+    }
+}
+
 /// Match the input register before synthesis. Manual pitch remains additive.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]

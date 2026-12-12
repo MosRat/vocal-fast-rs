@@ -406,12 +406,20 @@ impl DirectMlGraph {
         name: &str,
         inputs: &[(&str, &[u8])],
     ) -> Result<(Vec<f32>, GraphOutput), DirectMlError> {
+        self.run_f32_reusing(name, inputs, Vec::new())
+    }
+    pub(crate) fn run_f32_reusing(
+        &mut self,
+        name: &str,
+        inputs: &[(&str, &[u8])],
+        mut values: Vec<f32>,
+    ) -> Result<(Vec<f32>, GraphOutput), DirectMlError> {
         if self.outputs.len() != 1 || self.outputs[0].0 != name || self.outputs[0].2 != DType::F32 {
             return Err(DirectMlError::Graph(
                 "direct audio output requires one F32 host output".into(),
             ));
         }
-        let mut values = vec![0f32; self.outputs[0].1 / 4];
+        values.resize(self.outputs[0].1 / 4, 0.);
         let out = [ffi::Binding {
             data: values.as_mut_ptr().cast(),
             bytes: std::mem::size_of_val(values.as_slice()),

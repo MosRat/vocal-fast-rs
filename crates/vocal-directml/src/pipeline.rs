@@ -45,6 +45,8 @@ pub struct DirectMlPipeline {
     pub build_ms: f64,
     has_retrieval: bool,
     seed: u64,
+    compact_random: Vec<f32>,
+    audio_workspace: Vec<f32>,
     random_workspace: Vec<f32>,
     noise_workspace: Vec<f32>,
     last_auto_pitch: Option<vocal_types::AutoPitchConfig>,
@@ -116,6 +118,8 @@ impl PreparedPipeline {
             upsample: self.upsample,
             build_ms: self.started.elapsed().as_secs_f64() * 1000.,
             has_retrieval: self.has_retrieval,
+            compact_random: Vec::new(),
+            audio_workspace: Vec::new(),
             seed: 0x1234_5678_9abc_def0,
             random_workspace: vec![0.; self.latent_channels * self.frames],
             noise_workspace: vec![0.; self.frames * self.upsample],
@@ -250,8 +254,26 @@ impl DirectMlPipeline {
         let protect = g.input("protect", &[1], DType::F32);
         let length = g.input("p_len", &[1], DType::I32);
         let sid = g.input("sid", &[1], DType::I32);
-        let rnd = g.input("rnd", &[1, sc.latent_channels as usize, frames], DType::F32);
-        let noise = g.input("nsf_noise", &[1, 1, frames * upsample], DType::F32);
+        let crop = if config.debug_outputs {
+            0
+        } else {
+            config.skip_head_frames
+        };
+        if crop >= frames {
+            return Err(DirectMlError::Config(
+                "Synth crop exceeds available frames".into(),
+            ));
+        }
+        let rnd = g.input(
+            "rnd",
+            &[
+                1,
+                sc.latent_channels as usize,
+                frames - crop.saturating_sub(24),
+            ],
+            DType::F32,
+        );
+        let noise = g.input("nsf_noise", &[1, 1, (frames - crop) * upsample], DType::F32);
         if config.debug_outputs {
             g.mark("synth_random", &rnd);
             g.mark("synth_noise", &noise);
@@ -341,6 +363,11 @@ impl DirectMlPipeline {
             has_retrieval,
         })
     }
+    /// Return an owned output buffer for reuse by the next inference.
+    pub fn recycle_audio(&mut self, audio: Vec<f32>) {
+        self.audio_workspace = audio;
+    }
+
     pub fn has_retrieval_index(&self) -> bool {
         self.has_retrieval
     }
@@ -365,8 +392,24 @@ impl DirectMlPipeline {
         let started = Instant::now();
         let mut random = std::mem::take(&mut self.random_workspace);
         let mut noise = std::mem::take(&mut self.noise_workspace);
-        fill_normal(&mut random, &mut self.seed);
-        fill_normal(&mut noise, &mut self.seed);
+        let skip = if self.config.debug_outputs {
+            0
+        } else {
+            self.config.skip_head_frames
+        };
+        use vocal_types::excitation::Generator;
+        Generator::Xorshift.fill(
+            &mut random,
+            &mut self.seed,
+            self.frames,
+            skip.saturating_sub(24),
+        );
+        Generator::Xorshift.fill(
+            &mut noise,
+            &mut self.seed,
+            self.frames * self.upsample,
+            skip * self.upsample,
+        );
         let result = self.process_inner(waveform, controls, &random, &noise, false);
         self.random_workspace = random;
         self.noise_workspace = noise;
@@ -443,6 +486,17 @@ impl DirectMlPipeline {
                 )
             }
         }
+        let crop = if self.config.debug_outputs {
+            0
+        } else {
+            self.config.skip_head_frames
+        };
+        let compact = vocal_types::excitation::packed_tail(
+            random,
+            self.frames,
+            crop.saturating_sub(24),
+            &mut self.compact_random,
+        );
         let candidates = [
             ("waveform", bytes(waveform)),
             ("threshold", &threshold),
@@ -453,8 +507,8 @@ impl DirectMlPipeline {
             ("protect", &protect),
             ("p_len", &len),
             ("sid", &sid),
-            ("rnd", bytes(random)),
-            ("nsf_noise", bytes(noise)),
+            ("rnd", bytes(compact)),
+            ("nsf_noise", bytes(&noise[crop * self.upsample..])),
         ];
         let mut ordered = [("", &[][..]); 11];
         for (slot, index) in ordered.iter_mut().zip(&self.input_order) {
@@ -465,7 +519,11 @@ impl DirectMlPipeline {
             let result = self.graph.run(inputs)?;
             (result.f32("audio")?, result)
         } else {
-            self.graph.run_f32("audio", inputs)?
+            self.graph.run_f32_reusing(
+                "audio",
+                inputs,
+                std::mem::take(&mut self.audio_workspace),
+            )?
         };
         if audio.iter().any(|v| !v.is_finite()) {
             return Err(DirectMlError::Runtime(
@@ -482,18 +540,5 @@ impl DirectMlPipeline {
 }
 
 pub(crate) fn fill_normal(values: &mut [f32], seed: &mut u64) {
-    for pair in values.chunks_mut(2) {
-        let mut uniform = || {
-            *seed ^= *seed << 13;
-            *seed ^= *seed >> 7;
-            *seed ^= *seed << 17;
-            ((*seed >> 40) as f32 + 0.5) / 16777216.
-        };
-        let radius = (-2. * uniform().ln()).sqrt();
-        let angle = std::f32::consts::TAU * uniform();
-        pair[0] = radius * angle.cos();
-        if pair.len() == 2 {
-            pair[1] = radius * angle.sin();
-        }
-    }
+    vocal_types::excitation::Generator::Xorshift.fill(values, seed, values.len().max(1), 0);
 }

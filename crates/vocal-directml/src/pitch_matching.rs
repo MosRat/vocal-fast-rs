@@ -64,9 +64,13 @@ pub(crate) fn build(g: &GraphBuilder, raw: &Tensor, manual_factor: &Tensor, debu
     let interpolated = g.add(&a, &g.mul(&g.sub(&b, &a), &fraction));
     let mid = n / 2;
     let sorted = g.topk(&interpolated, mid + 1, false, false);
-    let upper = g.slice(&sorted, 1, mid, 1, 1);
+    // DirectML can reject a scalar slice of TopK when the median is
+    // consumed only inside a rolling-pitch graph. Gather keeps [1, 1]
+    // and avoids materializing the median as a host-visible output.
+    let at = |i: usize| g.gather(&sorted, &g.integers(&[i as i32], &[1]), 1);
+    let upper = at(mid);
     let median = if n.is_multiple_of(2) {
-        g.scale(&g.add(&upper, &g.slice(&sorted, 1, mid - 1, 1, 1)), 0.5)
+        g.scale(&g.add(&upper, &at(mid - 1)), 0.5)
     } else {
         upper
     };
@@ -127,6 +131,33 @@ mod tests {
 
     fn bytes(v: &[f32]) -> Vec<u8> {
         v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    #[ignore = "requires a DirectML GPU and VOCAL_TEST_DML_ROLLING_SOURCES"]
+    fn rolling_pitch_compiles_without_exposing_the_median() {
+        use crate::{DirectMlControls, DirectMlPipeline, F0Config, pipeline::DirectMlSources};
+
+        let path = std::env::var_os("VOCAL_TEST_DML_ROLLING_SOURCES").unwrap();
+        let mut sources = DirectMlSources::load(path).unwrap();
+        assert!(matches!(sources.config.f0, F0Config::Rolling { .. }));
+        let wave = (0..sources.config.window_samples)
+            .map(|i| (i as f32 * std::f32::consts::TAU * 175. / 16000.).sin() * 0.2)
+            .collect::<Vec<_>>();
+        let mut render = |debug| {
+            sources.config.debug_outputs = debug;
+            let mut pipeline = DirectMlPipeline::from_sources(&sources).unwrap();
+            let mut controls = DirectMlControls::new(pipeline.frames);
+            controls.auto_pitch = AutoPitchConfig::default();
+            pipeline.process(&wave, &controls).unwrap().audio
+        };
+        let live = render(false);
+        let reference = render(true);
+        assert!(!live.is_empty());
+        assert_eq!(live.len(), reference.len());
+        for (a, b) in live.iter().zip(reference) {
+            assert!((a - b).abs() < 1e-4, "live {a}, diagnostic {b}");
+        }
     }
 
     #[test]

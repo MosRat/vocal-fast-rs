@@ -15,7 +15,7 @@ pub enum IoBuffers {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExecutionConfig {
-    /// Share a healthy device/queue while another graph still owns it.
+    /// Reuse healthy adapter interfaces with an independent queue and fence per pipeline.
     pub reuse_device: bool,
     pub io_buffers: IoBuffers,
     /// One transient GPU arena for initializer-owned weights.

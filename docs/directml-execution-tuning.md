@@ -53,8 +53,15 @@ default RMVPE input remains the full window, including for the 44960 preset.
   setting. It resolves enumeration indices to IDs, removes expired entries,
   checks device health before reuse, and never retains an unloaded graph.
 - Each graph owns descriptors, compiled weights, scratch, persistent buffers,
-  its recorded command list and mutable history. Device reuse does not share
-  weights or state. Device access is serialized by the existing Rust mutex.
+  its recorded command list and mutable history. Each acquisition reuses
+  healthy adapter interfaces with its own queue, recorder, fence and lock.
+  Graphs created on one handle still serialize access to that queue.
+- Indexed voices use separate encoder, search and synthesis dispatches.
+  Zero blend skips search. Its weights remain resident for live changes.
+  Search operates on independent groups of frames with reusable buffers.
+  The planner targets 8 MiB per dense score matrix and 16 MiB per sparse
+  candidate bank, with a minimum of one complete query. This excludes
+  persistent weights, driver allocations and other graph temporaries.
 - Initializer weights share one temporary default-heap arena, with 256-byte
   binding offsets. A reusable bounded upload arena handles tensors that span
   multiple batches and pads small FP16 constants. Both arenas are released

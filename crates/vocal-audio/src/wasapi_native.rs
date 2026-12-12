@@ -7,13 +7,12 @@
 
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
     AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
@@ -57,8 +56,7 @@ pub enum NativeWasapiError {
 
 /// Shared-mode stream configured through `IAudioClient3::InitializeSharedAudioStream`.
 pub struct NativeWasapiStream {
-    stop: Arc<AtomicBool>,
-    stop_event: EventHandle,
+    stop: Arc<StopEvent>,
     errors: Arc<BackendErrorState>,
     state: Arc<StreamState>,
     latency: Option<Arc<AudioLatencyStats>>,
@@ -147,11 +145,7 @@ impl NativeWasapiStream {
         let (device, worker) = io.split();
         let state = Arc::new(StreamState::new());
         state.set(StreamLifecycle::Starting);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_event = EventHandle(
-            unsafe { CreateEventW(None, true, false, None) }
-                .map_err(|error| NativeWasapiError::Startup(error.to_string().into()))?,
-        );
+        let stop = Arc::new(StopEvent::new()?);
         let errors = Arc::new(BackendErrorState::new(Arc::clone(&state), "wasapi.native"));
         let latency = clock
             .as_ref()
@@ -166,7 +160,6 @@ impl NativeWasapiStream {
 
         let endpoint = EndpointThread {
             stop: Arc::clone(&stop),
-            stop_event: stop_event.0.0 as usize,
             errors: Arc::clone(&errors),
             ready: ready_tx,
             clock,
@@ -177,7 +170,7 @@ impl NativeWasapiStream {
         let render = match spawn_render(render_config, output_consumer, endpoint, render_id) {
             Ok(render) => render,
             Err(error) => {
-                signal_stop(&stop, stop_event.0);
+                stop.signal();
                 let _ = capture.join();
                 return Err(error);
             }
@@ -201,7 +194,7 @@ impl NativeWasapiStream {
                     }),
                     &error.to_string(),
                 );
-                signal_stop(&stop, stop_event.0);
+                stop.signal();
                 let _ = capture.join();
                 let _ = render.join();
                 return Err(NativeWasapiError::Startup(error));
@@ -215,7 +208,6 @@ impl NativeWasapiStream {
         Ok((
             Self {
                 stop,
-                stop_event,
                 errors,
                 state,
                 latency,
@@ -255,7 +247,7 @@ impl NativeWasapiStream {
             return;
         }
         self.state.begin_shutdown();
-        signal_stop(&self.stop, self.stop_event.0);
+        self.stop.signal();
         if let Some((capture, render)) = self.joins.take() {
             let _ = capture.join();
             let _ = render.join();
@@ -274,8 +266,7 @@ impl Drop for NativeWasapiStream {
 
 #[derive(Clone)]
 struct EndpointThread {
-    stop: Arc<AtomicBool>,
-    stop_event: usize,
+    stop: Arc<StopEvent>,
     errors: Arc<BackendErrorState>,
     ready: mpsc::SyncSender<Result<(), WasapiInitError>>,
     clock: Option<AudioClock>,
@@ -309,49 +300,50 @@ fn spawn_render(
 
 struct EventHandle(HANDLE);
 
-// A kernel event handle is process-global and may be transferred between
-// threads. `NativeWasapiStream` only closes it after both endpoint threads
-// have joined, while endpoint threads use it exclusively through the Win32
-// wait/set APIs. The Windows binding intentionally omits these auto traits
-// for raw pointers, so make the ownership guarantee explicit here.
+// SAFETY: Kernel events support concurrent wait/set. The last owner
+// closes the handle after any outstanding borrows have ended.
 unsafe impl Send for EventHandle {}
 unsafe impl Sync for EventHandle {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WaitResult {
+pub(super) enum WaitResult {
     Audio,
     Stop,
     Error,
 }
 
-// `windows::HANDLE` wraps a raw pointer and is intentionally not `Send` in
-// the bindings. A kernel event handle is process-global, so pass its integer
-// representation through the thread boundary and reconstruct the wrapper on
-// the target thread. The owning `EventHandle` remains in `NativeWasapiStream`
-// until both threads have joined.
-fn handle_from_raw(raw: usize) -> HANDLE {
-    HANDLE(raw as *mut _)
-}
+/// One manual-reset event per duplex stream. Both endpoints observe shutdown
+/// even if one of them has yet to enter its first wait.
+pub(super) struct StopEvent(EventHandle);
 
-fn wait_for_audio(stop_event: HANDLE, audio_event: HANDLE) -> WaitResult {
-    let handles = [stop_event, audio_event];
-    let result = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-    if result == WAIT_OBJECT_0 {
-        WaitResult::Stop
-    } else if result.0 == WAIT_OBJECT_0.0.saturating_add(1) {
-        WaitResult::Audio
-    } else if result == WAIT_TIMEOUT {
-        // INFINITE cannot time out. Treat a spurious timeout as a normal
-        // wake so a future iteration can observe the stop flag or audio event.
-        WaitResult::Audio
-    } else {
-        WaitResult::Error
+impl StopEvent {
+    pub(super) fn new() -> Result<Self, NativeWasapiError> {
+        let event = unsafe { CreateEventW(None, true, false, None) }
+            .map_err(|error| NativeWasapiError::Startup(error.to_string().into()))?;
+        Ok(Self(EventHandle(event)))
     }
-}
 
-fn signal_stop(stop: &AtomicBool, stop_event: HANDLE) {
-    stop.store(true, Ordering::Release);
-    let _ = unsafe { SetEvent(stop_event) };
+    pub(super) fn signal(&self) {
+        // The Arc held by each endpoint keeps the event valid throughout the wait.
+        let _ = unsafe { SetEvent(self.0.0) };
+    }
+
+    pub(super) fn wait_for_endpoint(&self, audio: &wasapi::Handle) -> WaitResult {
+        self.wait(audio.as_handle())
+    }
+
+    fn wait(&self, audio: HANDLE) -> WaitResult {
+        // Win32 returns the lowest signaled index, so stop wins a simultaneous wake.
+        let handles = [self.0.0, audio];
+        let result = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+        if result == WAIT_OBJECT_0 {
+            WaitResult::Stop
+        } else if result.0 == WAIT_OBJECT_0.0 + 1 {
+            WaitResult::Audio
+        } else {
+            WaitResult::Error
+        }
+    }
 }
 
 impl Drop for EventHandle {
@@ -546,14 +538,12 @@ fn run_capture(
 ) {
     let EndpointThread {
         stop,
-        stop_event,
         errors,
         ready,
         clock,
         latency,
         clock_state,
     } = endpoint;
-    let stop_event = handle_from_raw(stop_event);
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if let Err(error) = com.ok() {
         let message = format!("failed to initialize COM MTA: {error}");
@@ -619,8 +609,8 @@ fn run_capture(
     let mut last_callback = None;
     let mut clock_estimator = DeviceClockEstimator::default();
     let expected_period = period_duration(period_frames, config.format.sample_rate);
-    'capture_loop: while !stop.load(Ordering::Acquire) {
-        let wait = wait_for_audio(stop_event, event.0);
+    'capture_loop: loop {
+        let wait = stop.wait(event.0);
         if wait == WaitResult::Stop {
             break;
         }
@@ -795,14 +785,12 @@ fn run_render(
 ) {
     let EndpointThread {
         stop,
-        stop_event,
         errors,
         ready,
         clock,
         latency,
         clock_state,
     } = endpoint;
-    let stop_event = handle_from_raw(stop_event);
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if let Err(error) = com.ok() {
         let message = format!("failed to initialize COM MTA: {error}");
@@ -870,8 +858,8 @@ fn run_render(
     let mut clock_estimator = DeviceClockEstimator::default();
     let mut drift_controller = AudioDriftController::new(output.config());
     let expected_period = period_duration(period_frames, config.format.sample_rate);
-    while !stop.load(Ordering::Acquire) {
-        let wait = wait_for_audio(stop_event, event.0);
+    loop {
+        let wait = stop.wait(event.0);
         if wait == WaitResult::Stop {
             break;
         }
@@ -1093,6 +1081,30 @@ mod tests {
     use super::*;
     use windows::Win32::Media::Audio::MMDeviceEnumerator;
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+
+    #[test]
+    fn shutdown_wakes_both_endpoints_and_takes_priority_over_audio() {
+        let stop = Arc::new(StopEvent::new().unwrap());
+        let audio = Arc::new(EventHandle(
+            unsafe { CreateEventW(None, true, false, None) }.unwrap(),
+        ));
+        let (tx, rx) = mpsc::channel();
+        let endpoints = [0, 1].map(|_| {
+            let (stop, audio, tx) = (Arc::clone(&stop), Arc::clone(&audio), tx.clone());
+            thread::spawn(move || tx.send(stop.wait(audio.0)).unwrap())
+        });
+        stop.signal();
+        for endpoint in endpoints {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                WaitResult::Stop
+            );
+            endpoint.join().unwrap();
+        }
+        unsafe { SetEvent(audio.0) }.unwrap();
+        assert_eq!(stop.wait(audio.0), WaitResult::Stop);
+        assert_eq!(StopEvent::new().unwrap().wait(audio.0), WaitResult::Audio);
+    }
 
     #[test]
     #[ignore = "temporarily reserves a live Windows render endpoint in exclusive mode"]

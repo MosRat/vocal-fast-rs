@@ -7,7 +7,6 @@
 //! are retained in a lock-free one-shot state.
 
 use std::slice;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
@@ -30,6 +29,7 @@ use crate::{
 
 pub use crate::threading::MmcssGuard;
 pub use crate::wasapi_native::{NativeWasapiError, NativeWasapiStream, WasapiInitError};
+use crate::wasapi_native::{StopEvent, WaitResult};
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("the WASAPI f32 path requires a little-endian Windows target");
@@ -43,12 +43,6 @@ pub enum WasapiMode {
     /// the driver and must be supported by the endpoint.
     ExclusiveEvent,
 }
-
-// The legacy wrapper cannot expose its private WASAPI event handle for a
-// combined WaitForMultipleObjects call. Keep the fallback's shutdown bound
-// small; the native IAudioClient3 path uses a dedicated stop event and does
-// not poll.
-const LEGACY_WAIT_TIMEOUT_MS: u32 = 50;
 
 #[derive(Debug, Error)]
 pub enum WasapiBackendError {
@@ -257,7 +251,7 @@ impl Drop for WasapiStream {
 /// thread-affine in the `wasapi` crate, so the handles never leave their
 /// owning threads.
 pub struct LegacyWasapiStream {
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopEvent>,
     errors: Arc<BackendErrorState>,
     state: Arc<StreamState>,
     latency: Option<Arc<AudioLatencyStats>>,
@@ -278,7 +272,7 @@ impl LegacyWasapiStream {
         let (device_io, worker_io) = io.split();
         let state = Arc::new(StreamState::new());
         state.set(StreamLifecycle::Starting);
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(StopEvent::new()?);
         let errors = Arc::new(BackendErrorState::new(Arc::clone(&state), "wasapi.legacy"));
         let (capture_ready_tx, capture_ready_rx) = mpsc::sync_channel(1);
         let (render_ready_tx, render_ready_rx) = mpsc::sync_channel(1);
@@ -334,7 +328,7 @@ impl LegacyWasapiStream {
             }) {
             Ok(render) => render,
             Err(error) => {
-                stop.store(true, Ordering::Release);
+                stop.signal();
                 let _ = capture.join();
                 return Err(WasapiBackendError::Spawn(error));
             }
@@ -353,7 +347,7 @@ impl LegacyWasapiStream {
                 Some(crate::AudioFaultDirection::Capture),
                 &error,
             );
-            stop.store(true, Ordering::Release);
+            stop.signal();
             let _ = capture.join();
             let _ = render.join();
             return Err(WasapiBackendError::Startup(error));
@@ -365,7 +359,7 @@ impl LegacyWasapiStream {
                 Some(crate::AudioFaultDirection::Render),
                 &error,
             );
-            stop.store(true, Ordering::Release);
+            stop.signal();
             let _ = capture.join();
             let _ = render.join();
             return Err(WasapiBackendError::Startup(error));
@@ -415,7 +409,7 @@ impl LegacyWasapiStream {
             return;
         }
         self.state.begin_shutdown();
-        self.stop.store(true, Ordering::Release);
+        self.stop.signal();
         if let Some((capture, render)) = self.joins.take() {
             let _ = capture.join();
             let _ = render.join();
@@ -600,7 +594,7 @@ fn capture_loop(
     config: StreamConfig,
     mode: WasapiMode,
     mut input: crate::AudioProducer,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopEvent>,
     errors: Arc<BackendErrorState>,
     ready: mpsc::SyncSender<Result<(), String>>,
     LatencyProfile {
@@ -638,13 +632,14 @@ fn capture_loop(
         );
     }
     let mut last_callback = None;
-    'capture_loop: while !stop.load(Ordering::Acquire) {
-        if let Err(error) = event.wait_for_event(LEGACY_WAIT_TIMEOUT_MS) {
-            if !matches!(error, wasapi::WasapiError::EventTimeout) {
-                record_error(&errors, error.to_string());
-                break 'capture_loop;
+    'capture_loop: loop {
+        match stop.wait_for_endpoint(&event) {
+            WaitResult::Audio => {}
+            WaitResult::Stop => break,
+            WaitResult::Error => {
+                record_error(&errors, "WASAPI capture event wait failed".into());
+                break;
             }
-            continue;
         }
         record_callback_tick(
             latency.as_deref(),
@@ -812,7 +807,7 @@ fn render_loop(
     config: StreamConfig,
     mode: WasapiMode,
     mut output: crate::AudioConsumer,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopEvent>,
     errors: Arc<BackendErrorState>,
     ready: mpsc::SyncSender<Result<(), String>>,
     profile: LatencyProfile,
@@ -840,13 +835,14 @@ fn render_loop(
     };
     let channels = config.format.channels as usize;
     let mut last_callback = None;
-    while !stop.load(Ordering::Acquire) {
-        if let Err(error) = event.wait_for_event(LEGACY_WAIT_TIMEOUT_MS) {
-            if !matches!(error, wasapi::WasapiError::EventTimeout) {
-                record_error(&errors, error.to_string());
+    loop {
+        match stop.wait_for_endpoint(&event) {
+            WaitResult::Audio => {}
+            WaitResult::Stop => break,
+            WaitResult::Error => {
+                record_error(&errors, "WASAPI render event wait failed".into());
                 break;
             }
-            continue;
         }
         record_callback_tick(
             profile.stats.as_deref(),

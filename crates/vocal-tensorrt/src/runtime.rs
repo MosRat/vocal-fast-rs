@@ -85,6 +85,11 @@ unsafe impl Send for Runtime {}
 unsafe impl Sync for Runtime {}
 
 impl Runtime {
+    pub(crate) fn workspace_size(&self) -> Result<usize, NativeBuildError> {
+        usize::try_from(unsafe { ffi::vocal_trt_workspace_size(self.raw) })
+            .map_err(|_| NativeBuildError::Api("invalid TensorRT workspace size".into()))
+    }
+
     pub fn shared(path: impl AsRef<Path>) -> Result<Arc<Self>, NativeBuildError> {
         let key = RuntimeCacheKey::from_path(path)?;
         let cache = SHARED_RUNTIME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -241,6 +246,21 @@ impl OwnedContext {
         runtime: Arc<Runtime>,
         enabled: bool,
     ) -> Result<Self, NativeBuildError> {
+        // SAFETY: a null workspace requests TensorRT-owned storage.
+        unsafe { Self::with_workspace(runtime, enabled, None) }
+    }
+
+    /// # Safety
+    /// The caller must retain the buffer until this context is destroyed
+    /// and serialize all GPU use of the same activation storage.
+    pub(crate) unsafe fn with_workspace(
+        runtime: Arc<Runtime>,
+        enabled: bool,
+        workspace: Option<&CudaBuffer>,
+    ) -> Result<Self, NativeBuildError> {
+        let (address, capacity) = workspace.map_or((ptr::null_mut(), 0), |buf| {
+            (buf.device_ptr(), buf.bytes as i64)
+        });
         let started = Instant::now();
         let cache_path = crate::cache_io::runtime_root()
             .map(|root| root.join(runtime.cache_key.jit_filename(enabled)));
@@ -261,6 +281,8 @@ impl OwnedContext {
                 cached.as_ref().map_or(ptr::null(), |bytes| bytes.as_ptr()),
                 cached.as_ref().map_or(0, |bytes| bytes.len()),
                 &mut accepted,
+                address,
+                capacity,
                 &mut raw,
                 &mut error,
             )
@@ -298,13 +320,13 @@ impl OwnedContext {
                 // has been published, replace just this unused context with
                 // one restored from kernels, before installing any bindings.
                 // The engine/weights remain shared; failure keeps this context.
-                context.release_jit_compiler_state(enabled);
+                context.release_jit_compiler_state(enabled, address, capacity);
             }
             Ok(context)
         }
     }
 
-    fn release_jit_compiler_state(&mut self, enabled: bool) {
+    fn release_jit_compiler_state(&mut self, enabled: bool, address: *mut c_void, capacity: i64) {
         let Some(path) = self.runtime_cache_path.as_deref() else {
             return;
         };
@@ -320,6 +342,8 @@ impl OwnedContext {
                 cached.as_ptr(),
                 cached.len(),
                 &mut accepted,
+                address,
+                capacity,
                 &mut raw,
                 &mut error,
             )

@@ -169,6 +169,9 @@ struct StageContexts {
     rmvpe_full: OwnedContext,
     frontend: OwnedContext,
     synth: OwnedContext,
+    // Drop activation storage after every borrowing context.
+    _workspace: CudaBuffer,
+    _parallel_hubert: Option<CudaBuffer>,
 }
 
 struct StageStreams {

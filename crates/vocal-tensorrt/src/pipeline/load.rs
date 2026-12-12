@@ -113,14 +113,43 @@ impl RvcTrtPipeline {
         // while creating each execution context; changing it after the first
         // enqueue is not supported by the SDK.
         let native_cuda_graphs = graph_mode == GraphReplayMode::NativeSubgraphs;
-        let mut hubert = OwnedContext::create_with_cuda_graphs(hubert_runtime, native_cuda_graphs)?;
-        let mut rmvpe_realtime =
-            OwnedContext::create_with_cuda_graphs(rmvpe_realtime_runtime, native_cuda_graphs)?;
-        let mut rmvpe_full =
-            OwnedContext::create_with_cuda_graphs(rmvpe_full_runtime, native_cuda_graphs)?;
-        let mut frontend =
-            OwnedContext::create_with_cuda_graphs(frontend_runtime, native_cuda_graphs)?;
-        let mut synth = OwnedContext::create_with_cuda_graphs(synth_runtime, native_cuda_graphs)?;
+        let parallel_acoustic = native_cuda_graphs && runtime_config.parallel_acoustic;
+        let hubert_bytes = hubert_runtime.workspace_size()?;
+        let sequential = [
+            rmvpe_realtime_runtime.workspace_size()?,
+            rmvpe_full_runtime.workspace_size()?,
+            frontend_runtime.workspace_size()?,
+            synth_runtime.workspace_size()?,
+        ];
+        let bytes = sequential
+            .into_iter()
+            .max()
+            .unwrap()
+            .max(if parallel_acoustic { 0 } else { hubert_bytes });
+        let workspace = CudaBuffer::new(bytes.max(1))?;
+        let parallel_hubert = parallel_acoustic
+            .then(|| CudaBuffer::new(hubert_bytes.max(1)))
+            .transpose()?;
+        tracing::info!(
+            activation_bytes = bytes + if parallel_acoustic { hubert_bytes } else { 0 },
+            independent_bytes = sequential.iter().sum::<usize>() + hubert_bytes,
+            "allocated TensorRT activation storage"
+        );
+        // SAFETY: the two RMVPE contexts are mutually exclusive. Decode on
+        // the main stream waits for both acoustic stages. Only HuBERT may
+        // overlap RMVPE, in which case it receives a separate allocation.
+        // Locals and StageContexts both drop contexts before the buffers.
+        let create = |runtime, storage| unsafe {
+            OwnedContext::with_workspace(runtime, native_cuda_graphs, Some(storage))
+        };
+        let mut hubert = create(
+            hubert_runtime,
+            parallel_hubert.as_ref().unwrap_or(&workspace),
+        )?;
+        let mut rmvpe_realtime = create(rmvpe_realtime_runtime, &workspace)?;
+        let mut rmvpe_full = create(rmvpe_full_runtime, &workspace)?;
+        let mut frontend = create(frontend_runtime, &workspace)?;
+        let mut synth = create(synth_runtime, &workspace)?;
         let feature_width = config.feature_width as usize;
         for (name, shape) in [
             ("HuBERT features", hubert.tensor_shape("features")?),
@@ -143,14 +172,6 @@ impl RvcTrtPipeline {
         let stream = CudaStream::new()?;
         let acoustic_hubert_stream = CudaStream::new()?;
         let acoustic_rmvpe_stream = CudaStream::new()?;
-        // The external path remains requested until the first concrete shape
-        // and all tensor bindings have been installed.  The parallel path is
-        // deliberately restricted to TensorRT-RTX's native graph strategy;
-        // a host-side CUDA stream capture cannot contain the synchronization
-        // between the two acoustic streams.
-        let external_cuda_graphs = graph_mode == GraphReplayMode::WholePipeline;
-        let parallel_acoustic =
-            native_cuda_graphs && !external_cuda_graphs && runtime_config.parallel_acoustic;
         let rmvpe_external_stft = artifacts.rmvpe_external_stft;
         let graph_cache_capacity = runtime_config.graph_cache_size.max(1);
         let mut cufft_frontends = Vec::new();
@@ -246,6 +267,8 @@ impl RvcTrtPipeline {
             config,
             profile: p.clone(),
             contexts: StageContexts {
+                _workspace: workspace,
+                _parallel_hubert: parallel_hubert,
                 hubert,
                 rmvpe_realtime,
                 rmvpe_full,

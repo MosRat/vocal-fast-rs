@@ -26,9 +26,13 @@ extern "C" void vocal_trt_runtime_free(vocal::Runtime* runtime) noexcept {
     delete runtime;
 }
 
+extern "C" int64_t vocal_trt_workspace_size(vocal::Runtime* runtime) noexcept {
+    return runtime && runtime->engine ? runtime->engine->getDeviceMemorySizeV2() : -1;
+}
+
 static int create_context(
     vocal::Runtime* runtime, int32_t cuda_graph_strategy,
-    unsigned char const* cached, size_t cached_bytes, int32_t* cache_accepted,
+    unsigned char const* cached, size_t cached_bytes, int32_t* cache_accepted, void* workspace, int64_t capacity,
     vocal::Context** out, char** error) noexcept {
     return vocal::guarded(error, [&] {
         vocal::require(runtime && runtime->engine && out, "invalid runtime handle");
@@ -61,9 +65,16 @@ static int create_context(
                     nvinfer1::CudaGraphStrategy::kDISABLED),
                 "disable TensorRT CUDA graph strategy failed");
         }
+        if (workspace) {
+            const auto required = vocal_trt_workspace_size(runtime);
+            vocal::require(required >= 0 && capacity >= required, "TensorRT activation workspace too small");
+            runtime_config->setExecutionContextAllocationStrategy(
+                nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED);
+        }
         std::unique_ptr<IExecutionContext> context(
             runtime->engine->createExecutionContext(runtime_config.get()));
         vocal::require(context != nullptr, "createExecutionContext failed");
+        if (workspace) context->setDeviceMemoryV2(workspace, capacity);
         auto result = std::make_unique<vocal::Context>();
         result->context = context.release();
         result->engine = runtime->engine;
@@ -75,19 +86,19 @@ static int create_context(
 
 extern "C" int vocal_trt_context_create(
     vocal::Runtime* runtime, vocal::Context** out, char** error) noexcept {
-    return create_context(runtime, 0, nullptr, 0, nullptr, out, error);
+    return create_context(runtime, 0, nullptr, 0, nullptr, nullptr, 0, out, error);
 }
 
 extern "C" int vocal_trt_context_create_with_options(
     vocal::Runtime* runtime, int32_t cuda_graph_strategy,
     vocal::Context** out, char** error) noexcept {
-    return create_context(runtime, cuda_graph_strategy, nullptr, 0, nullptr, out, error);
+    return create_context(runtime, cuda_graph_strategy, nullptr, 0, nullptr, nullptr, 0, out, error);
 }
 
 extern "C" int vocal_trt_context_create_cached(
     vocal::Runtime* runtime, int32_t strategy, unsigned char const* cached,
-    size_t cached_bytes, int32_t* accepted, vocal::Context** out, char** error) noexcept {
-    return create_context(runtime, strategy, cached, cached_bytes, accepted, out, error);
+    size_t cached_bytes, int32_t* accepted, void* workspace, int64_t capacity, vocal::Context** out, char** error) noexcept {
+    return create_context(runtime, strategy, cached, cached_bytes, accepted, workspace, capacity, out, error);
 }
 
 extern "C" int vocal_trt_context_cache(vocal::Context* context, vocal::Build** out,

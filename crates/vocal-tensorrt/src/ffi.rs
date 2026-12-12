@@ -228,12 +228,15 @@ unsafe extern "C" {
         error: *mut *mut c_char,
     ) -> i32;
     pub(crate) fn vocal_trt_context_free(handle: *mut Context);
+    pub(crate) fn vocal_trt_workspace_size(runtime: *mut Runtime) -> i64;
     pub(crate) fn vocal_trt_context_create_cached(
         runtime: *mut Runtime,
         strategy: i32,
         cached: *const u8,
         cached_bytes: usize,
         accepted: *mut i32,
+        workspace: *mut c_void,
+        capacity: i64,
         out: *mut *mut Context,
         error: *mut *mut c_char,
     ) -> i32;

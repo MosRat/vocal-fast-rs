@@ -353,3 +353,54 @@ fn live_conversion_updates_revision_and_rejects_stale_revision() {
         .expect_err("stale revision must conflict");
     assert!(matches!(err, GuiError::ConfigConflict { actual: 1, .. }));
 }
+
+#[test]
+fn subscription_does_not_wait_for_control_commands() {
+    let app = AppState::new(GuiConfig::default());
+    let _busy = app.command_lock.lock().unwrap();
+    let subscriber = app.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let channel = tauri::ipc::Channel::new(|_| Ok(()));
+        let _ = tx.send(subscriber.attach_channel("main".into(), channel));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn snapshots_skip_only_the_original_requesting_channel() {
+    let app = AppState::new(GuiConfig::default());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let channel = |name: &'static str| {
+        let tx = tx.clone();
+        tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                let message: serde_json::Value = serde_json::from_str(&json).unwrap();
+                tx.send((name, message["sequence"].as_u64().unwrap()))
+                    .unwrap();
+            }
+            Ok(())
+        })
+    };
+    app.attach_channel("main".into(), channel("main")).unwrap();
+    app.attach_channel("other".into(), channel("other"))
+        .unwrap();
+    let command = app.for_window("main");
+    command.command_snapshot().unwrap();
+    app.command_snapshot().unwrap();
+    app.attach_channel("main".into(), channel("reload"))
+        .unwrap();
+    command.command_snapshot().unwrap();
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        vec![
+            ("other", 1),
+            ("main", 1),
+            ("other", 2),
+            ("other", 3),
+            ("reload", 1)
+        ]
+    );
+}

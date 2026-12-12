@@ -38,6 +38,7 @@ struct PendingModelRestore {
 pub struct AppState {
     inner: Arc<Mutex<RuntimeState>>,
     command_lock: Arc<Mutex<()>>,
+    reply_to: Option<u64>,
     pub events: Arc<EventSink>,
     preparation: Arc<PreparationTracker>,
     startup: Arc<StartupTracker>,
@@ -70,6 +71,7 @@ impl AppState {
                 pending_restore: None,
                 tensorrt_pipeline: TensorRtPipelineStatus::default(),
             })),
+            reply_to: None,
             command_lock: Arc::new(Mutex::new(())),
             events,
             preparation,

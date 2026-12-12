@@ -42,10 +42,7 @@ impl AppState {
             state.audio = Some(session);
             state.last_error = None;
         }
-        let snapshot = self.snapshot()?;
-        self.events
-            .publish(BackendEvent::snapshot(snapshot.clone()));
-        Ok(snapshot)
+        self.command_snapshot()
     }
 
     pub fn stop(&self) -> GuiResult<UiSnapshot> {
@@ -59,10 +56,7 @@ impl AppState {
         if runtime.snapshot()?.lifecycle == LifecycleState::Running {
             runtime.stop_processing()?;
         }
-        let snapshot = self.snapshot()?;
-        self.events
-            .publish(BackendEvent::snapshot(snapshot.clone()));
-        Ok(snapshot)
+        self.command_snapshot()
     }
 
     /// Stop the audio adapter and mark the application as shutting down. This
@@ -81,10 +75,7 @@ impl AppState {
         if runtime.snapshot()?.lifecycle == LifecycleState::Running {
             runtime.stop_processing()?;
         }
-        let snapshot = self.snapshot()?;
-        self.events
-            .publish(BackendEvent::snapshot(snapshot.clone()));
-        Ok(snapshot)
+        self.command_snapshot()
     }
 
     pub fn process(
@@ -109,10 +100,7 @@ impl AppState {
             samples,
             sequence,
         })?;
-        let snapshot = self.snapshot()?;
-        self.events
-            .publish(BackendEvent::snapshot(snapshot.clone()));
-        Ok(snapshot)
+        self.command_snapshot()
     }
 
     pub fn clear_error(&self) -> GuiResult<UiSnapshot> {
@@ -125,10 +113,7 @@ impl AppState {
         let runtime = self.lock()?.runtime.clone();
         runtime.clear_error()?;
         self.lock()?.last_error = None;
-        let snapshot = self.snapshot()?;
-        self.events
-            .publish(BackendEvent::snapshot(snapshot.clone()));
-        Ok(snapshot)
+        self.command_snapshot()
     }
 
     pub fn report(&self, error: &GuiError) {

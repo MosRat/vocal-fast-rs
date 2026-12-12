@@ -85,8 +85,8 @@ impl AppState {
             return Err(error);
         }
         progress.report(PreparationPhase::Ready, "TensorRT plans ready");
-        self.pipeline_ready(&prepared, started, true)?;
-        self.snapshot()
+        self.pipeline_ready(&prepared, started, false)?;
+        self.command_snapshot()
     }
 
     // Caller already owns the operation guard. Never reacquire it during Load.
@@ -289,10 +289,7 @@ impl AppState {
         match result {
             Ok(_) => {
                 self.lock()?.last_error = None;
-                let snapshot = self.snapshot()?;
-                self.events
-                    .publish(BackendEvent::snapshot(snapshot.clone()));
-                Ok(snapshot)
+                self.command_snapshot()
             }
             Err(error) => {
                 progress.report(PreparationPhase::Failed, error.to_string());
@@ -316,10 +313,7 @@ impl AppState {
             state.runtime.clone()
         };
         runtime.unload_model()?;
-        let snapshot = self.snapshot()?;
-        self.events
-            .publish(BackendEvent::snapshot(snapshot.clone()));
-        Ok(snapshot)
+        self.command_snapshot()
     }
 
     fn set_tensorrt_pipeline(&self, status: TensorRtPipelineStatus) -> GuiResult<()> {

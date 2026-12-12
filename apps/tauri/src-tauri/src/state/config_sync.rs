@@ -105,10 +105,7 @@ impl AppState {
             state.pending_restore = None;
             state.last_error = None;
         }
-        let snapshot = self.snapshot()?;
-        self.events
-            .publish(BackendEvent::snapshot(snapshot.clone()));
-        Ok(snapshot)
+        self.command_snapshot()
     }
 
     /// Update voice conversion parameters while an audio session is running or
@@ -137,9 +134,6 @@ impl AppState {
             let mut state = self.lock()?;
             state.last_error = None;
         }
-        let snapshot = self.snapshot()?;
-        self.events
-            .publish(BackendEvent::snapshot(snapshot.clone()));
-        Ok(snapshot)
+        self.command_snapshot()
     }
 }

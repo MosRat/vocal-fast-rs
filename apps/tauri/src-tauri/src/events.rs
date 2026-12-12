@@ -8,7 +8,7 @@ use tauri::ipc::Channel;
 
 /// Event envelope sent to the frontend.
 ///
-/// `sequence` is monotonic for the lifetime of the application.  The UI can
+/// `sequence` is monotonic per subscription.  The UI can
 /// detect a reconnect or a dropped event and request a full snapshot instead
 /// of applying an out-of-order delta.  Keeping the sequence in the envelope
 /// also leaves the payload types useful for command responses.
@@ -119,11 +119,17 @@ impl ErrorReport {
     }
 }
 
+struct Subscriber {
+    label: String,
+    id: u64,
+    channel: Channel<BackendEvent>,
+    sequence: u64,
+}
+
 #[derive(Default)]
 pub struct EventSink {
-    channels: std::sync::Mutex<Vec<(String, u64, Channel<BackendEvent>)>>,
+    channels: std::sync::Mutex<Vec<Subscriber>>,
     subscriber_id: AtomicU64,
-    sequence: AtomicU64,
 }
 
 impl EventSink {
@@ -132,30 +138,51 @@ impl EventSink {
             .channels
             .lock()
             .map_err(|_| GuiError::Internal("event channel lock poisoned".into()))?;
-        channels.retain(|(current, _, _)| current != &label);
+        channels.retain(|current| current.label != label);
         let id = self
             .subscriber_id
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
-        channels.push((label, id, channel));
+        channels.push(Subscriber {
+            label,
+            id,
+            channel,
+            sequence: 0,
+        });
         Ok(())
     }
 
     pub fn send(&self, event: BackendEvent) -> GuiResult<()> {
-        let channels = self
+        self.send_except(event, None)
+    }
+
+    pub fn subscriber_id(&self, label: &str) -> Option<u64> {
+        self.channels
+            .lock()
+            .ok()?
+            .iter()
+            .find(|s| s.label == label)
+            .map(|s| s.id)
+    }
+
+    pub fn send_except(&self, event: BackendEvent, exclude: Option<u64>) -> GuiResult<()> {
+        // Reserve only delivered sequence numbers. Otherwise a skipped
+        // command echo would look like a dropped event and force a resync.
+        let channels: Vec<_> = self
             .channels
             .lock()
             .map_err(|_| GuiError::Internal("event channel lock poisoned".into()))?
-            .clone();
-        if channels.is_empty() {
-            return Ok(());
-        }
-
-        let sequence = self.next_sequence();
-        let mut event = Some(event.with_sequence(sequence));
+            .iter_mut()
+            .filter(|s| Some(s.id) != exclude)
+            .map(|s| {
+                s.sequence = s.sequence.saturating_add(1);
+                (s.label.clone(), s.id, s.channel.clone(), s.sequence)
+            })
+            .collect();
+        let mut event = Some(event);
         let mut failed = Vec::new();
         let mut iter = channels.into_iter().peekable();
-        while let Some((label, id, channel)) = iter.next() {
+        while let Some((label, id, channel, sequence)) = iter.next() {
             let payload = if iter.peek().is_some() {
                 event
                     .as_ref()
@@ -164,7 +191,7 @@ impl EventSink {
             } else {
                 event.take().expect("event present for final subscriber")
             };
-            if let Err(error) = channel.send(payload) {
+            if let Err(error) = channel.send(payload.with_sequence(sequence)) {
                 tracing::debug!(target: "vocal.gui", subscriber = %label, error = %error, "removing closed event channel");
                 failed.push((label, id));
             }
@@ -175,10 +202,10 @@ impl EventSink {
                 .channels
                 .lock()
                 .map_err(|_| GuiError::Internal("event channel lock poisoned".into()))?;
-            current.retain(|(label, id, _)| {
+            current.retain(|s| {
                 !failed
                     .iter()
-                    .any(|(failed_label, failed_id)| failed_label == label && failed_id == id)
+                    .any(|(failed_label, failed_id)| failed_label == &s.label && failed_id == &s.id)
             });
         }
         Ok(())
@@ -191,22 +218,6 @@ impl EventSink {
     pub fn publish(&self, event: BackendEvent) {
         if let Err(error) = self.send(event) {
             tracing::debug!(target: "vocal.gui", error = %error, "control event was not delivered");
-        }
-    }
-
-    fn next_sequence(&self) -> u64 {
-        let mut current = self.sequence.load(Ordering::Relaxed);
-        loop {
-            let next = current.saturating_add(1);
-            match self.sequence.compare_exchange_weak(
-                current,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return next,
-                Err(observed) => current = observed,
-            }
         }
     }
 }

@@ -42,7 +42,7 @@ pub async fn restore_saved_model(
             action: "restore_saved_model".into(),
         });
     }
-    let state = state.inner().clone();
+    let state = state.for_window(window.label());
     let reporter = state.clone();
     match tauri::async_runtime::spawn_blocking(move || state.restore_saved_model(expected_revision))
         .await
@@ -154,11 +154,12 @@ pub fn subscribe_preparation(
 
 #[tauri::command]
 pub async fn update_config(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     config: GuiConfig,
     expected_revision: u64,
 ) -> GuiResult<UiSnapshot> {
-    run_blocking(state.inner().clone(), move |state| {
+    run_blocking(state.for_window(window.label()), move |state| {
         state.update_config(config, expected_revision)
     })
     .await
@@ -166,11 +167,12 @@ pub async fn update_config(
 
 #[tauri::command]
 pub async fn update_live_conversion(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     conversion: vocal_types::ConversionConfig,
     expected_revision: u64,
 ) -> GuiResult<UiSnapshot> {
-    run_blocking(state.inner().clone(), move |state| {
+    run_blocking(state.for_window(window.label()), move |state| {
         state.update_live_conversion(conversion, expected_revision)
     })
     .await
@@ -178,10 +180,11 @@ pub async fn update_live_conversion(
 
 #[tauri::command]
 pub async fn prepare_tensorrt_pipeline(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     request: PrepareTensorRtRequest,
 ) -> GuiResult<UiSnapshot> {
-    run_blocking(state.inner().clone(), move |state| {
+    run_blocking(state.for_window(window.label()), move |state| {
         state.prepare_tensorrt_pipeline(request)
     })
     .await
@@ -189,11 +192,12 @@ pub async fn prepare_tensorrt_pipeline(
 
 #[tauri::command]
 pub async fn load_model(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     path: String,
     selection: Option<vocal_runtime::ModelBackendSelection>,
 ) -> GuiResult<UiSnapshot> {
-    let state = state.inner().clone();
+    let state = state.for_window(window.label());
     let reporter = state.clone();
     match tauri::async_runtime::spawn_blocking(move || match selection {
         Some(selection) => state.load_model_with_backend(path, Some(selection)),
@@ -211,34 +215,53 @@ pub async fn load_model(
 }
 
 #[tauri::command]
-pub async fn unload_model(state: State<'_, AppState>) -> GuiResult<UiSnapshot> {
-    run_blocking(state.inner().clone(), |state| state.unload_model()).await
+pub async fn unload_model(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> GuiResult<UiSnapshot> {
+    run_blocking(state.for_window(window.label()), |state| {
+        state.unload_model()
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn start_session(state: State<'_, AppState>) -> GuiResult<UiSnapshot> {
-    run_blocking(state.inner().clone(), |state| state.start()).await
+pub async fn start_session(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> GuiResult<UiSnapshot> {
+    run_blocking(state.for_window(window.label()), |state| state.start()).await
 }
 
 #[tauri::command]
-pub async fn stop_session(state: State<'_, AppState>) -> GuiResult<UiSnapshot> {
-    run_blocking(state.inner().clone(), |state| state.stop()).await
+pub async fn stop_session(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> GuiResult<UiSnapshot> {
+    run_blocking(state.for_window(window.label()), |state| state.stop()).await
 }
 
 #[tauri::command]
-pub async fn clear_error(state: State<'_, AppState>) -> GuiResult<UiSnapshot> {
-    run_blocking(state.inner().clone(), |state| state.clear_error()).await
+pub async fn clear_error(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> GuiResult<UiSnapshot> {
+    run_blocking(state.for_window(window.label()), |state| {
+        state.clear_error()
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn process_block(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     samples: Vec<f32>,
     sample_rate: u32,
     channels: u16,
     sequence: u64,
 ) -> GuiResult<UiSnapshot> {
-    run_blocking(state.inner().clone(), move |state| {
+    run_blocking(state.for_window(window.label()), move |state| {
         state.process(
             samples,
             AudioFormat {

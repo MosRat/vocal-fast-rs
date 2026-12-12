@@ -82,11 +82,26 @@ impl AppState {
         label: String,
         channel: tauri::ipc::Channel<BackendEvent>,
     ) -> GuiResult<UiSnapshot> {
-        let _operation = self.operation()?;
         self.events.attach(label, channel)?;
+        self.snapshot()
+    }
+
+    pub fn for_window(&self, label: &str) -> Self {
+        let mut app = self.clone();
+        // A reload replaces the channel, so match the subscription at
+        // dispatch time, not a later window with the same label.
+        app.reply_to = self.events.subscriber_id(label);
+        app
+    }
+
+    pub(super) fn command_snapshot(&self) -> GuiResult<UiSnapshot> {
         let snapshot = self.snapshot()?;
-        self.events
-            .publish(BackendEvent::snapshot(snapshot.clone()));
+        if let Err(error) = self
+            .events
+            .send_except(BackendEvent::snapshot(snapshot.clone()), self.reply_to)
+        {
+            tracing::debug!(%error,"could not deliver command snapshot");
+        }
         Ok(snapshot)
     }
 

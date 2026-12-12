@@ -96,44 +96,11 @@ impl StreamingBackendAdapter {
     }
 
     #[cfg(feature = "tensorrt-rtx")]
-    pub(crate) fn input(
-        &mut self,
-        format: AudioFormat,
-        samples: &[f32],
-    ) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
-        let converter = match &mut self.input {
-            Some((previous, converter)) if *previous == format => converter,
-            slot => {
-                let converter =
-                    crate::streaming_resampler::ModelInputResampler::new(format.sample_rate)?;
-                &mut slot.insert((format, converter)).1
-            }
-        };
-        let mono = to_mono(format, samples);
-        let internal = converter.process(&mono)?;
-        Ok((mono, internal))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn output(mono: &[f32], channels: u16) -> Result<Vec<f32>, EngineError> {
-        if mono.iter().any(|sample| !sample.is_finite()) {
-            return Err(EngineError::BackendUnavailable(
-                "inference produced non-finite audio".into(),
-            ));
-        }
-        Ok(interleave(mono, channels))
-    }
-
-    pub(crate) fn output_owned(mono: Vec<f32>, channels: u16) -> Result<Vec<f32>, EngineError> {
-        if mono.iter().any(|sample| !sample.is_finite()) {
-            return Err(EngineError::BackendUnavailable(
-                "inference produced non-finite audio".into(),
-            ));
-        }
-        if channels <= 1 {
-            Ok(mono)
+    pub(crate) fn mono_input<'a>(&'a self, format: AudioFormat, samples: &'a [f32]) -> &'a [f32] {
+        if format.channels == 1 {
+            samples
         } else {
-            Ok(interleave(&mono, channels))
+            &self.mono_scratch
         }
     }
 }
@@ -159,6 +126,7 @@ fn to_mono_into(format: AudioFormat, samples: &[f32], out: &mut Vec<f32>) {
 }
 
 /// Convert an interleaved block to mono by averaging its channels.
+#[cfg(test)]
 pub(crate) fn to_mono(format: AudioFormat, samples: &[f32]) -> Vec<f32> {
     let channels = format.channels as usize;
     if channels == 1 {
@@ -173,6 +141,7 @@ pub(crate) fn to_mono(format: AudioFormat, samples: &[f32]) -> Vec<f32> {
 
 /// Restore a mono block to an interleaved output with the requested channel
 /// count.  Every channel receives the same converted voice signal.
+#[cfg(test)]
 pub(crate) fn interleave(mono: &[f32], channels: u16) -> Vec<f32> {
     let channels = channels.max(1) as usize;
     if channels == 1 {
@@ -187,13 +156,10 @@ pub(crate) fn interleave(mono: &[f32], channels: u16) -> Vec<f32> {
 
 /// Crop or left-pad a converted waveform to exactly `frames` samples.
 #[cfg_attr(not(feature = "tensorrt-rtx"), allow(dead_code))]
-pub(crate) fn tail_with_length(samples: &[f32], frames: usize) -> Vec<f32> {
-    if samples.len() >= frames {
-        return samples[samples.len() - frames..].to_vec();
-    }
-    let mut output = vec![0.0; frames - samples.len()];
-    output.extend_from_slice(samples);
-    output
+pub(crate) fn tail_into(samples: &[f32], frames: usize, output: &mut Vec<f32>) {
+    output.clear();
+    output.resize(frames.saturating_sub(samples.len()), 0.);
+    output.extend_from_slice(&samples[samples.len().saturating_sub(frames)..]);
 }
 
 /// Apply the RVC RMS mix policy to a block after it has been converted back to
@@ -359,10 +325,12 @@ impl RealtimeBufferState {
         &mut self,
         frames: usize,
         channels: u16,
-    ) -> Result<Vec<f32>, EngineError> {
+        output: &mut Vec<f32>,
+    ) -> Result<(), EngineError> {
         let ch = channels.max(1) as usize;
         let total = frames.saturating_mul(ch);
-        let mut output = Vec::with_capacity(total);
+        output.clear();
+        output.reserve(total);
         let available = self.pending_output.len().min(frames);
         if available > 0 {
             let non_finite = {
@@ -405,7 +373,7 @@ impl RealtimeBufferState {
         if available < frames {
             output.resize(total, 0.0);
         }
-        Ok(output)
+        Ok(())
     }
 
     #[cfg(test)]
@@ -432,13 +400,17 @@ mod tests {
     #[cfg(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx"))]
     #[test]
     fn native_outputs_reject_nonfinite_samples_before_interleaving() {
+        let mut buffers = RealtimeBufferState::default();
+        let mut output = Vec::with_capacity(8);
+        let ptr = output.as_ptr();
         for sample in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert!(StreamingBackendAdapter::output(&[0., sample], 2).is_err());
+            buffers.append_output(&[0., sample]);
+            assert!(buffers.take_output_interleaved(2, 2, &mut output).is_err());
         }
-        assert_eq!(
-            StreamingBackendAdapter::output(&[0.25], 2).unwrap(),
-            [0.25, 0.25]
-        );
+        buffers.append_output(&[0.25]);
+        buffers.take_output_interleaved(2, 2, &mut output).unwrap();
+        assert_eq!(output, [0.25, 0.25, 0., 0.]);
+        assert_eq!(ptr, output.as_ptr());
     }
 
     #[test]
@@ -504,7 +476,10 @@ mod tests {
 
     #[test]
     fn tail_crop_and_padding_are_deterministic() {
-        assert_eq!(tail_with_length(&[1.0, 2.0, 3.0], 2), vec![2.0, 3.0]);
-        assert_eq!(tail_with_length(&[1.0], 3), vec![0.0, 0.0, 1.0]);
+        let mut out = Vec::new();
+        tail_into(&[1., 2., 3.], 2, &mut out);
+        assert_eq!(out, [2., 3.]);
+        tail_into(&[1.], 3, &mut out);
+        assert_eq!(out, [0., 0., 1.]);
     }
 }

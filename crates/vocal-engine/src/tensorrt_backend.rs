@@ -19,7 +19,7 @@ use crate::{
     EngineError, EngineReloadConfig, InferenceEngine,
     audio_adapter::{
         RealtimeBufferState, StreamingBackendAdapter, StreamingOutputJoiner, StreamingWindow,
-        apply_rms_mix, tail_with_length,
+        apply_rms_mix, tail_into,
     },
     config::{TensorRtEngineSpec, TensorRtReloadConfig},
     logging,
@@ -398,7 +398,8 @@ impl TensorRtEngine {
         samples: &[f32],
         sequence: u64,
         config: ConversionConfig,
-    ) -> Result<AudioChunk, EngineError> {
+        output: &mut Vec<f32>,
+    ) -> Result<(), EngineError> {
         validate_native_conversion(config, self.pipeline.has_retrieval_index())?;
         self.pipeline
             .set_pitch_controls(config.pitch_semitones, config.auto_pitch)
@@ -417,7 +418,7 @@ impl TensorRtEngine {
             self.reset()?;
         }
         let started = Instant::now();
-        let (input_frames, frames, samples) = if self.pipeline.config.uses_f0 {
+        let input_frames = if self.pipeline.config.uses_f0 {
             let input_frames = self.adapter.input_into(
                 format,
                 samples,
@@ -444,19 +445,37 @@ impl TensorRtEngine {
                 outcome?;
                 chunk_count = chunk_count.saturating_add(1);
             }
-            let samples = self
-                .realtime_buffers
-                .take_output_interleaved(input_frames, format.channels)?;
-            (input_frames, input_frames as u64, samples)
+            input_frames
         } else {
-            let (mono, internal) = self.adapter.input(format, samples)?;
-            let input_frames = mono.len();
-            let output_mono =
-                self.infer_non_realtime_chunk(format, &internal, &mono, sequence, config)?;
-            let frames = output_mono.len() as u64;
-            let samples = StreamingBackendAdapter::output_owned(output_mono, format.channels)?;
-            (input_frames, frames, samples)
+            self.chunk_scratch.clear();
+            let frames = self
+                .adapter
+                .input_into(format, samples, &mut self.chunk_scratch)?;
+            let window = self.window.push(&self.chunk_scratch)?;
+            let result = self
+                .pipeline
+                .process(window, self.speaker_id)
+                .map_err(|error| backend_error("TensorRT inference", error))?;
+            self.last_timings = Some(result.timings);
+            crate::pipeline::resample_linear_into(
+                &result.audio,
+                self.model_sample_rate,
+                format.sample_rate,
+                &mut self.converted_scratch,
+            );
+            self.pipeline.recycle_audio(result.audio);
+            tail_into(&self.converted_scratch, frames, &mut self.joined_scratch);
+            apply_rms_mix(
+                self.adapter.mono_input(format, samples),
+                &mut self.joined_scratch,
+                config.rms_mix_rate,
+            );
+            self.realtime_buffers.append_output(&self.joined_scratch);
+            frames
         };
+        self.realtime_buffers
+            .take_output_interleaved(input_frames, format.channels, output)?;
+        let frames = input_frames as u64;
         self.metrics.input_frames = self
             .metrics
             .input_frames
@@ -466,11 +485,7 @@ impl TensorRtEngine {
             .metrics
             .processing_micros
             .saturating_add(started.elapsed().as_micros() as u64);
-        Ok(AudioChunk {
-            format,
-            samples,
-            sequence,
-        })
+        Ok(())
     }
 
     fn infer_realtime_chunk(
@@ -531,6 +546,7 @@ impl TensorRtEngine {
             config.rms_mix_rate,
             &mut self.rms_scratch,
         );
+        self.pipeline.recycle_audio(output.audio);
         if let Some(directory) = &self.dump_directory {
             let path = directory.join(format!("block-{sequence:04}.f32"));
             let bytes = self
@@ -554,32 +570,6 @@ impl TensorRtEngine {
         );
         self.realtime_buffers.append_output(&self.joined_scratch);
         Ok(())
-    }
-
-    fn infer_non_realtime_chunk(
-        &mut self,
-        format: AudioFormat,
-        internal: &[f32],
-        source: &[f32],
-        _sequence: u64,
-        config: ConversionConfig,
-    ) -> Result<Vec<f32>, EngineError> {
-        let window = self.window.push(internal)?;
-        let output = self
-            .pipeline
-            .process(window, self.speaker_id)
-            .map_err(|error| backend_error("TensorRT inference", error))?;
-        self.last_timings = Some(output.timings);
-        let converted = crate::pipeline::resample_linear(
-            &output.audio,
-            self.model_sample_rate,
-            format.sample_rate,
-        );
-        let mut result = tail_with_length(&converted, source.len());
-        if config.rms_mix_rate < 1.0 {
-            apply_rms_mix(source, &mut result, config.rms_mix_rate);
-        }
-        Ok(result)
     }
 }
 
@@ -633,6 +623,23 @@ impl InferenceEngine for TensorRtEngine {
         sequence: u64,
         config: ConversionConfig,
     ) -> Result<AudioChunk, EngineError> {
+        let mut output = Vec::new();
+        self.process_samples_into(format, samples, sequence, config, &mut output)?;
+        Ok(AudioChunk {
+            format,
+            samples: output,
+            sequence,
+        })
+    }
+
+    fn process_samples_into(
+        &mut self,
+        format: AudioFormat,
+        samples: &[f32],
+        sequence: u64,
+        config: ConversionConfig,
+        output: &mut Vec<f32>,
+    ) -> Result<(), EngineError> {
         self.status
             .begin()
             .map_err(|error| EngineError::InvalidState(error.into()))?;
@@ -641,7 +648,7 @@ impl InferenceEngine for TensorRtEngine {
             logging::failed(&error);
             return Err(error);
         }
-        match self.process_block(format, samples, sequence, config) {
+        match self.process_block(format, samples, sequence, config, output) {
             Ok(output) => {
                 self.status.success();
                 Ok(output)

@@ -193,6 +193,7 @@ impl DirectMlEngine {
             .map_err(backend_error)?;
         self.last_gpu_ms = Some(result.gpu_ms);
         if self.warmup_remaining > 0 {
+            self.pipeline.recycle_audio(result.audio);
             self.warmup_remaining -= 1;
             self.buffers.append_silence(frames);
             return Ok(());
@@ -220,6 +221,7 @@ impl DirectMlEngine {
         );
         self.joiner
             .process_into(&self.converted_scratch, frames, &mut self.joined_scratch);
+        self.pipeline.recycle_audio(result.audio);
         self.buffers.append_output(&self.joined_scratch);
         Ok(())
     }
@@ -228,9 +230,10 @@ impl DirectMlEngine {
         &mut self,
         format: AudioFormat,
         samples: &[f32],
-        sequence: u64,
+        _sequence: u64,
         config: ConversionConfig,
-    ) -> Result<AudioChunk, EngineError> {
+        output: &mut Vec<f32>,
+    ) -> Result<(), EngineError> {
         crate::validate_audio_samples(format, samples)?;
         self.validate_config(config)?;
         let started = Instant::now();
@@ -261,18 +264,13 @@ impl DirectMlEngine {
             self.chunk_scratch = chunk;
             outcome?;
         }
-        let samples = self
-            .buffers
-            .take_output_interleaved(input_frames, format.channels)?;
+        self.buffers
+            .take_output_interleaved(input_frames, format.channels, output)?;
         let output_frames = input_frames as u64;
         self.metrics.input_frames += input_frames as u64;
         self.metrics.output_frames += output_frames;
         self.metrics.processing_micros += started.elapsed().as_micros() as u64;
-        Ok(AudioChunk {
-            format,
-            samples,
-            sequence,
-        })
+        Ok(())
     }
 }
 
@@ -320,10 +318,27 @@ impl InferenceEngine for DirectMlEngine {
         sequence: u64,
         config: ConversionConfig,
     ) -> Result<AudioChunk, EngineError> {
+        let mut output = Vec::new();
+        self.process_samples_into(format, samples, sequence, config, &mut output)?;
+        Ok(AudioChunk {
+            format,
+            samples: output,
+            sequence,
+        })
+    }
+
+    fn process_samples_into(
+        &mut self,
+        format: AudioFormat,
+        samples: &[f32],
+        sequence: u64,
+        config: ConversionConfig,
+        output: &mut Vec<f32>,
+    ) -> Result<(), EngineError> {
         self.status
             .begin()
             .map_err(|e| EngineError::InvalidState(e.into()))?;
-        match self.process_block(format, samples, sequence, config) {
+        match self.process_block(format, samples, sequence, config, output) {
             Ok(output) => {
                 self.status.success();
                 Ok(output)

@@ -117,6 +117,26 @@ pub trait InferenceEngine: Send {
         )
     }
 
+    /// Write finite audio to caller-owned storage. Backends that already
+    /// validate while interleaving can implement this without another scan.
+    fn process_samples_into(
+        &mut self,
+        format: AudioFormat,
+        samples: &[f32],
+        sequence: u64,
+        config: ConversionConfig,
+        output: &mut Vec<f32>,
+    ) -> Result<(), EngineError> {
+        let converted = self.process_samples(format, samples, sequence, config)?;
+        if converted.samples.iter().any(|s| !s.is_finite()) {
+            return Err(EngineError::BackendUnavailable(
+                "inference produced non-finite audio".into(),
+            ));
+        }
+        *output = converted.samples;
+        Ok(())
+    }
+
     fn metrics(&self) -> LatencyMetrics;
     fn status(&self) -> EngineStatus {
         EngineStatus::default()
@@ -415,6 +435,23 @@ impl InferenceEngine for PassthroughEngine {
         sequence: u64,
         _config: ConversionConfig,
     ) -> Result<AudioChunk, EngineError> {
+        let mut output = Vec::new();
+        self.process_samples_into(format, samples, sequence, _config, &mut output)?;
+        Ok(AudioChunk {
+            format,
+            samples: output,
+            sequence,
+        })
+    }
+
+    fn process_samples_into(
+        &mut self,
+        format: AudioFormat,
+        samples: &[f32],
+        _sequence: u64,
+        _config: ConversionConfig,
+        output: &mut Vec<f32>,
+    ) -> Result<(), EngineError> {
         self.status
             .begin()
             .map_err(|error| EngineError::InvalidState(error.into()))?;
@@ -426,16 +463,14 @@ impl InferenceEngine for PassthroughEngine {
             return Err(error);
         }
         let start = Instant::now();
-        let output = AudioChunk {
-            format,
-            samples: samples.to_vec(),
-            sequence,
-        };
-        self.metrics.input_frames += output.frames() as u64;
-        self.metrics.output_frames += output.frames() as u64;
+        output.clear();
+        output.extend_from_slice(samples);
+        let frames = (samples.len() / usize::from(format.channels)) as u64;
+        self.metrics.input_frames += frames;
+        self.metrics.output_frames += frames;
         self.metrics.processing_micros += start.elapsed().as_micros() as u64;
         self.status.success();
-        Ok(output)
+        Ok(())
     }
 
     fn metrics(&self) -> LatencyMetrics {

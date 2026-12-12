@@ -51,7 +51,7 @@ impl ModelInputResampler {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "tensorrt-rtx"))]
+    #[cfg(test)]
     pub(crate) fn process(&mut self, mono: &[f32]) -> Result<Vec<f32>, EngineError> {
         let mut output = Vec::new();
         self.process_into(mono, &mut output)?;

@@ -185,9 +185,10 @@ impl CpuEngine {
         &mut self,
         format: AudioFormat,
         samples: &[f32],
-        sequence: u64,
+        _sequence: u64,
         conversion: ConversionConfig,
-    ) -> Result<AudioChunk, EngineError> {
+        output: &mut Vec<f32>,
+    ) -> Result<(), EngineError> {
         crate::validate_audio_samples(format, samples)?;
         self.validate_config(conversion)?;
         let start = Instant::now();
@@ -217,17 +218,21 @@ impl CpuEngine {
                 .pipeline
                 .process(wave, conversion, self.speaker, false)
                 .map_err(cpu_error)?;
-            tracing::debug!(
-                hubert_ms = result.feature_ms,
-                rmvpe_ms = result.pitch_ms,
-                synth_ms = result.synth_ms,
-                total_ms = result.total_ms,
-                "CPU realtime stages"
-            );
-            if self.pipeline.config.profile {
-                let mut timings = result.timings.clone();
-                timings.sort_by(|a, b| b.ms.total_cmp(&a.ms));
-                for node in timings.iter().take(10) {
+            if self.pipeline.config.profile && tracing::enabled!(tracing::Level::INFO) {
+                tracing::debug!(
+                    hubert_ms = result.feature_ms,
+                    rmvpe_ms = result.pitch_ms,
+                    synth_ms = result.synth_ms,
+                    total_ms = result.total_ms,
+                    "CPU realtime stages"
+                );
+                let mut timings = result.timings;
+                if timings.len() > 10 {
+                    timings.select_nth_unstable_by(10, |a, b| b.ms.total_cmp(&a.ms));
+                    timings.truncate(10);
+                }
+                timings.sort_unstable_by(|a, b| b.ms.total_cmp(&a.ms));
+                for node in timings {
                     tracing::info!(stage = %node.stage, operator = %node.operator, name = %node.name, ms = node.ms, "CPU slow operator");
                 }
             }
@@ -265,19 +270,15 @@ impl CpuEngine {
                 );
                 self.buffers.append_output(&self.joined_scratch);
             }
+            self.pipeline.recycle_audio(result.audio);
         }
-        let samples = self
-            .buffers
-            .take_output_interleaved(input_frames, format.channels)?;
+        self.buffers
+            .take_output_interleaved(input_frames, format.channels, output)?;
         let output_frames = input_frames as u64;
         self.metrics.input_frames += input_frames as u64;
         self.metrics.output_frames += output_frames;
         self.metrics.processing_micros += start.elapsed().as_micros() as u64;
-        Ok(AudioChunk {
-            format,
-            samples,
-            sequence,
-        })
+        Ok(())
     }
 }
 impl InferenceEngine for CpuEngine {
@@ -326,10 +327,27 @@ impl InferenceEngine for CpuEngine {
         sequence: u64,
         config: ConversionConfig,
     ) -> Result<AudioChunk, EngineError> {
+        let mut output = Vec::new();
+        self.process_samples_into(format, samples, sequence, config, &mut output)?;
+        Ok(AudioChunk {
+            format,
+            samples: output,
+            sequence,
+        })
+    }
+
+    fn process_samples_into(
+        &mut self,
+        format: AudioFormat,
+        samples: &[f32],
+        sequence: u64,
+        config: ConversionConfig,
+        output: &mut Vec<f32>,
+    ) -> Result<(), EngineError> {
         self.status
             .begin()
             .map_err(|e| EngineError::InvalidState(e.into()))?;
-        let result = self.block(format, samples, sequence, config);
+        let result = self.block(format, samples, sequence, config, output);
         match &result {
             Ok(_) => self.status.success(),
             Err(e) => self.status.failure(e.to_string()),

@@ -64,6 +64,30 @@ pub(crate) struct Search {
 }
 
 impl Search {
+    pub(crate) fn memory_usage(&self, index: &RetrievalIndex) -> crate::CpuMemory {
+        use std::mem::{size_of, size_of_val};
+        let mut memory = self
+            .coarse
+            .as_ref()
+            .map_or_else(crate::CpuMemory::default, |g| g.memory_usage());
+        memory.auxiliary_bytes += size_of_val(index.vectors())
+            + size_of_val(index.centroids())
+            + size_of_val(index.ids())
+            + size_of_val(index.offsets())
+            + self.norms.capacity() * size_of::<f32>();
+        memory.workspace_bytes += self.scores.capacity() * size_of::<f32>()
+            + self.workers.capacity() * size_of::<Scratch>()
+            + self
+                .workers
+                .iter()
+                .map(|w| {
+                    w.lists.capacity() * size_of::<(f32, usize)>()
+                        + w.accum.capacity() * size_of::<f64>()
+                })
+                .sum::<usize>();
+        memory
+    }
+
     pub(crate) fn new(
         index: &RetrievalIndex,
         frames: usize,
@@ -368,6 +392,9 @@ mod tests {
         let mut pool = crate::CpuGraph::compile(g, &cfg).unwrap();
         let mut search = Search::new(&ix, frames, &cfg, &pool).unwrap();
         search.blend(&mut pool, &ix, &mut rows, 0.5).unwrap();
+        let memory = search.memory_usage(&ix);
+        assert!(memory.auxiliary_bytes >= std::mem::size_of_val(ix.vectors()));
+        assert!(memory.workspace_bytes > 0);
         let mut scratch = Scratch::default();
         let mut expected = queries.clone();
         let start = std::time::Instant::now();
@@ -389,6 +416,9 @@ mod tests {
         for _ in 0..rounds {
             rows.copy_from_slice(&queries);
             search.blend(&mut pool, &ix, &mut rows, 0.5).unwrap();
+            let memory = search.memory_usage(&ix);
+            assert!(memory.auxiliary_bytes >= std::mem::size_of_val(ix.vectors()));
+            assert!(memory.workspace_bytes > 0);
         }
         eprintln!(
             "CPU retrieval {frames} x {d}, {n} lists: serial {serial:?}, batched {:?}",

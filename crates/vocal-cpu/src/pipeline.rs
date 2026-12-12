@@ -60,11 +60,15 @@ pub struct CpuPipelineOutput {
 }
 impl CpuPipeline {
     pub fn memory_usage(&self) -> std::collections::BTreeMap<&'static str, crate::CpuMemory> {
-        std::collections::BTreeMap::from([
+        let mut usage = std::collections::BTreeMap::from([
             ("hubert", self.hubert.memory_usage()),
             ("rmvpe", self.rmvpe.graph.memory_usage()),
             ("synth", self.synth.memory_usage()),
-        ])
+        ]);
+        if let (Some(index), Some(search)) = (&self.index, &self.search) {
+            usage.insert("retrieval", search.memory_usage(index));
+        }
+        usage
     }
     /// Return an owned output buffer for reuse by the next inference.
     pub fn recycle_audio(&mut self, audio: Vec<f32>) {
@@ -135,6 +139,7 @@ impl CpuPipeline {
         let precision = PrecisionConfig::fp32();
         // The Synth metadata selects the acoustic layer before compilation.
         // Drop this temporary reference so stage packing keeps bounded lifetimes.
+        let source = vocal_model::SynthSource::open(&sources.synth)?;
         let version = vocal_model::inspect_model_artifact(&sources.synth)?
             .manifest
             .rvc_version()?;
@@ -158,7 +163,7 @@ impl CpuPipeline {
             drop(package);
             CpuPitchStage::new(compile(g, Some(&hubert))?, config.f0.clone())
         };
-        let synth = vocal_model::load_voice_cache_shared(&sources.synth)?;
+        let synth = source.weights()?;
         let c = synth.validate_rvc_synth()?;
         let frames = (config.window_samples / 160)
             .min(2 * (hubert_frames + usize::from(config.append_hubert_frame)));
@@ -200,12 +205,11 @@ impl CpuPipeline {
             false,
         )?;
         g.mark("audio", &audio);
-        // Extract retrieval index and release the Synth ModelPackage BEFORE
-        // compiling the native CPU graph so weight bytes are not held alongside
-        // packed oneDNN kernels during compilation.
-        let index = vocal_model::RetrievalIndex::from_package(&synth)?;
+        // Release the raw weights before packing and open the index only
+        // after compilation scratch has been freed.
         drop(synth);
         let graph = compile(g, Some(&hubert))?;
+        let index = source.index()?;
         if index
             .as_ref()
             .is_some_and(|index| index.is_empty() || index.dimensions() != feature_width)

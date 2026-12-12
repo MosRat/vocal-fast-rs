@@ -174,7 +174,11 @@ impl CoordinatorMailbox {
         }
     }
 
-    fn send(&self, command: PendingCommand) -> Result<(), String> {
+    fn send(
+        &self,
+        handoff: &SharedHandoff,
+        config: Option<Box<SessionConfigJson>>,
+    ) -> Result<(), String> {
         let mut guard = self
             .state
             .lock()
@@ -182,7 +186,27 @@ impl CoordinatorMailbox {
         if guard.shutdown {
             return Err("session coordinator is shut down".into());
         }
-        guard.pending = Some(command);
+        // Control writers must agree on one order for live edits, cancellation
+        // generations and the single pending slot. Audio readers never take this lock.
+        if let Some(config) = &config {
+            if let Some(conversion) = config.conversion {
+                handoff
+                    .controls
+                    .set(conversion)
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(bypass) = config.bypass {
+                handoff.controls.set_bypass(bypass);
+            }
+        }
+        let generation = handoff
+            .latest_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        guard.pending = Some(match config {
+            Some(config) => PendingCommand::Configure { generation, config },
+            None => PendingCommand::Stop { generation },
+        });
         drop(guard);
         self.wake.notify_one();
         Ok(())
@@ -381,24 +405,7 @@ impl SessionInner {
     }
 
     pub fn configure_async(&self, config: SessionConfigJson) -> Result<(), String> {
-        if let Some(conversion) = config.conversion {
-            self.handoff
-                .controls
-                .set(conversion)
-                .map_err(|e| e.to_string())?;
-        }
-        if let Some(bypass) = config.bypass {
-            self.handoff.controls.set_bypass(bypass);
-        }
-        let generation = self
-            .handoff
-            .latest_generation
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        self.mailbox.send(PendingCommand::Configure {
-            generation,
-            config: Box::new(config),
-        })
+        self.mailbox.send(&self.handoff, Some(Box::new(config)))
     }
 
     pub fn set_controls(&self, raw: VfConversionControls) -> Result<(), String> {
@@ -412,6 +419,7 @@ impl SessionInner {
             protect: raw.protect,
             rms_mix_rate: raw.rms_mix_rate,
         };
+        let _writer = self.mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
         self.handoff
             .controls
             .set(conversion)
@@ -421,12 +429,7 @@ impl SessionInner {
     }
 
     pub fn stop_async(&self) -> Result<(), String> {
-        let generation = self
-            .handoff
-            .latest_generation
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        self.mailbox.send(PendingCommand::Stop { generation })
+        self.mailbox.send(&self.handoff, None)
     }
 
     /// Real-time planar audio callback. Zero locks, zero heap allocations (even
@@ -695,7 +698,7 @@ fn coordinator_loop(
                 break;
             }
             Some(Some(PendingCommand::Stop { generation })) => {
-                if generation < handoff.latest_generation.load(Ordering::Acquire) {
+                if generation != handoff.latest_generation.load(Ordering::Acquire) {
                     continue;
                 }
                 handoff.request_clear_port();
@@ -713,7 +716,7 @@ fn coordinator_loop(
                 });
             }
             Some(Some(PendingCommand::Configure { generation, config })) => {
-                if generation < handoff.latest_generation.load(Ordering::Acquire) {
+                if generation != handoff.latest_generation.load(Ordering::Acquire) {
                     continue;
                 }
                 handle_configure(&core, &handoff, &mailbox, generation, &mut active, *config);
@@ -813,7 +816,7 @@ fn handle_configure(
     }
 
     let cancelled =
-        || mailbox.is_shutdown() || generation < handoff.latest_generation.load(Ordering::Acquire);
+        || mailbox.is_shutdown() || generation != handoff.latest_generation.load(Ordering::Acquire);
     if cancelled() {
         return;
     }
@@ -1140,4 +1143,51 @@ fn mmcss_pro_audio() -> Option<DynamicMmcssGuard> {
 #[cfg(not(windows))]
 fn mmcss_pro_audio() -> Option<()> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_controls_leave_the_newest_command_and_matching_live_edits() {
+        let mailbox = CoordinatorMailbox::new();
+        let handoff = SharedHandoff::new(SessionControls::default());
+        let gate = std::sync::Barrier::new(3);
+        thread::scope(|scope| {
+            for bypass in [None, Some(false), Some(true)] {
+                let (mailbox, handoff, gate) = (&mailbox, &handoff, &gate);
+                scope.spawn(move || {
+                    gate.wait();
+                    for _ in 0..128 {
+                        let config = bypass.map(|value| {
+                            Box::new(
+                                serde_json::from_value(serde_json::json!({"bypass":value}))
+                                    .unwrap(),
+                            )
+                        });
+                        mailbox.send(handoff, config).unwrap();
+                    }
+                });
+            }
+        });
+        let command = mailbox.take_or_wait(Some(Duration::ZERO)).unwrap().unwrap();
+        let generation = match command {
+            PendingCommand::Stop { generation } => generation,
+            PendingCommand::Configure { generation, config } => {
+                assert_eq!(config.bypass, Some(handoff.controls.is_bypassed()));
+                generation
+            }
+        };
+        assert_eq!(generation, 384);
+        assert_eq!(
+            handoff.latest_generation.load(Ordering::Acquire),
+            generation
+        );
+        mailbox.send(&handoff, None).unwrap();
+        assert!(matches!(
+            mailbox.take_or_wait(Some(Duration::ZERO)),
+            Some(Some(PendingCommand::Stop { generation: 385 }))
+        ));
+    }
 }

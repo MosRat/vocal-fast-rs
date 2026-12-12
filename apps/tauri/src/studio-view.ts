@@ -26,7 +26,7 @@ function renderWorkspacePreparation(state: AppState): string {
     return renderPreparationProgress({
       operationId: -1, revision: 0, kind: 'loadModel', phase: 'inspecting',
       message: 'Preparing your saved voice model in this workspace…',
-      elapsedMs: 0, completedSteps: 0, totalSteps: null, cacheHit: false,
+      elapsedMs: 0, clockStartedAt: state.actionStartedAt || state.splashStartedAt, completedSteps: 0, totalSteps: null, cacheHit: false,
     }, 'workspace-');
   }
   return renderPreparationProgress(state.preparationStatus, 'workspace-');
@@ -89,7 +89,7 @@ function renderDependencySetup(state: AppState, locked: boolean): string {
 function renderModelCatalog(state: AppState, locked: boolean): string {
   if (state.activeAction?.includes('scan-models') || state.activeAction?.includes('browse-models')) return renderPreparationProgress({
     operationId: -1, revision: 0, kind: null, phase: 'inspecting', message: 'Scanning model metadata and component directories…',
-    elapsedMs: performance.now() - state.actionStartedAt, completedSteps: 0, totalSteps: null, cacheHit: false,
+    elapsedMs: 0, clockStartedAt: state.actionStartedAt, completedSteps: 0, totalSteps: null, cacheHit: false,
   }, 'library-');
   if (!state.modelCatalog) {
     return `<div class="model-library-empty"><span class="model-library-empty-icon">${icon('database', 17)}</span><span>Choose a model library folder and scan it to discover VFRM caches and manifests.</span></div>`;
@@ -109,11 +109,9 @@ function renderModelCatalog(state: AppState, locked: boolean): string {
 
 export function renderWorkspace(state: AppState, appRoot: HTMLElement, routingWizard: RoutingWizard,
   modelManagement: ModelManagement, obsIntegration: ObsIntegration, wireHandlers: () => void, splash: boolean): void {
-  const view = appRoot.cloneNode(false) as HTMLElement;
   if (splash) {
     document.documentElement.classList.add('splash-window');
-    view.innerHTML = renderStartup(state.bootStatus, performance.now() - state.splashStartedAt);
-    patchView(appRoot, view);
+    patchView(appRoot, renderStartup(state.bootStatus, performance.now() - state.splashStartedAt));
     return;
   }
   document.documentElement.classList.remove('splash-window');
@@ -160,54 +158,56 @@ export function renderWorkspace(state: AppState, appRoot: HTMLElement, routingWi
   const diagnosticsPanel = activeSection === 'diagnostics'
     ? renderDiagnostics(audio, state.diagnosticsHistory, state.channelConnected, button(state, 'diagnosticStart', 'Start stream', 'play', 'primary', state.busy || transitional || !current?.engine || running || state.configIsDirty() || state.profileBuildRequired() || !backendAvailable(config, state.processingBackends)) + button(state, 'diagnosticStop', 'Stop', 'stop', 'secondary', state.busy || !running))
     : '';
-  view.innerHTML = `${renderTitlebar(state)}<div class="app-layout">${renderSidebar(state)}<div class="content-scroll" id="content-scroll"><main class="content"><div class="page-heading"><div><div class="kicker">REALTIME VOICE WORKSPACE</div><h1>Make every take sound like you.</h1><p>Configure your voice chain, start the stream, and keep an eye on the audio path.</p></div><div class="headline-status ${statusTone(status)}"><span class="status-dot"></span><div><strong>${lifecycleLabel(status)}</strong><small>${audio?.active ? 'Audio stream online' : state.channelConnected ? 'Runtime ready for control' : 'Waiting for runtime'}</small></div></div></div>
+  const settingsExtras = activeSection === 'settings'
+    ? obsIntegration.render('obs-settings') + routingWizard.render('routing-settings', routingLocked)
+    : '';
+  const markup = `${renderTitlebar(state)}<div class="app-layout">${renderSidebar(state)}<div class="content-scroll" id="content-scroll"><main class="content"><div class="page-heading"><div><div class="kicker">REALTIME VOICE WORKSPACE</div><h1>Make every take sound like you.</h1><p>Configure your voice chain, start the stream, and keep an eye on the audio path.</p></div><div class="headline-status ${statusTone(status)}"><span class="status-dot"></span><div><strong>${lifecycleLabel(status)}</strong><small>${audio?.active ? 'Audio stream online' : state.channelConnected ? 'Runtime ready for control' : 'Waiting for runtime'}</small></div></div></div>${renderTabs(state)}${renderWorkspacePreparation(state)}${activeSection === 'settings' ? renderSettingsPanel(state, config) : ''}
     <section class="hero-panel ${running ? 'is-running' : ''}"><div class="hero-glow"></div><div class="hero-grid"></div><div class="hero-content"><div class="eyebrow-row"><span class="eyebrow-chip">${running ? 'LIVE SESSION' : 'SESSION CONTROL'}</span><span class="revision">${state.profileIsDirty() ? 'Save session profile before starting' : state.automaticConfigIsDirty() ? 'Saving settings…' : `Revision ${current?.configRevision ?? 0}`}</span></div><h2>${model ? escapeHtml(model.displayName) : 'No model loaded'}</h2><p>${model ? `${escapeHtml(model.architecture)} · ${model.sampleRate.toLocaleString()} Hz · ${model.featureDims} feature dimensions${model.usesF0 ? ' · F0 enabled' : ''}` : 'Load a .vfr cache or model manifest to prepare your voice chain.'}</p><div class="hero-wave" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div><div class="hero-actions">${button(state, 'start', running ? 'Streaming' : 'Start stream', running ? 'check' : 'play', 'primary', state.busy || transitional || !current?.engine || running || state.configIsDirty() || state.profileBuildRequired() || !backendAvailable(config, state.processingBackends))}${button(state, 'stop', 'Stop', 'stop', 'secondary', state.busy || !running)}${button(state, 'demo', 'Test block', 'sparkle', 'ghost', state.busy || !running || !!audio?.active, 'Run one synthetic block through the engine')}</div>${renderAudioRoute(audio?.route ?? null, true)}</div><div class="hero-orb"><div class="orb-ring ring-one"></div><div class="orb-ring ring-two"></div><div class="orb-core">${icon('waveform', 42)}</div><span class="orb-caption">${running ? 'Listening' : 'Standby'}</span></div></section>
     <section class="workspace-grid">${studioPanels}${audioPanel}${tuningPanel}${modelsPanel}${diagnosticsPanel}</section>
     ${bootMessage ? `<section class="boot-strip ${bootPending ? 'pending' : ''}"><span class="boot-strip-dot"></span><div><strong>${bootPending ? 'Starting vocal-fast' : 'Startup notice'}</strong><span>${escapeHtml(bootMessage)}</span></div></section>` : ''}${report ? `<section class="error-banner" role="alert"><div class="error-icon">${icon('alert', 18)}</div><div><strong>${escapeHtml(report.code)}</strong><span>${escapeHtml(report.message)}</span></div><div class="error-actions"><button id="showErrorDetails" class="button ghost">Details</button>${report.recoverable ? button(state, 'clearError', 'Dismiss', 'close', 'ghost') : ''}</div></section>` : ''}<footer class="app-footer"><span>Audio stays in the Rust worker; this surface receives snapshots and metrics.</span><span>${icon('keyboard', 13)} <kbd>Space</kbd> session · <kbd>Ctrl R</kbd> refresh</span></footer></main></div></div>${report && state.errorDialogOpen ? renderErrorDialog(state, report) : ''}`;
-  const content = view.querySelector<HTMLElement>('main.content');
-  if (content) {
-    if (preparing) {
-      const detail = content.querySelector('.headline-status small');
-      if (detail) detail.textContent = 'Audio starts after preparation';
-    }
-    if (!model && displayedModel) {
-      const title = content.querySelector('.hero-content h2');
-      const description = content.querySelector('.hero-content > p');
-      const caption = content.querySelector('.orb-caption');
-      if (title) title.textContent = displayedModel.displayName;
-      if (description) description.textContent = 'Preparing the saved model · audio becomes available when the engine is ready.';
-      if (caption) caption.textContent = 'Preparing';
-    }
-    content.classList.toggle('settings-route', activeSection === 'settings');
-    content.classList.toggle('diagnostics-route', activeSection === 'diagnostics');
-    const copy = routeCopy(activeSection);
-    const pageTitle = content.querySelector<HTMLElement>('.page-heading h1');
-    const pageDescription = content.querySelector<HTMLElement>('.page-heading p');
-    if (pageTitle) pageTitle.textContent = copy.title;
-    if (pageDescription) pageDescription.textContent = copy.description;
-    const heading = content.querySelector('.page-heading');
-    heading?.insertAdjacentHTML('afterend', `${renderTabs(state)}${renderWorkspacePreparation(state)}${activeSection === 'settings' ? renderSettingsPanel(state, config) : ''}`);
-    const workspace = content.querySelector<HTMLElement>('.workspace-grid');
-    workspace?.classList.add(`route-${activeSection}`);
-    if (activeSection === 'settings') {
-      const settingsAudio = content.querySelector('#settings-inputDevice')?.closest('.settings-card');
-      settingsAudio?.insertAdjacentHTML('beforeend', obsIntegration.render('obs-settings'));
-      settingsAudio?.insertAdjacentHTML('beforeend', routingWizard.render('routing-settings', routingLocked));
-    }
-    const seenTargets = new Set<string>();
-    content.querySelectorAll<HTMLElement>('[data-section-target]').forEach((panel) => {
-      const target = panel.dataset.sectionTarget;
-      if (target && !seenTargets.has(target)) {
-        panel.id = `${target}-view`;
-        seenTargets.add(target);
+  const changed = patchView(appRoot, markup, [activeSection, preparing, !!model, displayedModel?.displayName, settingsExtras], view => {
+    const content = view.querySelector<HTMLElement>('main.content');
+    if (content) {
+      if (preparing) {
+        const detail = content.querySelector('.headline-status small');
+        if (detail) detail.textContent = 'Audio starts after preparation';
       }
-      panel.classList.add('route-panel');
-      panel.setAttribute('role', 'tabpanel');
-      if (target) panel.setAttribute('aria-labelledby', `${target}-tab`);
-      panel.classList.toggle('is-active', target === activeSection);
-    });
-  }
-  if (patchView(appRoot, view)) wireHandlers();
+      if (!model && displayedModel) {
+        const title = content.querySelector('.hero-content h2');
+        const description = content.querySelector('.hero-content > p');
+        const caption = content.querySelector('.orb-caption');
+        if (title) title.textContent = displayedModel.displayName;
+        if (description) description.textContent = 'Preparing the saved model · audio becomes available when the engine is ready.';
+        if (caption) caption.textContent = 'Preparing';
+      }
+      content.classList.toggle('settings-route', activeSection === 'settings');
+      content.classList.toggle('diagnostics-route', activeSection === 'diagnostics');
+      const copy = routeCopy(activeSection);
+      const pageTitle = content.querySelector<HTMLElement>('.page-heading h1');
+      const pageDescription = content.querySelector<HTMLElement>('.page-heading p');
+      if (pageTitle) pageTitle.textContent = copy.title;
+      if (pageDescription) pageDescription.textContent = copy.description;
+      const workspace = content.querySelector<HTMLElement>('.workspace-grid');
+      workspace?.classList.add(`route-${activeSection}`);
+      if (activeSection === 'settings') {
+        const settingsAudio = content.querySelector('#settings-inputDevice')?.closest('.settings-card');
+        settingsAudio?.insertAdjacentHTML('beforeend', settingsExtras);
+      }
+      const seenTargets = new Set<string>();
+      content.querySelectorAll<HTMLElement>('[data-section-target]').forEach((panel) => {
+        const target = panel.dataset.sectionTarget;
+        if (target && !seenTargets.has(target)) {
+          panel.id = `${target}-view`;
+          seenTargets.add(target);
+        }
+        panel.classList.add('route-panel');
+        panel.setAttribute('role', 'tabpanel');
+        if (target) panel.setAttribute('aria-labelledby', `${target}-tab`);
+        panel.classList.toggle('is-active', target === activeSection);
+      });
+    }
+  });
+  if (changed) wireHandlers();
   syncDraftControls(state);
   routingWizard.setVisible(document.visibilityState === 'visible' && (state.activeSection === 'audio' || state.activeSection === 'settings'));
 }

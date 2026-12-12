@@ -83,7 +83,7 @@ export function renderProcessingBackend(state: AppState, config: GuiConfig, cata
   const progress = pending ? {
     operationId: -1, revision: 0, kind: 'loadModel' as const, phase: 'inspecting' as const,
     message: state.activeAction === 'save-config' ? 'Sending configuration to the runtime…' : 'Starting model preparation…',
-    elapsedMs: performance.now() - state.actionStartedAt, completedSteps: 0, totalSteps: null, cacheHit: false,
+    elapsedMs: 0, clockStartedAt: state.actionStartedAt, completedSteps: 0, totalSteps: null, cacheHit: false,
   } : state.preparationStatus;
   return renderComponentDetails(components, state.modelInspectionError)
     + renderBackendView(config, catalog, locked, prefix, components, state.snapshot && progress ? { ...state.snapshot, preparation: progress } : state.snapshot, state.modelSelectionPath())

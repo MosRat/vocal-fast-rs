@@ -45,7 +45,14 @@ export class RoutingWizard {
       () => this.deps.invoke<RoutingStatus>('routing_mixer_status'),
       status => {
         if (!this.view) return;
+        const structural = (value: RoutingStatus) => JSON.stringify({ ...value, auxLevel: null, b2Level: null });
+        const levelsOnly = !this.pollError && this.lastObserved !== null && structural(status) === structural(this.view.status);
         this.view = { ...this.view, status };
+        if (levelsOnly) {
+          this.lastObserved = Date.now();
+          this.refreshMeters();
+          return;
+        }
         this.observeSelection(status);
         this.pollError = null;
         this.lastObserved = Date.now();
@@ -53,9 +60,25 @@ export class RoutingWizard {
         else if (this.step === 3) this.step = 0;
         this.deps.changed();
       },
-      error => { this.pollError = normalizeError(error).message; this.deps.changed(); },
+      error => {
+        const message = normalizeError(error).message;
+        if (this.pollError === message) return;
+        this.pollError = message;
+        this.deps.changed();
+      },
       { set: (callback, delay) => window.setTimeout(callback, delay), clear: handle => window.clearTimeout(handle as number) },
     );
+  }
+
+  private refreshMeters(): void {
+    const update = (key: string, value: string) => {
+      document.querySelectorAll<HTMLElement>(`[data-routing-reading="${key}"]`).forEach(node => {
+        if (node.textContent !== value) node.textContent = value;
+      });
+    };
+    update('aux', levelDb(this.view?.status.auxLevel ?? null));
+    update('b2', levelDb(this.view?.status.b2Level ?? null));
+    if (this.lastObserved !== null) update('time', `Last checked ${new Date(this.lastObserved).toLocaleTimeString()}.`);
   }
 
   /** Called for both route changes and WebView visibility changes. */
@@ -162,10 +185,10 @@ export class RoutingWizard {
         body = `<section class="routing-step"><h4>3. Review and apply</h4>${route}<dl class="routing-details"><dt>Capture</dt><dd>${e(deviceLabel(this.captureId))}</dd><dt>Render</dt><dd>${e(deviceLabel(this.renderId))}</dd><dt>Target app microphone</dt><dd>${e(deviceLabel(this.b2Id))}</dd><dt>Listen on A1</dt><dd>${this.monitor ? e(this.plan?.a1Device ?? '') : 'Off'}</dd></dl><p>This preset sends only AUX to B2, disables other strips' B2 sends and Solo switches, sets AUX/B2 gains to 0 dB, and removes AUX sends to B1/A2/A3. Existing settings are saved for restoration.</p><details><summary>${changed.length} mixer parameters will change</summary><div class="routing-table-wrap"><table><thead><tr><th>Parameter</th><th>Before</th><th>After</th></tr></thead><tbody>${changed.map(c => `<tr><td>${e(c.parameter)}</td><td>${c.before}</td><td>${c.after}</td></tr>`).join('')}</tbody></table></div></details><div class="routing-actions">${action('back', 'Back', this.pending)}${action('apply', this.pending ? 'Applying…' : 'Apply connection', disable || !this.plan || !!issue || !!status?.backupPath, true)}</div></section>`;
       } else {
         const target = deviceLabel(this.b2Id) || 'Voicemeeter Out B2 / Voicemeeter AUX Output';
-        body = `<section class="routing-step"><h4>4. Use your virtual microphone</h4>${route}<p class="${status?.routeReady && !connectionIssue && !this.pollError ? 'routing-success' : 'routing-hint'}">${e(status?.message ?? 'Refresh the connection status.')}</p>${connectionIssue ? `<p class="routing-hint">${e(connectionIssue)}</p>` : ''}<p>In Discord, your game or recording app, select <strong>${e(target)}</strong> as the microphone. Start a stream in vocal-fast and speak. Levels update while this guide is visible.</p><div class="routing-levels"><span>AUX input <strong>${levelDb(this.pollError ? null : status?.auxLevel ?? null)}</strong></span><span>B2 output <strong>${levelDb(this.pollError ? null : status?.b2Level ?? null)}</strong></span></div><p class="field-hint">Silence before starting a stream is expected. Check the target app's input meter to confirm its microphone selection.</p>${this.diagnostics(status)}${status?.backupPath ? `<p class="routing-backup">Restoration record: <span>${e(status.backupPath)}</span></p>` : ''}<div class="routing-actions">${action('studio', 'Open Studio')}${action('detect', 'Refresh devices and route', this.pending || !native)}${action('start', status?.running ? 'Open Banana' : 'Start Banana', disable || !status?.installed || !!status?.edition && status.edition !== 2)}${action('sound', 'Windows Sound', !native)}${action('restore', this.pending ? 'Restoring…' : 'Restore previous connection', disable || !status?.backupPath || !status.running || status.edition !== 2 || !!this.pollError)}</div></section>`;
+        body = `<section class="routing-step"><h4>4. Use your virtual microphone</h4>${route}<p class="${status?.routeReady && !connectionIssue && !this.pollError ? 'routing-success' : 'routing-hint'}">${e(status?.message ?? 'Refresh the connection status.')}</p>${connectionIssue ? `<p class="routing-hint">${e(connectionIssue)}</p>` : ''}<p>In Discord, your game or recording app, select <strong>${e(target)}</strong> as the microphone. Start a stream in vocal-fast and speak. Levels update while this guide is visible.</p><div class="routing-levels"><span>AUX input <strong data-routing-reading="aux">${levelDb(this.pollError ? null : status?.auxLevel ?? null)}</strong></span><span>B2 output <strong data-routing-reading="b2">${levelDb(this.pollError ? null : status?.b2Level ?? null)}</strong></span></div><p class="field-hint">Silence before starting a stream is expected. Check the target app's input meter to confirm its microphone selection.</p>${this.diagnostics(status)}${status?.backupPath ? `<p class="routing-backup">Restoration record: <span>${e(status.backupPath)}</span></p>` : ''}<div class="routing-actions">${action('studio', 'Open Studio')}${action('detect', 'Refresh devices and route', this.pending || !native)}${action('start', status?.running ? 'Open Banana' : 'Start Banana', disable || !status?.installed || !!status?.edition && status.edition !== 2)}${action('sound', 'Windows Sound', !native)}${action('restore', this.pending ? 'Restoring…' : 'Restore previous connection', disable || !status?.backupPath || !status.running || status.edition !== 2 || !!this.pollError)}</div></section>`;
       }
     }
-    return `<section id="${e(prefix)}" class="routing-wizard" aria-label="Virtual microphone setup"><div class="routing-heading">${icon('speaker', 18)}<div><h3>Virtual microphone setup</h3><p>Connect your converted voice to games, calls and recording apps.</p></div>${action(this.opened ? 'close' : 'open', this.opened ? 'Close guide' : 'Set up', this.pending)}</div>${!native && this.opened ? '<p class="routing-hint">The configuration assistant needs the Windows desktop application.</p>' : ''}${locked && this.opened ? '<p class="routing-hint">Stop the stream and finish pending configuration changes before applying or restoring a connection.</p>' : ''}${this.error ? `<p class="routing-error" role="alert">${e(this.error)}</p>` : ''}${this.pollError && this.opened ? `<p class="routing-error" role="alert">Status refresh failed: ${e(this.pollError)}. Displayed settings were last checked successfully at the time below.</p>` : ''}${this.notice ? `<p class="routing-success" role="status">${e(this.notice)}</p>` : ''}${this.opened ? `<ol class="routing-steps" aria-label="Setup steps">${['Install', 'Devices', 'Review', 'Use'].map((s,i) => `<li ${i===this.step ? 'aria-current="step"' : ''}><span>${i+1}</span>${s}</li>`).join('')}</ol>${body}${observation ? `<p class="field-hint">${e(observation)}</p>` : ''}` : ''}</section>`;
+    return `<section id="${e(prefix)}" class="routing-wizard" aria-label="Virtual microphone setup"><div class="routing-heading">${icon('speaker', 18)}<div><h3>Virtual microphone setup</h3><p>Connect your converted voice to games, calls and recording apps.</p></div>${action(this.opened ? 'close' : 'open', this.opened ? 'Close guide' : 'Set up', this.pending)}</div>${!native && this.opened ? '<p class="routing-hint">The configuration assistant needs the Windows desktop application.</p>' : ''}${locked && this.opened ? '<p class="routing-hint">Stop the stream and finish pending configuration changes before applying or restoring a connection.</p>' : ''}${this.error ? `<p class="routing-error" role="alert">${e(this.error)}</p>` : ''}${this.pollError && this.opened ? `<p class="routing-error" role="alert">Status refresh failed: ${e(this.pollError)}. Displayed settings were last checked successfully at the time below.</p>` : ''}${this.notice ? `<p class="routing-success" role="status">${e(this.notice)}</p>` : ''}${this.opened ? `<ol class="routing-steps" aria-label="Setup steps">${['Install', 'Devices', 'Review', 'Use'].map((s,i) => `<li ${i===this.step ? 'aria-current="step"' : ''}><span>${i+1}</span>${s}</li>`).join('')}</ol>${body}${observation ? `<p class="field-hint" data-routing-reading="time">${e(observation)}</p>` : ''}` : ''}</section>`;
   }
 
   wire(locked: boolean): void {

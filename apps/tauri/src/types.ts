@@ -323,6 +323,7 @@ export interface ModelDependencyStatus {
 
 export type PreparationPhase = 'idle' | 'inspecting' | 'extracting' | 'loadingWeights' | 'checkingCache' | 'building' | 'publishing' | 'loadingEngine' | 'ready' | 'failed';
 export interface PreparationStatus {
+  clockStartedAt?: number;
   operationId: number;
   revision: number;
   kind: 'loadModel' | 'prepareTensorRt' | 'updateConfig' | null;

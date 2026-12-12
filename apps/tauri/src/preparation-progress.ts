@@ -57,23 +57,20 @@ export function observePreparation(status: PreparationStatus | undefined): void 
   else stopClockTimer();
 }
 
-function elapsed(status: PreparationStatus): number {
-  return status.elapsedMs + (preparationActive(status) && observed?.id === status.operationId ? Math.max(0, performance.now() - observed.at) : 0);
-}
-
 export function renderPreparationProgress(status: PreparationStatus | null | undefined, prefix = ''): string {
   if (!status || status.phase === 'idle') return '';
   const active = preparationActive(status);
+  if (active && status.clockStartedAt === undefined && observed?.id !== status.operationId) observePreparation(status);
   if (active) ensureClockTimer();
   const counted = active && status.totalSteps;
   const percent = counted ? Math.min(100, Math.max(0, status.completedSteps / counted * 100)) : 0;
   // Keep terminal/idle markup completely deterministic so patchView() can skip
   // identical snapshots without churning the DOM or re-wiring handlers.
   const clockAttrs = active
-    ? `data-elapsed="${status.elapsedMs}" data-clock-start="${observed?.id === status.operationId ? observed.at : performance.now()}" data-clock-active="true"`
+    ? `data-elapsed="${status.elapsedMs}" data-clock-start="${status.clockStartedAt ?? observed?.at ?? 0}" data-clock-active="true"`
     : `data-elapsed="${status.elapsedMs}" data-clock-active="false"`;
   return `<section class="preparation-progress ${active ? 'is-active' : status.phase === 'failed' ? 'has-error' : 'is-ready'}" data-preparation-phase="${status.phase}" aria-label="Model preparation" aria-busy="${active}">
-    <div class="preparation-heading"><span class="preparation-mark">${active ? '<span class="button-spinner" aria-hidden="true"></span>' : icon(status.phase === 'failed' ? 'alert' : 'check', 16)}</span><div><strong id="${prefix}preparation-title">${PHASE_NAMES[status.phase]}</strong>${status.cacheHit ? '<span class="preparation-cache">Cache hit</span>' : ''}<p role="status" aria-live="polite" aria-atomic="true">${escapeHtml(status.message)}</p></div><span class="preparation-time" data-progress-elapsed ${clockAttrs} aria-label="Elapsed time">${(elapsed(status) / 1000).toFixed(1)} s</span></div>
+    <div class="preparation-heading"><span class="preparation-mark">${active ? '<span class="button-spinner" aria-hidden="true"></span>' : icon(status.phase === 'failed' ? 'alert' : 'check', 16)}</span><div><strong id="${prefix}preparation-title">${PHASE_NAMES[status.phase]}</strong>${status.cacheHit ? '<span class="preparation-cache">Cache hit</span>' : ''}<p role="status" aria-live="polite" aria-atomic="true">${escapeHtml(status.message)}</p></div><span class="preparation-time" data-progress-elapsed ${clockAttrs} aria-label="Elapsed time">${(status.elapsedMs / 1000).toFixed(1)} s</span></div>
     ${active ? `<div class="preparation-track ${counted ? 'is-counted' : 'is-indeterminate'}" role="progressbar" aria-labelledby="${prefix}preparation-title" aria-valuemin="0" aria-valuemax="${counted ? status.totalSteps : 100}" ${counted ? `aria-valuenow="${status.completedSteps}" aria-valuetext="${status.completedSteps} of ${status.totalSteps} plans complete"` : 'aria-valuetext="Working"'}><span style="${counted ? `width:${percent}%` : ''}"></span></div><div class="preparation-footnote"><span>${counted ? `${status.completedSteps} / ${status.totalSteps} plans complete` : status.phase === 'loadingEngine' ? 'Creating execution contexts and preparing device memory' : status.phase === 'checkingCache' && status.cacheHit ? 'Cached plans found · compilation skipped' : 'Working · this window remains responsive'}</span><span>${status.phase === 'building' ? 'First builds may take several minutes' : 'Audio starts after preparation'}</span></div>` : ''}
   </section>`;
 }

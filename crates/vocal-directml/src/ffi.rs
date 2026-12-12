@@ -54,6 +54,11 @@ unsafe extern "C" {
         out: *mut *mut c_void,
         error: *mut *mut c_char,
     ) -> i32;
+    pub fn vdml_device_fork(
+        source: *const c_void,
+        out: *mut *mut c_void,
+        error: *mut *mut c_char,
+    ) -> i32;
     pub fn vdml_device_free(device: *mut c_void);
     pub fn vdml_device_name(device: *mut c_void) -> *const c_char;
     pub fn vdml_device_status(device: *mut c_void, error: *mut *mut c_char) -> i32;

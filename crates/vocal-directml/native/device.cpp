@@ -148,6 +148,35 @@ extern "C" void vdml_adapters_free(Adapters *adapters) noexcept {
   delete adapters;
 }
 
+// Device interfaces can be shared, but each pipeline must own the command
+// recorder, fence value, wait handle and queue that its submissions mutate.
+static void initialize_queue(vdml::Device *d) {
+  D3D12_COMMAND_QUEUE_DESC q{};
+  q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  vdml::check(d->d3d->CreateCommandQueue(&q, IID_PPV_ARGS(&d->queue)),
+              "create DirectML queue");
+  vdml::check(
+      d->d3d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&d->fence)),
+      "create fence");
+  d->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  vdml::require(d->event, "create fence event");
+  vdml::check(d->dml->CreateCommandRecorder(IID_PPV_ARGS(&d->recorder)),
+              "create DirectML command recorder");
+}
+
+extern "C" int vdml_device_fork(vdml::Device const *source, vdml::Device **out,
+                                char **error) noexcept {
+  return vdml::guarded(error, [&] {
+    vdml::require(source && out, "missing DirectML device");
+    auto d = std::make_unique<vdml::Device>();
+    d->d3d = source->d3d;
+    d->dml = source->dml;
+    d->debug = source->debug;
+    d->adapter_name = source->adapter_name;
+    initialize_queue(d.get());
+    *out = d.release();
+  });
+}
 extern "C" int vdml_device_create(uint32_t adapter, char const *selected_id,
                                   uint32_t debug, vdml::Device **out,
                                   char **error) noexcept {
@@ -198,17 +227,7 @@ extern "C" int vdml_device_create(uint32_t adapter, char const *selected_id,
                                        : DML_CREATE_DEVICE_FLAG_NONE,
                                  DML_FEATURE_LEVEL_5_0, IID_PPV_ARGS(&d->dml)),
                 "create DirectML device");
-    D3D12_COMMAND_QUEUE_DESC q{};
-    q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    vdml::check(d->d3d->CreateCommandQueue(&q, IID_PPV_ARGS(&d->queue)),
-                "create DirectML queue");
-    vdml::check(
-        d->d3d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&d->fence)),
-        "create fence");
-    d->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    vdml::require(d->event, "create fence event");
-    vdml::check(d->dml->CreateCommandRecorder(IID_PPV_ARGS(&d->recorder)),
-                "create DirectML command recorder");
+    initialize_queue(d.get());
     *out = d.release();
   });
 }

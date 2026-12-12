@@ -35,8 +35,22 @@ pub(super) fn acquire(config: &DirectMlConfig) -> Result<DirectMlDevice, DirectM
             error,
         );
         if status.is_ok() {
-            tracing::debug!(adapter = %device.name, "reusing DirectML device");
-            return Ok(DirectMlDevice(device, config.execution.clone()));
+            drop(cache);
+            let (mut raw, mut error) = (std::ptr::null_mut(), std::ptr::null_mut());
+            // The Arc keeps the immutable adapter interfaces alive. A new queue
+            // lets compilation proceed without taking the live runner's lock.
+            super::check(
+                unsafe { crate::ffi::vdml_device_fork(device.raw, &mut raw, &mut error) },
+                error,
+            )?;
+            return Ok(DirectMlDevice(
+                std::sync::Arc::new(DeviceHandle {
+                    raw,
+                    lock: Mutex::new(()),
+                    name: device.name.clone(),
+                }),
+                config.execution.clone(),
+            ));
         }
         tracing::warn!(?status, "replacing removed DirectML device");
     }
@@ -51,11 +65,14 @@ mod tests {
 
     #[test]
     #[ignore = "requires a DirectML hardware adapter"]
-    fn reuse_shares_the_device_but_separates_debug_policy_and_uses_weak_ownership() {
+    fn reused_adapters_have_independent_command_resources_and_weak_ownership() {
         let config = DirectMlConfig::default();
         let first = acquire(&config).unwrap();
         let second = acquire(&config).unwrap();
-        assert!(std::sync::Arc::ptr_eq(&first.0, &second.0));
+        assert_eq!(first.adapter_name(), second.adapter_name());
+        let _busy = first.0.lock.lock().unwrap();
+        assert!(second.0.lock.try_lock().is_ok());
+        drop(_busy);
         let weak = std::sync::Arc::downgrade(&first.0);
         let debug = acquire(&DirectMlConfig {
             debug_layer: true,

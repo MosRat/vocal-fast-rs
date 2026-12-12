@@ -2,7 +2,7 @@
 
 ## Implementation
 
-TensorRT-RTX 1.6 has two compilation boundaries. A serialized plan does not
+TensorRT-RTX has two compilation boundaries. A serialized plan does not
 contain all device-specific runtime JIT kernels. The backend now persists
 `IRuntimeCache`, following NVIDIA's
 [runtime cache API](https://docs.nvidia.com/deeplearning/tensorrt-rtx/latest/inference-library/work-with-runtime-cache.html).

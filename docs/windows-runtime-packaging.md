@@ -37,7 +37,7 @@ features remain explicit.
 
 ## Native libraries
 
-Every distribution includes standalone oneDNN 3.10.2 with THREADPOOL runtime and no GPU
+The default build uses oneDNN v3.14.2 with the THREADPOOL runtime and no GPU
 primitives. `setup-cpu.ps1` builds its SDK in `%LOCALAPPDATA%/vocal-fast/cpu-operators/onednn`.
 `-CpuRoot`, `VOCAL_CPU_ONEDNN_ROOT` or `ONEDNN_ROOT` selects another compatible SDK.
 CPU deployment copies `bin/dnnl.dll` and `share/doc/dnnl/{LICENSE,THIRD-PARTY-PROGRAMS}`.
@@ -61,17 +61,18 @@ SDK when necessary; `-DirectMlRoot` or `DIRECTML_ROOT` selects a supplied SDK.
 Debug deployment does not enable the native DML validation layer automatically;
 that remains controlled by `DirectMlConfig.debug_layer`.
 
-TensorRT-RTX packages are built from an authorized TensorRT-RTX archive and a
-CUDA installation. In GitHub Actions the archive is downloaded and verified in
-an Ubuntu container, then CUDA is installed on the hosted Windows runner. For
-local builds, the helper resolves
+The Windows package uses TensorRT-RTX 1.7.1.116 and CUDA 13.4.
+Run `& ./scripts/setup-tensorrt.ps1` in the build shell to fetch the pinned SDK.
+The [native SDK review](native-sdk-review.md) covers compatibility and timing.
+GitHub Actions downloads and verifies the archive in an Ubuntu container,
+then installs CUDA on the hosted Windows runner. For local builds, the helper resolves
 `TENSORRT_RTX_ROOT`/`TRT_RTX_ROOT`/`TENSORRT_ROOT`/`TRT_ROOT` and `CUDA_PATH`
 before copying the runtime DLLs. It also requires and stages the vendor notice
 files so the installer carries the applicable terms:
 
 | SDK | Runtime files | Notice destination |
 | --- | --- | --- |
-| TensorRT-RTX | `tensorrt_rtx_1_6.dll`, `tensorrt_onnxparser_rtx_1_6.dll` | `licenses/tensorrt-rtx/` |
+| TensorRT-RTX | `tensorrt_rtx_1_7.dll`, `tensorrt_onnxparser_rtx_1_7.dll` | `licenses/tensorrt-rtx/` |
 | CUDA | `cudart64_*.dll`, `cufft64_*.dll` | `licenses/cuda/` |
 
 TensorRT-RTX notices are `doc/Acknowledgements.txt` and `doc/README.txt`;

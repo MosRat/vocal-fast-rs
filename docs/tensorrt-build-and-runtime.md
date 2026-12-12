@@ -7,15 +7,20 @@ independent of the machine-wide `PATH`.
 
 ## Default build
 
+Install CUDA 13.4. In PowerShell 7, the setup script verifies the pinned
+TensorRT-RTX 1.7.1.116 archive and sets `TENSORRT_RTX_ROOT` for this shell.
+Use `-Archive <path>` with the same Windows x64 ZIP for an offline installation.
+
 ```powershell
+& ./scripts/setup-tensorrt.ps1
 rtk cargo build -p vocal-fast --features tensorrt-rtx
 ```
 
 The default deployment directory is the profile directory discovered from
 `OUT_DIR`, normally `target\debug` or `target\release`. The script copies:
 
-- `tensorrt_rtx_1_6.dll`
-- `tensorrt_onnxparser_rtx_1_6.dll`
+- `tensorrt_rtx_1_7.dll`
+- `tensorrt_onnxparser_rtx_1_7.dll`
 - matching x64 `cudart` and `cuFFT` DLLs
 
 The native VFRM graph directly uses the CUDA runtime and the cuFFT RMVPE
@@ -29,9 +34,15 @@ are CUDA toolkit tooling libraries and are deliberately not copied. The same
 applies to cuBLAS/cuBLASLt, NVRTC, and NVRTC-builtins; they are not direct
 runtime dependencies of the packaged native path.
 
-Copies are idempotent and are skipped when the destination file has the same
-size. The source roots are resolved from `TENSORRT_RTX_ROOT`/`TRT_ROOT` and
-`CUDA_PATH`, with the installed TensorRT-RTX/CUDA 13.4 paths as defaults.
+Cargo skips byte-identical DLLs. It compares equal-size files in 256 KiB
+chunks and replaces changed files with a same-directory rename.
+
+For local builds, Cargo also supports the 1.6 ABI. Set `TENSORRT_RTX_ROOT`
+and `CUDA_PATH` to select installed SDKs. The build reads `NvInferVersion.h`
+to select both import libraries, the deployed DLLs, and the runtime cache
+fingerprint. Windows installers require the exact SDK in
+[the native SDK manifest](../scripts/native-sdks.json). After switching SDKs,
+allow the first load to generate a new plan and runtime cache.
 
 ## Deployment controls
 

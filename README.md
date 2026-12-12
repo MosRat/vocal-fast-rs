@@ -102,21 +102,24 @@ bundling, retrieval indexes, and the runtime. See
 
 ### DirectML
 
-DirectML is Windows-only and uses the system DirectX 12 runtime. Build the CLI
-or Tauri app with the `directml` feature where needed:
+DirectML uses the Windows DirectX 12 runtime. Prepare the pinned Microsoft
+package and DirectMLX header before enabling the `directml` feature.
 
 ```powershell
+& ./scripts/setup-directml.ps1
 cargo check -p vocal-fast --features directml
 ```
 
 ### TensorRT-RTX
 
-TensorRT-RTX is intentionally kept behind an optional feature because its SDK
-and CUDA toolchain are not redistributable with this repository. Set
-`TENSORRT_RTX_ROOT` (or `TRT_RTX_ROOT`) and `CUDA_PATH` before building:
+The Windows build uses TensorRT-RTX 1.7.1.116 and CUDA 13.4. Install the
+CUDA toolkit, then run these commands in the same PowerShell 7 session.
+The setup script verifies the pinned NVIDIA archive and sets `TENSORRT_RTX_ROOT`
+for this shell. See the [SDK review](docs/native-sdk-review.md) for benchmarks
+and [runtime deployment](docs/tensorrt-build-and-runtime.md) for local SDK overrides.
 
 ```powershell
-$env:TENSORRT_RTX_ROOT = 'C:\Program Files\NVIDIA Corporation\TensorRT-RTX\1.6.1.120'
+& ./scripts/setup-tensorrt.ps1
 $env:CUDA_PATH = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4'
 cargo check -p vocal-fast --features tensorrt-rtx
 ```

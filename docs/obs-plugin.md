@@ -86,7 +86,7 @@ vocal-fast obs uninstall
 | --- | --- |
 | Status banner says `Runtime unavailable` | `vocal_fast_core.dll` was moved or uninstalled. Re-run **Install to OBS Studio** (or `vocal-fast obs install`) to refresh `runtime-pointer.json`. |
 | Install reports `OBS Studio is currently locking vocal-fast-obs.dll` | OBS has the plugin DLL loaded. Vocal Fast never force-kills OBS; close OBS Studio and retry installation. |
-| Status banner warns about a `DirectML/TensorRT DLL conflict` | Another OBS plugin loaded a different copy of `DirectML.dll` or `tensorrt_rtx_1_6.dll` earlier during OBS startup. Check OBS's log (`Help → Log Files`) for the exact loaded module path; if you experience instability, switch the backend to `CPU` or temporarily disable the conflicting plugin. |
+| Status banner warns about a `DirectML/TensorRT DLL conflict` | Another OBS plugin loaded a different copy of `DirectML.dll` or `tensorrt_rtx_1_7.dll` earlier during OBS startup. Check OBS's log (`Help → Log Files`) for the exact loaded module path. If you experience instability, switch the backend to `CPU` or temporarily disable the conflicting plugin. |
 | Plugin does not appear in Scoop / portable OBS | Portable OBS (`portable_mode.txt`) ignores `%ProgramData%\obs-studio\plugins`. Ensure the target selector points to your portable OBS folder (`<obs_root>\obs-plugins\64bit\vocal-fast-obs.dll`). |
 
 ---

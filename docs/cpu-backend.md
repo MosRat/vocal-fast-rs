@@ -25,9 +25,9 @@ HuBERT 第 9 层加训练投影或第 12 层。转换与三后端实测见
 [RVC v1 支持](rvc-v1-support.md)。基线计算精度为 FP32。VFRM 内的 FP16/BF16
 权重在建图时扩展为 FP32。扩展不会恢复在缓存生成时丢失的精度。
 
-执行层已迁移到独立 oneDNN 3.10.2 + RustFFT + 自有张量/SIMD 内核。
+执行层已迁移到独立 oneDNN 3.14.2 + RustFFT + 自有张量/SIMD 内核。
 oneDNN 使用 THREADPOOL、GPU NONE、INFERENCE 配置；运行时不再链接 Torch、
-c10、MKL、OpenMP 或 CUDA。Windows 的唯一算子 DLL 是约 17.34 MiB 的 `dnnl.dll`
+c10、MKL、OpenMP 或 CUDA。Windows 的唯一算子 DLL 是约 10.23 MiB 的 `dnnl.dll`
 （当前 SDK 包含实验用 INNER_PRODUCT）。
 可通过 `VOCAL_CPU_ONEDNN_ROOT` 或 `ONEDNN_ROOT` 选择兼容的 THREADPOOL SDK。
 独立 oneDNN / XNNPACK 的真实算子性能、数值和体积实验见
@@ -83,7 +83,8 @@ rtk cargo build -p vocal-fast --features cpu-graph
 rtk proxy target/debug/vocal-fast.exe model run-pipeline cpu target/default-complete-with-index.vfrm target/test-assets/mandarin-rvc/chinese-input-offline-augmented.wav target/compare/cpu.wav
 ```
 
-准备脚本编译固定 oneDNN 3.10.2 SDK 到 `%LOCALAPPDATA%/vocal-fast/cpu-operators/onednn`，
+准备脚本编译固定 oneDNN 3.14.2 SDK 到 `%LOCALAPPDATA%/vocal-fast/cpu-operators/onednn`。
+上游 v3.14.2 的版本信息仍显示 3.14.1，构建脚本通过提交哈希校验实际版本。
 构建自动部署 `dnnl.dll`；Windows 打包包含许可证。RustFFT 静态链接。
 Python/CUDA 环境只用于参考验证和旧算子库实验。
 

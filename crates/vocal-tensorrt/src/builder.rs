@@ -553,10 +553,8 @@ impl NativeTensorRtBuilder {
     fn require_onnx_sdk(&self) -> Result<(), NativeBuildError> {
         for path in [
             self.options.sdk_root.join("include/NvInfer.h"),
-            self.options.sdk_root.join("bin/tensorrt_rtx_1_6.dll"),
-            self.options
-                .sdk_root
-                .join("bin/tensorrt_onnxparser_rtx_1_6.dll"),
+            self.options.sdk_root.join("bin").join(crate::RUNTIME_DLL),
+            self.options.sdk_root.join("bin").join(crate::PARSER_DLL),
         ] {
             if !path.is_file() {
                 return Err(NativeBuildError::Missing(path));

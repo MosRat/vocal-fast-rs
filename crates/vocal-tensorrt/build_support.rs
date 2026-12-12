@@ -3,11 +3,26 @@
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{self, Read},
     path::{Path, PathBuf},
 };
 
-const TRT_DLLS: &[&str] = &["tensorrt_rtx_1_6.dll", "tensorrt_onnxparser_rtx_1_6.dll"];
+pub fn sdk_abi(header: &str) -> Option<&'static str> {
+    let number = |name| {
+        header.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()? == "#define" && fields.next()? == name {
+                fields.next()?.parse::<u32>().ok()
+            } else {
+                None
+            }
+        })
+    };
+    match (number("TRT_MAJOR_RTX")?, number("TRT_MINOR_RTX")?) {
+        (1, 7) => Some("1_7"),
+        (1, 6) => Some("1_6"),
+        _ => None,
+    }
+}
 
 // Keep this list to the CUDA libraries used directly by the native VFRM
 // runtime. TensorRT-RTX plans contain their compiled tactics and do not need
@@ -28,7 +43,7 @@ pub fn enabled() -> bool {
         .unwrap_or(true)
 }
 
-pub fn deploy(tensorrt_root: &Path, cuda_root: &Path, out_dir: &Path) {
+pub fn deploy(tensorrt_root: &Path, cuda_root: &Path, out_dir: &Path, dlls: &[String]) {
     let profile = profile_output_dir(out_dir);
     let destinations = match env::var_os("VOCAL_TRT_DLL_DIR") {
         Some(directory) => vec![PathBuf::from(directory)],
@@ -40,8 +55,8 @@ pub fn deploy(tensorrt_root: &Path, cuda_root: &Path, out_dir: &Path) {
     };
     let cuda_dirs = [cuda_root.join("bin/x64"), cuda_root.join("bin")];
     let mut libraries = BTreeMap::new();
-    for name in TRT_DLLS {
-        libraries.insert((*name).to_owned(), tensorrt_root.join("bin").join(name));
+    for name in dlls {
+        libraries.insert(name.clone(), tensorrt_root.join("bin").join(name));
     }
     for pattern in CUDA_DLL_PATTERNS {
         for directory in &cuda_dirs {
@@ -61,7 +76,7 @@ pub fn deploy(tensorrt_root: &Path, cuda_root: &Path, out_dir: &Path) {
     for source in libraries.values() {
         println!("cargo:rerun-if-changed={}", source.display());
         for directory in &destinations {
-            copy_runtime(source, directory).unwrap_or_else(|error| {
+            crate::runtime_dll::deploy(source, directory).unwrap_or_else(|error| {
                 panic!(
                     "failed to deploy {} to {}: {error}",
                     source.display(),
@@ -110,34 +125,4 @@ fn matching_dlls(directory: &Path, pattern: &str) -> Vec<PathBuf> {
         .collect();
     matches.sort();
     matches
-}
-
-fn copy_runtime(source: &Path, directory: &Path) -> io::Result<()> {
-    let target = directory.join(source.file_name().expect("runtime DLL file name"));
-    let mut input = fs::File::open(source)?;
-    if let Ok(mut existing) = fs::File::open(&target)
-        && input.metadata()?.len() == existing.metadata()?.len()
-    {
-        // An SDK update can replace a DLL with a different binary of the same size.
-        let mut left = vec![0u8; 256 * 1024];
-        let mut right = vec![0u8; left.len()];
-        loop {
-            let read = input.read(&mut left)?;
-            if read == 0 {
-                return Ok(());
-            }
-            existing.read_exact(&mut right[..read])?;
-            if left[..read] != right[..read] {
-                break;
-            }
-        }
-    }
-    // A same-directory rename publishes the entire file at once even if a
-    // parallel Cargo build reads it or a previous deployment was interrupted.
-    let temp = target.with_extension(format!("{}.tmp", std::process::id()));
-    let result = fs::copy(source, &temp).and_then(|_| fs::rename(&temp, &target));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
 }

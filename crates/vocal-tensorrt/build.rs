@@ -1,3 +1,6 @@
+#[path = "../build-support/runtime_dll.rs"]
+mod runtime_dll;
+
 mod build_support;
 
 use std::{env, fs, path::PathBuf, process::Command, time::UNIX_EPOCH};
@@ -9,7 +12,7 @@ fn fingerprint_part(state: &mut u64, bytes: &[u8]) {
     }
 }
 
-fn installed_sdk(directory: &str, marker: &str, variable: &str) -> PathBuf {
+fn installed_sdk(directory: &str, markers: &[&str], variable: &str) -> PathBuf {
     let directory =
         PathBuf::from(env::var_os("ProgramFiles").expect("ProgramFiles is unset")).join(directory);
     println!("cargo:rerun-if-changed={}", directory.display());
@@ -18,7 +21,7 @@ fn installed_sdk(directory: &str, marker: &str, variable: &str) -> PathBuf {
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.join(marker).is_file())
+        .filter(|path| markers.iter().any(|marker| path.join(marker).is_file()))
         .max_by_key(|path| {
             path.file_name()
                 .unwrap_or_default()
@@ -38,6 +41,7 @@ fn installed_sdk(directory: &str, marker: &str, variable: &str) -> PathBuf {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../build-support/runtime_dll.rs");
     println!("cargo:rerun-if-changed=build_support.rs");
     if env::var_os("CARGO_FEATURE_NATIVE").is_none() {
         return;
@@ -60,7 +64,7 @@ fn main() {
         .unwrap_or_else(|| {
             installed_sdk(
                 "NVIDIA Corporation/TensorRT-RTX",
-                "lib/tensorrt_rtx_1_6.lib",
+                &["lib/tensorrt_rtx_1_7.lib", "lib/tensorrt_rtx_1_6.lib"],
                 "TENSORRT_RTX_ROOT",
             )
         });
@@ -69,14 +73,35 @@ fn main() {
         .unwrap_or_else(|| {
             installed_sdk(
                 "NVIDIA GPU Computing Toolkit/CUDA",
-                "bin/nvcc.exe",
+                &["bin/nvcc.exe"],
                 "CUDA_PATH",
             )
         });
+    // Derive both imports, the deployed DLLs and the runtime probes from the
+    // headers being compiled. A stale DLL beside a newer SDK must not win.
+    let version_header = r.join("include/NvInferVersion.h");
+    let version = fs::read_to_string(&version_header)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", version_header.display()));
+    let abi = build_support::sdk_abi(&version).expect("expected TensorRT-RTX 1.7 or 1.6 headers");
+    let libraries = [
+        format!("tensorrt_rtx_{abi}"),
+        format!("tensorrt_onnxparser_rtx_{abi}"),
+    ];
+    let dlls = libraries.each_ref().map(|lib| format!("{lib}.dll"));
+    for (lib, dll) in libraries.iter().zip(&dlls) {
+        for input in [r.join(format!("lib/{lib}.lib")), r.join("bin").join(dll)] {
+            assert!(
+                input.is_file(),
+                "incomplete TensorRT-RTX SDK: missing {}",
+                input.display()
+            );
+            println!("cargo:rerun-if-changed={}", input.display());
+        }
+    }
+    println!("cargo:rustc-env=VOCAL_TRT_RUNTIME_DLL={}", dlls[0]);
+    println!("cargo:rustc-env=VOCAL_TRT_PARSER_DLL={}", dlls[1]);
     for input in [
         r.join("include"),
-        r.join("lib/tensorrt_rtx_1_6.lib"),
-        r.join("lib/tensorrt_onnxparser_rtx_1_6.lib"),
         c.join("include"),
         c.join("lib/x64/cudart.lib"),
         c.join("lib/x64/cufft.lib"),
@@ -116,9 +141,9 @@ fn main() {
         );
     }
     for file in [
-        r.join("include/NvInferVersion.h"),
-        r.join("bin/tensorrt_rtx_1_6.dll"),
-        r.join("bin/tensorrt_onnxparser_rtx_1_6.dll"),
+        version_header,
+        r.join("bin").join(&dlls[0]),
+        r.join("bin").join(&dlls[1]),
     ] {
         println!("cargo:rerun-if-changed={}", file.display());
         if file.extension().is_some_and(|ext| ext == "h") {
@@ -170,15 +195,16 @@ fn main() {
         "cargo:rustc-link-search=native={}",
         c.join("lib/x64").display()
     );
-    println!("cargo:rustc-link-lib=dylib=tensorrt_rtx_1_6");
-    println!("cargo:rustc-link-lib=dylib=tensorrt_onnxparser_rtx_1_6");
+    for lib in libraries {
+        println!("cargo:rustc-link-lib=dylib={lib}");
+    }
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-lib=dylib=cufft");
     println!("cargo:rerun-if-env-changed=VOCAL_TRT_COPY_DLLS");
     println!("cargo:rerun-if-env-changed=VOCAL_TRT_DLL_DIR");
     if target_os_is_windows() && build_support::enabled() {
         let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set"));
-        build_support::deploy(&r, &c, &out_dir);
+        build_support::deploy(&r, &c, &out_dir, &dlls);
     }
     cc::Build::new()
         .cpp(true)

@@ -49,6 +49,10 @@ pub use runtime::{
     PinnedHostBuffer, PinnedHostRing, Runtime,
 };
 
+/// DLL names exported by the SDK used to link this build.
+pub const RUNTIME_DLL: &str = env!("VOCAL_TRT_RUNTIME_DLL");
+pub const PARSER_DLL: &str = env!("VOCAL_TRT_PARSER_DLL");
+
 /// Identifies the statically linked native graph builder and SDK revision.
 pub const BUILDER_FINGERPRINT: &str = env!("VOCAL_TRT_BUILDER_FINGERPRINT");
 

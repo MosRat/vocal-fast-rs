@@ -38,18 +38,18 @@ __device__ inline bool frame_eligible_for_calibration(
 }
 
 // Calibration is rare. One block fills the contour, sorts in shared memory,
-// and scales a separate output. Locked callbacks skip interpolation and sort.
+// and scales a separate output. Locked callbacks skip compaction and sort.
 __global__ void match_pitch(float const* raw, float* scaled, float const* controls,
                             float* state, float* scratch, int frames, int minimum,
                             bool streaming, float const* waveform, int waveform_samples,
                             int sort_size) {
     extern __shared__ float sorted[];
-    __shared__ int estimate;
+    __shared__ int estimate, voiced;
     __shared__ float factor;
     if (threadIdx.x == 0) {
         estimate = controls[0] > 0.0f && (!streaming || state[0] == 0.0f);
         if (estimate) {
-            int first = -1, left = -1, voiced = 0;
+            voiced = 0;
             int const min_frame = streaming ? static_cast<int>(controls[3]) : 0;
             float* contour = sort_size ? sorted : scratch;
             for (int i = 0; i < frames; ++i) {
@@ -58,27 +58,18 @@ __global__ void match_pitch(float const* raw, float* scaled, float const* contro
                 if (streaming && !frame_eligible_for_calibration(waveform, waveform_samples, i)) {
                     continue;
                 }
-                ++voiced;
-                if (first < 0) {
-                    first = i;
-                    for (int j = 0; j <= i; ++j) contour[j] = raw[i];
-                } else {
-                    float const step = (raw[i] - raw[left]) / (i - left);
-                    for (int j = left; j < i; ++j) contour[j] = raw[left] + step * (j - left);
-                }
-                left = i;
+                contour[voiced++] = raw[i];
             }
             if (voiced < minimum) {
                 estimate = 0;
                 if (!streaming) { state[0] = 0; state[1] = 0; }
-            } else {
-                for (int i = left; i < frames; ++i) contour[i] = raw[left];
+
             }
         }
     }
     __syncthreads();
     if (estimate && sort_size) {
-        for (int i = frames + threadIdx.x; i < sort_size; i += blockDim.x) sorted[i] = INFINITY;
+        for (int i = voiced + threadIdx.x; i < sort_size; i += blockDim.x) sorted[i] = INFINITY;
         __syncthreads();
         for (int k = 2; k <= sort_size; k <<= 1) {
             for (int j = k >> 1; j > 0; j >>= 1) {
@@ -98,7 +89,7 @@ __global__ void match_pitch(float const* raw, float* scaled, float const* contro
             if (!sort_size) {
                 // Large custom offline profiles use an in-place selection,
                 // avoiding a hard frame limit or a new device allocation.
-                int lo = 0, hi = frames - 1, mid = frames / 2;
+                int lo = 0, hi = voiced - 1, mid = voiced / 2;
                 while (lo < hi) {
                     float pivot = contour[(lo + hi) / 2];
                     int a = lo, b = hi;
@@ -112,10 +103,10 @@ __global__ void match_pitch(float const* raw, float* scaled, float const* contro
                     else break;
                 }
             }
-            float median = contour[frames / 2];
-            if (frames % 2 == 0) {
+            float median = contour[voiced / 2];
+            if (voiced % 2 == 0) {
                 float lower = contour[0];
-                for (int i = 1; i < frames / 2; ++i) lower = fmaxf(lower, contour[i]);
+                for (int i = 1; i < voiced / 2; ++i) lower = fmaxf(lower, contour[i]);
                 median = (median + lower) * 0.5f;
             }
             state[1] = fminf(12.0f, fmaxf(-12.0f, nearbyintf(12.0f * log2f(controls[1] / median))));

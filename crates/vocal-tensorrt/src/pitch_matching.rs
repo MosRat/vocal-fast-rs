@@ -220,6 +220,35 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA GPU"]
+    fn masked_prefix_cannot_outvote_fifty_fresh_frames() {
+        let stream = CudaStream::new().unwrap();
+        let mut matcher = DevicePitchMatcher::new(281, &stream).unwrap();
+        let raw = CudaBuffer::new(281 * 4).unwrap();
+        let mut values = [220.; 281];
+        values[231] = 110.;
+        raw.upload_f32(&values).unwrap();
+        matcher
+            .set(
+                0.,
+                AutoPitchConfig {
+                    enabled: true,
+                    target_hz: 220.,
+                },
+                &stream,
+            )
+            .unwrap();
+        matcher.recalibrate(0, &stream).unwrap();
+        matcher
+            .advance_calibration_window(50 * 160, 281 * 160, 281, &stream)
+            .unwrap();
+        matcher.enqueue(&raw, 0, 281, true, &stream).unwrap();
+        stream.synchronize().unwrap();
+        let mut state = [0.; 2];
+        matcher.state.download_f32(&mut state).unwrap();
+        assert_eq!(state, [1., 0.]);
+    }
+    #[test]
+    #[ignore = "requires CUDA GPU"]
     fn graph_replay_tracks_controls_without_modifying_raw_or_repeating_shift() {
         let stream = CudaStream::new().unwrap();
         for n in [6, 7, 281, 282, 2201, 8193] {

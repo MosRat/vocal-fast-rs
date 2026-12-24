@@ -3,10 +3,13 @@
 //! All callbacks catch Rust panics before crossing `extern "C"`, and
 //! `filter_audio` performs zero heap allocations and takes zero locks.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
@@ -18,14 +21,19 @@ use crate::obs_ffi::{
     audio_output_get_channels, audio_output_get_sample_rate, module_text, obs_data_get_bool,
     obs_data_get_double, obs_data_get_int, obs_data_get_string, obs_data_set_default_bool,
     obs_data_set_default_double, obs_data_set_default_int, obs_data_set_default_string,
-    obs_get_audio, obs_log, obs_properties_add_bool, obs_properties_add_float_slider,
-    obs_properties_add_int, obs_properties_add_list, obs_properties_add_path,
-    obs_properties_add_text, obs_properties_create, obs_property_list_add_string,
-    obs_property_set_long_description, obs_register_source_s, read_cstr,
+    obs_get_audio, obs_log, obs_properties_add_bool, obs_properties_add_button2,
+    obs_properties_add_float_slider, obs_properties_add_int, obs_properties_add_list,
+    obs_properties_add_path, obs_properties_add_text, obs_properties_create, obs_properties_get,
+    obs_property_list_add_string, obs_property_set_description, obs_property_set_long_description,
+    obs_property_set_modified_callback2, obs_property_set_visible, obs_register_source_s,
+    obs_source_update_properties, read_cstr,
 };
 use crate::vf_abi::{VfConversionControls, VfProcessReport, VfSession, VfSessionStatus, VfStatus};
 
 const MODEL_CUSTOM_SENTINEL: &str = "__custom__";
+const DEFAULT_COMPUTE_MARGIN_MS: u32 = 30;
+const MIN_COMPUTE_MARGIN_MS: u32 = 5;
+const MAX_COMPUTE_MARGIN_MS: u32 = 100;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +94,8 @@ struct StatusJsonLite {
     processing_ms: f64,
     processing_load_percent: f64,
     #[serde(default)]
+    underflow_ms_per_second: f64,
+    #[serde(default)]
     last_error: Option<String>,
     #[serde(default)]
     dll_conflict_detected: bool,
@@ -99,22 +109,197 @@ struct SubmittedEngineConfig {
     backend: String,
     profile: String,
     speaker_id: i32,
+    compute_margin_ms: u32,
+}
+
+/// Wakes only while an asynchronous model load is in progress and notifies OBS
+/// once via `obs_source_update_properties` when loading settles, without ever
+/// polling on the audio thread or outliving `FilterInstance`.
+struct StatusWatcher {
+    state: Arc<(Mutex<WatcherState>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+struct WatcherState {
+    watching: bool,
+    seen_loading: bool,
+    prior_state: i32,
+    pending_since: Instant,
+    shutdown: bool,
+}
+
+impl StatusWatcher {
+    fn new(core: Arc<LoadedCore>, session: *mut VfSession, source: *mut c_void) -> Self {
+        let state = Arc::new((
+            Mutex::new(WatcherState {
+                watching: false,
+                seen_loading: false,
+                prior_state: crate::vf_abi::VfSessionState::Idle as i32,
+                pending_since: Instant::now(),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let session_addr = session as usize;
+        let source_addr = source as usize;
+        let handle = thread::Builder::new()
+            .name("vocal-obs-status-watch".into())
+            .spawn(move || {
+                let (lock, condvar) = &*worker_state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    while !guard.watching && !guard.shutdown {
+                        guard = condvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if guard.shutdown {
+                        break;
+                    }
+                    drop(guard);
+
+                    let mut status = VfSessionStatus::default();
+                    let session_ptr = session_addr as *mut VfSession;
+                    let rc = unsafe { (core.api.session_get_status)(session_ptr, &mut status) };
+                    let is_loading = rc == VfStatus::Ok
+                        && status.state == crate::vf_abi::VfSessionState::Loading as i32;
+
+                    guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.shutdown {
+                        break;
+                    }
+                    if is_loading {
+                        let first_loading = !guard.seen_loading;
+                        guard.seen_loading = true;
+                        if first_loading {
+                            drop(guard);
+                            unsafe {
+                                obs_source_update_properties(source_addr as *mut c_void);
+                            }
+                            guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.shutdown {
+                                break;
+                            }
+                        }
+                        let (next_guard, _) = condvar
+                            .wait_timeout(guard, Duration::from_millis(250))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                        continue;
+                    }
+                    let unchanged_before_loading =
+                        rc == VfStatus::Ok && status.state == guard.prior_state;
+                    if !guard.seen_loading
+                        && unchanged_before_loading
+                        && guard.pending_since.elapsed() < Duration::from_millis(250)
+                    {
+                        // Coordinator thread may not have transitioned into Loading yet.
+                        let (next_guard, _) = condvar
+                            .wait_timeout(guard, Duration::from_millis(25))
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = next_guard;
+                        continue;
+                    }
+                    guard.watching = false;
+                    guard.seen_loading = false;
+                    drop(guard);
+                    unsafe {
+                        obs_source_update_properties(source_addr as *mut c_void);
+                    }
+                    guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                }
+            })
+            .ok();
+        Self { state, handle }
+    }
+
+    fn notify_loading(&self, prior_state: i32) {
+        let (lock, condvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.shutdown {
+            guard.watching = true;
+            guard.seen_loading = false;
+            guard.prior_state = prior_state;
+            guard.pending_since = Instant::now();
+            condvar.notify_one();
+        }
+    }
+}
+
+impl Drop for StatusWatcher {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.state;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            guard.watching = false;
+            condvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct LiveSessionView {
+    core: Arc<LoadedCore>,
+    /// Protected by a mutex so `FilterInstance::drop` waits for any in-flight
+    /// status query from an OBS property callback before calling `session_destroy`.
+    session: Mutex<Option<usize>>,
+}
+
+static NEXT_CALLBACK_TOKEN: AtomicUsize = AtomicUsize::new(1);
+static LIVE_INSTANCES: OnceLock<Mutex<HashMap<usize, Arc<LiveSessionView>>>> = OnceLock::new();
+
+fn live_instances() -> &'static Mutex<HashMap<usize, Arc<LiveSessionView>>> {
+    LIVE_INSTANCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_live_view(token_ptr: *mut c_void) -> Option<Arc<LiveSessionView>> {
+    let token = token_ptr as usize;
+    if token == 0 {
+        return None;
+    }
+    live_instances()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&token)
+        .cloned()
 }
 
 struct FilterInstance {
-    // Field order: keep `core` alive until after `Drop` calls `session_destroy`
-    // (OBS may invoke `obs_module_unload` before destroying lingering sources
-    // during `obs_shutdown`).
+    // Field order: stop and join `status_watcher` BEFORE clearing `live_view`
+    // and destroying `session`, and keep `core` alive until after `Drop` calls
+    // `session_destroy`.
+    status_watcher: Option<StatusWatcher>,
+    callback_token: usize,
+    live_view: Option<Arc<LiveSessionView>>,
     core: Option<Arc<LoadedCore>>,
     session: *mut VfSession,
     sample_rate: u32,
     channels: u16,
     compensate_timestamp: AtomicBool,
-    last_engine_config: std::sync::Mutex<Option<SubmittedEngineConfig>>,
+    last_engine_config: Mutex<Option<SubmittedEngineConfig>>,
 }
 
 impl Drop for FilterInstance {
     fn drop(&mut self) {
+        // Detach the property callback token first so any subsequent callback
+        // arriving after `filter_destroy` safely observes a closed instance.
+        if self.callback_token != 0 {
+            live_instances()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.callback_token);
+        }
+        // Always stop and join the status watcher before destroying `session`
+        // or releasing `source`.
+        self.status_watcher.take();
+        // Wait for any in-flight property callback holding `live_view.session`
+        // and clear the handle before destroying the underlying `VfSession`.
+        if let Some(view) = self.live_view.take() {
+            let mut guard = view.session.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
         if let Some(core) = self.core.as_ref()
             && !self.session.is_null()
         {
@@ -160,6 +345,11 @@ unsafe extern "C" fn filter_get_defaults(settings: *mut c_void) {
             obs_data_set_default_string(settings, c"backend".as_ptr(), c"auto".as_ptr());
             obs_data_set_default_string(settings, c"profile".as_ptr(), c"realtime_44960".as_ptr());
             obs_data_set_default_int(settings, c"speaker_id".as_ptr(), 0);
+            obs_data_set_default_int(
+                settings,
+                c"compute_margin_ms".as_ptr(),
+                i64::from(DEFAULT_COMPUTE_MARGIN_MS),
+            );
             obs_data_set_default_bool(settings, c"bypass".as_ptr(), false);
             obs_data_set_default_double(settings, c"pitch_semitones".as_ptr(), 0.0);
             obs_data_set_default_bool(settings, c"auto_pitch_enabled".as_ptr(), true);
@@ -179,9 +369,17 @@ unsafe extern "C" fn filter_get_properties(data: *mut c_void) -> *mut c_void {
 
 unsafe fn build_properties(data: *mut c_void) -> *mut c_void {
     let props = unsafe { obs_properties_create() };
+    // Never pass raw `FilterInstance*` to OBS property callbacks because OBS
+    // may destroy the filter before destroying an open properties dialog.
+    // Pass an opaque registry token that safely resolves to `None` after teardown.
+    let callback_token_ptr = if data.is_null() {
+        ptr::null_mut()
+    } else {
+        unsafe { (&*(data.cast::<FilterInstance>())).callback_token as *mut c_void }
+    };
 
-    // Live status & A/V sync guidance banner.
-    let status_text = format_status_banner(data);
+    // Live status & A/V sync guidance banner + explicit refresh button.
+    let status_text = format_status_banner_for_token(callback_token_ptr);
     if let Ok(c_status) = CString::new(status_text) {
         unsafe {
             obs_properties_add_text(
@@ -191,6 +389,15 @@ unsafe fn build_properties(data: *mut c_void) -> *mut c_void {
                 OBS_TEXT_INFO,
             );
         }
+    }
+    unsafe {
+        obs_properties_add_button2(
+            props,
+            c"refresh_status".as_ptr(),
+            module_text(c"VocalFast.RefreshStatus", c"Refresh Status"),
+            Some(on_refresh_status_clicked),
+            callback_token_ptr,
+        );
     }
 
     // Voice model selector populated from the shared model library.
@@ -228,13 +435,23 @@ unsafe fn build_properties(data: *mut c_void) -> *mut c_void {
     }
 
     unsafe {
-        obs_properties_add_path(
+        obs_property_set_modified_callback2(
+            model_list,
+            Some(on_property_modified),
+            callback_token_ptr,
+        );
+        let custom_path_prop = obs_properties_add_path(
             props,
             c"custom_model_path".as_ptr(),
             module_text(c"VocalFast.CustomModelPath", c"Custom Model File"),
             OBS_PATH_FILE,
             c"Voice Models (*.vfr *.vfrm *.json);;All Files (*.*)".as_ptr(),
             c"".as_ptr(),
+        );
+        obs_property_set_modified_callback2(
+            custom_path_prop,
+            Some(on_property_modified),
+            callback_token_ptr,
         );
     }
 
@@ -292,6 +509,16 @@ unsafe fn build_properties(data: *mut c_void) -> *mut c_void {
         )
     };
     unsafe {
+        obs_property_set_modified_callback2(
+            backend_list,
+            Some(on_property_modified),
+            callback_token_ptr,
+        );
+        obs_property_set_modified_callback2(
+            profile_list,
+            Some(on_property_modified),
+            callback_token_ptr,
+        );
         obs_property_list_add_string(
             profile_list,
             module_text(c"VocalFast.ProfileRealtime", c"Realtime (44960)"),
@@ -308,6 +535,27 @@ unsafe fn build_properties(data: *mut c_void) -> *mut c_void {
             c"balanced".as_ptr(),
         );
 
+        let margin_prop = obs_properties_add_int(
+            props,
+            c"compute_margin_ms".as_ptr(),
+            module_text(c"VocalFast.ComputeMargin", c"Compute Buffer Margin (ms)"),
+            MIN_COMPUTE_MARGIN_MS as i32,
+            MAX_COMPUTE_MARGIN_MS as i32,
+            5,
+        );
+        obs_property_set_long_description(
+            margin_prop,
+            module_text(
+                c"VocalFast.ComputeMarginTip",
+                c"Extra output buffer headroom to absorb GPU contention (e.g. NVENC encoding). Increase if Status reports underflow; lower slightly to reduce latency.",
+            ),
+        );
+        obs_property_set_modified_callback2(
+            margin_prop,
+            Some(on_property_modified),
+            callback_token_ptr,
+        );
+
         obs_properties_add_int(
             props,
             c"speaker_id".as_ptr(),
@@ -316,23 +564,40 @@ unsafe fn build_properties(data: *mut c_void) -> *mut c_void {
             100,
             1,
         );
-        obs_properties_add_bool(
+        let bypass_prop = obs_properties_add_bool(
             props,
             c"bypass".as_ptr(),
             module_text(c"VocalFast.Bypass", c"Bypass (Pass original audio)"),
         );
-        obs_properties_add_float_slider(
+        obs_property_set_modified_callback2(
+            bypass_prop,
+            Some(on_property_modified),
+            callback_token_ptr,
+        );
+        let pitch_prop = obs_properties_add_float_slider(
             props,
             c"pitch_semitones".as_ptr(),
-            module_text(c"VocalFast.Pitch", c"Pitch Shift (semitones)"),
+            module_text(c"VocalFast.Pitch", c"Additional Pitch Shift (semitones)"),
             -24.0,
             24.0,
             0.1,
         );
-        obs_properties_add_bool(
+        obs_property_set_long_description(
+            pitch_prop,
+            module_text(
+                c"VocalFast.PitchTip",
+                c"When Automatic Pitch Matching is enabled, this shift is added on top of the matched pitch (set to 0 to match Target Pitch directly). When disabled, shifts your voice directly in semitones.",
+            ),
+        );
+        let auto_pitch_prop = obs_properties_add_bool(
             props,
             c"auto_pitch_enabled".as_ptr(),
             module_text(c"VocalFast.AutoPitchEnabled", c"Automatic Pitch Matching"),
+        );
+        obs_property_set_modified_callback2(
+            auto_pitch_prop,
+            Some(on_property_modified),
+            callback_token_ptr,
         );
         obs_properties_add_float_slider(
             props,
@@ -387,7 +652,70 @@ unsafe fn build_properties(data: *mut c_void) -> *mut c_void {
     props
 }
 
-unsafe extern "C" fn filter_create(settings: *mut c_void, _source: *mut c_void) -> *mut c_void {
+unsafe fn update_status_banner_property(props: *mut c_void, token_ptr: *mut c_void) {
+    if props.is_null() {
+        return;
+    }
+    let status_prop = unsafe { obs_properties_get(props, c"status_info".as_ptr()) };
+    if status_prop.is_null() {
+        return;
+    }
+    let banner = format_status_banner_for_token(token_ptr);
+    if let Ok(c_banner) = CString::new(banner) {
+        unsafe {
+            obs_property_set_description(status_prop, c_banner.as_ptr());
+        }
+    }
+}
+
+unsafe extern "C" fn on_refresh_status_clicked(
+    props: *mut c_void,
+    _property: *mut c_void,
+    data: *mut c_void,
+) -> bool {
+    std::panic::catch_unwind(|| unsafe {
+        update_status_banner_property(props, data);
+        true
+    })
+    .unwrap_or(false)
+}
+
+unsafe extern "C" fn on_property_modified(
+    priv_data: *mut c_void,
+    props: *mut c_void,
+    _property: *mut c_void,
+    settings: *mut c_void,
+) -> bool {
+    std::panic::catch_unwind(|| unsafe {
+        if !props.is_null() && !settings.is_null() {
+            let model_choice = read_cstr(obs_data_get_string(settings, c"model_choice".as_ptr()));
+            let custom_prop = obs_properties_get(props, c"custom_model_path".as_ptr());
+            if !custom_prop.is_null() {
+                obs_property_set_visible(custom_prop, model_choice == MODEL_CUSTOM_SENTINEL);
+            }
+
+            let auto_pitch = obs_data_get_bool(settings, c"auto_pitch_enabled".as_ptr());
+            let target_prop = obs_properties_get(props, c"auto_pitch_target_hz".as_ptr());
+            if !target_prop.is_null() {
+                obs_property_set_visible(target_prop, auto_pitch);
+            }
+            let pitch_prop = obs_properties_get(props, c"pitch_semitones".as_ptr());
+            if !pitch_prop.is_null() {
+                let label = if auto_pitch {
+                    module_text(c"VocalFast.Pitch", c"Additional Pitch Shift (semitones)")
+                } else {
+                    module_text(c"VocalFast.PitchDirect", c"Pitch Shift (semitones)")
+                };
+                obs_property_set_description(pitch_prop, label);
+            }
+        }
+        update_status_banner_property(props, priv_data);
+        true
+    })
+    .unwrap_or(false)
+}
+
+unsafe extern "C" fn filter_create(settings: *mut c_void, source: *mut c_void) -> *mut c_void {
     std::panic::catch_unwind(|| unsafe {
         let audio = obs_get_audio();
         let sample_rate = if audio.is_null() {
@@ -424,13 +752,42 @@ unsafe extern "C" fn filter_create(settings: *mut c_void, _source: *mut c_void) 
             Err(_) => (None, ptr::null_mut()),
         };
 
+        let (callback_token, live_view) = match (core.as_ref(), session.is_null()) {
+            (Some(loaded), false) => {
+                let mut token = NEXT_CALLBACK_TOKEN.fetch_add(1, Ordering::Relaxed);
+                if token == 0 {
+                    token = NEXT_CALLBACK_TOKEN.fetch_add(1, Ordering::Relaxed);
+                }
+                let view = Arc::new(LiveSessionView {
+                    core: Arc::clone(loaded),
+                    session: Mutex::new(Some(session as usize)),
+                });
+                live_instances()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(token, Arc::clone(&view));
+                (token, Some(view))
+            }
+            _ => (0, None),
+        };
+
+        let status_watcher = match (core.as_ref(), session.is_null(), source.is_null()) {
+            (Some(loaded), false, false) => {
+                Some(StatusWatcher::new(Arc::clone(loaded), session, source))
+            }
+            _ => None,
+        };
+
         let instance = Box::new(FilterInstance {
+            status_watcher,
+            callback_token,
+            live_view,
             core,
             session,
             sample_rate,
             channels,
             compensate_timestamp: AtomicBool::new(false),
-            last_engine_config: std::sync::Mutex::new(None),
+            last_engine_config: Mutex::new(None),
         });
         // Apply settings BEFORE `Box::into_raw` so any panic drops `instance`
         // (destroying its session and releasing `Arc<LoadedCore>`).
@@ -491,6 +848,12 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
     let backend = unsafe { read_cstr(obs_data_get_string(settings, c"backend".as_ptr())) };
     let profile = unsafe { read_cstr(obs_data_get_string(settings, c"profile".as_ptr())) };
     let speaker_id = unsafe { obs_data_get_int(settings, c"speaker_id".as_ptr()) } as i32;
+    let raw_margin = unsafe { obs_data_get_int(settings, c"compute_margin_ms".as_ptr()) };
+    let compute_margin_ms = if raw_margin <= 0 {
+        DEFAULT_COMPUTE_MARGIN_MS
+    } else {
+        (raw_margin as u32).clamp(MIN_COMPUTE_MARGIN_MS, MAX_COMPUTE_MARGIN_MS)
+    };
     let bypass = unsafe { obs_data_get_bool(settings, c"bypass".as_ptr()) };
 
     let pitch_semitones =
@@ -551,6 +914,7 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
             profile.clone()
         },
         speaker_id,
+        compute_margin_ms,
     };
     // Query current status before checking the config cache so a session in
     // Error state can retry the same configuration when the user updates settings.
@@ -574,7 +938,7 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
             "speakerId": engine_key.speaker_id,
             "sampleRate": instance.sample_rate,
             "channels": instance.channels,
-            "computeMarginMs": 10,
+            "computeMarginMs": engine_key.compute_margin_ms,
             "bypass": bypass,
         });
         if let Ok(c_json) = CString::new(payload.to_string()) {
@@ -585,6 +949,9 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 *last = Some(engine_key);
+                if let Some(watcher) = instance.status_watcher.as_ref() {
+                    watcher.notify_loading(pre_status.state);
+                }
             }
         }
     }
@@ -649,27 +1016,26 @@ unsafe extern "C" fn filter_audio(
     .unwrap_or(audio)
 }
 
-fn format_status_banner(data: *mut c_void) -> String {
-    if data.is_null() {
+fn format_status_banner_for_token(token_ptr: *mut c_void) -> String {
+    if token_ptr.is_null() {
         return with_core(|res| match res {
             Ok(_) => "Ready: select a voice model to begin.".to_owned(),
             Err(err) => format!("Runtime unavailable: {err}"),
         });
     }
-    let instance = unsafe { &*(data.cast::<FilterInstance>()) };
-    let Some(core) = instance.core.as_ref() else {
-        return with_core(|res| match res {
-            Ok(_) => "Session not initialized.".to_owned(),
-            Err(err) => format!("Runtime unavailable: {err}"),
-        });
+    let Some(view) = lookup_live_view(token_ptr) else {
+        return "Session closed.".to_owned();
     };
-    let api = core.api;
-    if instance.session.is_null() {
-        return "Session not initialized.".to_owned();
-    }
+    let guard = view.session.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(session_addr) = *guard else {
+        return "Session closed.".to_owned();
+    };
+    let api = view.core.api;
+    let session_ptr = session_addr as *mut VfSession;
 
     let mut json_ptr: *mut c_char = ptr::null_mut();
-    let rc = unsafe { (api.session_get_status_json)(instance.session, &mut json_ptr) };
+    let rc = unsafe { (api.session_get_status_json)(session_ptr, &mut json_ptr) };
+    drop(guard);
     if rc != VfStatus::Ok || json_ptr.is_null() {
         return "Status unavailable.".to_owned();
     }
@@ -689,6 +1055,14 @@ fn format_status_banner(data: *mut c_void) -> String {
                 "Running · Latency ~{lat} ms · Compute {:.1} ms ({:.0}% load)",
                 parsed.processing_ms, parsed.processing_load_percent
             ));
+            if parsed.underflow_ms_per_second >= 0.5 {
+                lines.push(format!(
+                    "Underflow {:.1} ms/s (increase Compute Buffer Margin or lower GPU load)",
+                    parsed.underflow_ms_per_second
+                ));
+            } else {
+                lines.push("Underflow 0 ms/s".to_owned());
+            }
             lines.push(format!(
                 "A/V sync tip: add +{lat} ms Render Delay on webcam, or -{lat} ms Sync Offset on this mic."
             ));

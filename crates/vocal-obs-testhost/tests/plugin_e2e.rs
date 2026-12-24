@@ -123,6 +123,20 @@ fn obs_plugin_loads_external_core_and_streams_planar_audio_end_to_end() {
         > = obs_lib.get(b"stub_obs_settings_set_bool\0").unwrap();
         let properties_count: libloading::Symbol<'_, unsafe extern "C" fn(*mut c_void) -> usize> =
             obs_lib.get(b"stub_obs_properties_count\0").unwrap();
+        let prop_desc: libloading::Symbol<
+            '_,
+            unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_char,
+        > = obs_lib.get(b"stub_obs_property_description\0").unwrap();
+        let trigger_button: libloading::Symbol<
+            '_,
+            unsafe extern "C" fn(*mut c_void, *const c_char) -> bool,
+        > = obs_lib.get(b"stub_obs_trigger_button\0").unwrap();
+        let trigger_modified: libloading::Symbol<
+            '_,
+            unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> bool,
+        > = obs_lib.get(b"stub_obs_trigger_modified\0").unwrap();
+        let source_updates: libloading::Symbol<'_, extern "C" fn() -> usize> =
+            obs_lib.get(b"stub_obs_source_update_count\0").unwrap();
         let properties_destroy: libloading::Symbol<'_, unsafe extern "C" fn(*mut c_void)> =
             obs_lib.get(b"stub_obs_properties_destroy\0").unwrap();
 
@@ -161,12 +175,33 @@ fn obs_plugin_loads_external_core_and_streams_planar_audio_end_to_end() {
         (info.get_defaults.unwrap())(settings);
         settings_set_string(settings, c"backend".as_ptr(), c"passthrough".as_ptr());
 
-        let filter = (info.create.unwrap())(settings, ptr::null_mut());
+        let dummy_source = 0x5678usize as *mut c_void;
+        let filter = (info.create.unwrap())(settings, dummy_source);
         assert!(!filter.is_null());
 
-        // Inspect OBS properties UI creation.
+        // Inspect OBS properties UI creation (including refresh button and compute margin).
         let props = (info.get_properties.unwrap())(filter);
-        assert!(properties_count(props) >= 12);
+        assert!(properties_count(props) >= 14);
+        assert!(trigger_modified(
+            props,
+            c"auto_pitch_enabled".as_ptr(),
+            settings
+        ));
+        let pitch_label = CStr::from_ptr(prop_desc(props, c"pitch_semitones".as_ptr()))
+            .to_str()
+            .unwrap();
+        assert!(pitch_label.contains("Additional Pitch Shift"));
+        settings_set_bool(settings, c"auto_pitch_enabled".as_ptr(), false);
+        assert!(trigger_modified(
+            props,
+            c"auto_pitch_enabled".as_ptr(),
+            settings
+        ));
+        let direct_label = CStr::from_ptr(prop_desc(props, c"pitch_semitones".as_ptr()))
+            .to_str()
+            .unwrap();
+        assert_eq!(direct_label, "Pitch Shift (semitones)");
+        settings_set_bool(settings, c"auto_pitch_enabled".as_ptr(), true);
         properties_destroy(props);
 
         // Pump variable-size planar stereo frames until async coordinator brings
@@ -205,6 +240,29 @@ fn obs_plugin_loads_external_core_and_streams_planar_audio_end_to_end() {
             "expected vocal-fast-obs.dll to stream steady audio through vocal_fast_core.dll"
         );
 
+        // Status banner refreshes via button click and reports underflow telemetry,
+        // and the async load watcher notifies OBS once loading finishes.
+        let props_running = (info.get_properties.unwrap())(filter);
+        assert!(trigger_button(props_running, c"refresh_status".as_ptr()));
+        let status_desc = CStr::from_ptr(prop_desc(props_running, c"status_info".as_ptr()))
+            .to_str()
+            .unwrap();
+        assert!(
+            status_desc.contains("Running") && status_desc.contains("Underflow"),
+            "expected Running status with underflow telemetry, got: {status_desc}"
+        );
+        properties_destroy(props_running);
+        for _ in 0..40 {
+            if source_updates() >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            source_updates() >= 1,
+            "expected status watcher to notify OBS when async load completed"
+        );
+
         // Opt-in timestamp compensation shifts timestamp backward by nominal latency.
         settings_set_bool(settings, c"compensate_timestamp".as_ptr(), true);
         (info.update.unwrap())(filter, settings);
@@ -227,6 +285,32 @@ fn obs_plugin_loads_external_core_and_streams_planar_audio_end_to_end() {
         );
 
         (info.destroy.unwrap())(filter);
+
+        // Regression test: if an OBS properties dialog outlives `filter_destroy`,
+        // invoking its callbacks afterwards must not dereference freed memory.
+        let props_stale = (info.get_properties.unwrap())(ptr::null_mut());
+        assert!(trigger_button(props_stale, c"refresh_status".as_ptr()));
+        properties_destroy(props_stale);
+
+        // Also test creating a second filter, opening properties, destroying
+        // the filter FIRST, then firing both button and modified callbacks on
+        // the still-open properties handle.
+        let filter2 = (info.create.unwrap())(settings, dummy_source);
+        assert!(!filter2.is_null());
+        let props_outliving = (info.get_properties.unwrap())(filter2);
+        (info.destroy.unwrap())(filter2);
+        assert!(trigger_button(props_outliving, c"refresh_status".as_ptr()));
+        assert!(trigger_modified(
+            props_outliving,
+            c"auto_pitch_enabled".as_ptr(),
+            settings
+        ));
+        let closed_desc = CStr::from_ptr(prop_desc(props_outliving, c"status_info".as_ptr()))
+            .to_str()
+            .unwrap();
+        assert_eq!(closed_desc, "Session closed.");
+        properties_destroy(props_outliving);
+
         settings_destroy(settings);
         mod_unload();
 

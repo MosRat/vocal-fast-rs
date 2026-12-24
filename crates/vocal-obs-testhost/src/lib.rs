@@ -100,9 +100,26 @@ mod stub {
         default_bools: HashMap<String, bool>,
     }
 
+    type ObsPropertyModified2 = Option<
+        unsafe extern "C" fn(
+            priv_data: *mut c_void,
+            props: *mut c_void,
+            property: *mut c_void,
+            settings: *mut c_void,
+        ) -> bool,
+    >;
+    type ObsPropertyClicked = Option<
+        unsafe extern "C" fn(props: *mut c_void, property: *mut c_void, data: *mut c_void) -> bool,
+    >;
+
     #[derive(Default)]
     pub struct StubProperties {
         pub names: Vec<String>,
+        pub descriptions: HashMap<String, CString>,
+        pub visible: HashMap<String, bool>,
+        handles: HashMap<String, *mut StubPropertyHandle>,
+        modified_callbacks: HashMap<String, (ObsPropertyModified2, *mut c_void)>,
+        button_callbacks: HashMap<String, (ObsPropertyClicked, *mut c_void)>,
         pub list_items: HashMap<String, Vec<(String, String)>>,
     }
 
@@ -116,6 +133,7 @@ mod stub {
         logs: Vec<(i32, String)>,
         sample_rate: u32,
         channels: usize,
+        source_property_updates: usize,
     }
 
     static HOST_STATE: Mutex<StubHostState> = Mutex::new(StubHostState {
@@ -123,6 +141,7 @@ mod stub {
         logs: Vec::new(),
         sample_rate: 48_000,
         channels: 2,
+        source_property_updates: 0,
     });
 
     static DUMMY_AUDIO: u8 = 0;
@@ -145,6 +164,12 @@ mod stub {
         guard.logs.clear();
         guard.sample_rate = sample_rate;
         guard.channels = channels;
+        guard.source_property_updates = 0;
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn stub_obs_source_update_count() -> usize {
+        HOST_STATE.lock().unwrap().source_property_updates
     }
 
     #[unsafe(no_mangle)]
@@ -210,6 +235,19 @@ mod stub {
     }
 
     #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn stub_obs_settings_set_int(
+        settings: *mut c_void,
+        name: *const c_char,
+        val: i64,
+    ) {
+        if settings.is_null() || name.is_null() {
+            return;
+        }
+        let s = unsafe { &mut *settings.cast::<StubSettings>() };
+        s.ints.insert(read_key(name), val);
+    }
+
+    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn stub_obs_properties_count(props: *mut c_void) -> usize {
         if props.is_null() {
             return 0;
@@ -218,9 +256,77 @@ mod stub {
     }
 
     #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn stub_obs_property_description(
+        props: *mut c_void,
+        name: *const c_char,
+    ) -> *const c_char {
+        if props.is_null() || name.is_null() {
+            return c"".as_ptr();
+        }
+        let p = unsafe { &*props.cast::<StubProperties>() };
+        p.descriptions
+            .get(&read_key(name))
+            .map_or(c"".as_ptr(), |v| v.as_ptr())
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn stub_obs_trigger_button(
+        props: *mut c_void,
+        name: *const c_char,
+    ) -> bool {
+        if props.is_null() || name.is_null() {
+            return false;
+        }
+        let key = read_key(name);
+        let (cb, priv_data, prop_handle) = {
+            let p = unsafe { &*props.cast::<StubProperties>() };
+            let Some(&(cb, priv_data)) = p.button_callbacks.get(&key) else {
+                return false;
+            };
+            let handle = p
+                .handles
+                .get(&key)
+                .copied()
+                .map_or(ptr::null_mut(), |h| h.cast::<c_void>());
+            (cb, priv_data, handle)
+        };
+        cb.is_some_and(|f| unsafe { f(props, prop_handle, priv_data) })
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn stub_obs_trigger_modified(
+        props: *mut c_void,
+        name: *const c_char,
+        settings: *mut c_void,
+    ) -> bool {
+        if props.is_null() || name.is_null() {
+            return false;
+        }
+        let key = read_key(name);
+        let (cb, priv_data, prop_handle) = {
+            let p = unsafe { &*props.cast::<StubProperties>() };
+            let Some(&(cb, priv_data)) = p.modified_callbacks.get(&key) else {
+                return false;
+            };
+            let handle = p
+                .handles
+                .get(&key)
+                .copied()
+                .map_or(ptr::null_mut(), |h| h.cast::<c_void>());
+            (cb, priv_data, handle)
+        };
+        cb.is_some_and(|f| unsafe { f(priv_data, props, prop_handle, settings) })
+    }
+
+    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn stub_obs_properties_destroy(props: *mut c_void) {
         if !props.is_null() {
-            unsafe { drop(Box::from_raw(props.cast::<StubProperties>())) };
+            let boxed = unsafe { Box::from_raw(props.cast::<StubProperties>()) };
+            for handle in boxed.handles.into_values() {
+                if !handle.is_null() {
+                    unsafe { drop(Box::from_raw(handle)) };
+                }
+            }
         }
     }
 
@@ -264,29 +370,41 @@ mod stub {
         Box::into_raw(Box::new(StubProperties::default())).cast::<c_void>()
     }
 
-    fn add_prop(props: *mut c_void, name: *const c_char) -> *mut c_void {
+    fn add_prop(
+        props: *mut c_void,
+        name: *const c_char,
+        description: *const c_char,
+    ) -> *mut c_void {
         if props.is_null() {
             return ptr::null_mut();
         }
         let props_ref = unsafe { &mut *props.cast::<StubProperties>() };
         let key = read_key(name);
         props_ref.names.push(key.clone());
-        Box::into_raw(Box::new(StubPropertyHandle {
+        if !description.is_null() {
+            props_ref.descriptions.insert(
+                key.clone(),
+                unsafe { CStr::from_ptr(description) }.to_owned(),
+            );
+        }
+        props_ref.visible.insert(key.clone(), true);
+        let handle = Box::into_raw(Box::new(StubPropertyHandle {
             props: props.cast::<StubProperties>(),
-            name: key,
-        }))
-        .cast::<c_void>()
+            name: key.clone(),
+        }));
+        props_ref.handles.insert(key, handle);
+        handle.cast::<c_void>()
     }
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn obs_properties_add_list(
         props: *mut c_void,
         name: *const c_char,
-        _description: *const c_char,
+        description: *const c_char,
         _list_type: c_int,
         _format: c_int,
     ) -> *mut c_void {
-        add_prop(props, name)
+        add_prop(props, name, description)
     }
 
     #[unsafe(no_mangle)]
@@ -309,55 +427,115 @@ mod stub {
     pub unsafe extern "C" fn obs_properties_add_path(
         props: *mut c_void,
         name: *const c_char,
-        _description: *const c_char,
+        description: *const c_char,
         _path_type: c_int,
         _filter: *const c_char,
         _default_path: *const c_char,
     ) -> *mut c_void {
-        add_prop(props, name)
+        add_prop(props, name, description)
     }
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn obs_properties_add_float_slider(
         props: *mut c_void,
         name: *const c_char,
-        _description: *const c_char,
+        description: *const c_char,
         _min: f64,
         _max: f64,
         _step: f64,
     ) -> *mut c_void {
-        add_prop(props, name)
+        add_prop(props, name, description)
     }
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn obs_properties_add_int(
         props: *mut c_void,
         name: *const c_char,
-        _description: *const c_char,
+        description: *const c_char,
         _min: c_int,
         _max: c_int,
         _step: c_int,
     ) -> *mut c_void {
-        add_prop(props, name)
+        add_prop(props, name, description)
     }
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn obs_properties_add_bool(
         props: *mut c_void,
         name: *const c_char,
-        _description: *const c_char,
+        description: *const c_char,
     ) -> *mut c_void {
-        add_prop(props, name)
+        add_prop(props, name, description)
     }
 
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn obs_properties_add_text(
         props: *mut c_void,
         name: *const c_char,
-        _description: *const c_char,
+        description: *const c_char,
         _text_type: c_int,
     ) -> *mut c_void {
-        add_prop(props, name)
+        add_prop(props, name, description)
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn obs_properties_add_button2(
+        props: *mut c_void,
+        name: *const c_char,
+        text: *const c_char,
+        callback: ObsPropertyClicked,
+        priv_data: *mut c_void,
+    ) -> *mut c_void {
+        let handle = add_prop(props, name, text);
+        if !props.is_null() && !name.is_null() {
+            let props_ref = unsafe { &mut *props.cast::<StubProperties>() };
+            props_ref
+                .button_callbacks
+                .insert(read_key(name), (callback, priv_data));
+        }
+        handle
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn obs_properties_get(
+        props: *mut c_void,
+        property: *const c_char,
+    ) -> *mut c_void {
+        if props.is_null() || property.is_null() {
+            return ptr::null_mut();
+        }
+        let props_ref = unsafe { &*props.cast::<StubProperties>() };
+        props_ref
+            .handles
+            .get(&read_key(property))
+            .copied()
+            .map_or(ptr::null_mut(), |h| h.cast::<c_void>())
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn obs_property_set_description(
+        prop: *mut c_void,
+        description: *const c_char,
+    ) {
+        if prop.is_null() || description.is_null() {
+            return;
+        }
+        let handle = unsafe { &*prop.cast::<StubPropertyHandle>() };
+        let props = unsafe { &mut *handle.props };
+        props.descriptions.insert(
+            handle.name.clone(),
+            unsafe { CStr::from_ptr(description) }.to_owned(),
+        );
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn obs_property_set_visible(prop: *mut c_void, visible: bool) {
+        if prop.is_null() {
+            return;
+        }
+        let handle = unsafe { &*prop.cast::<StubPropertyHandle>() };
+        let props = unsafe { &mut *handle.props };
+        props.visible.insert(handle.name.clone(), visible);
     }
 
     #[unsafe(no_mangle)]
@@ -365,6 +543,31 @@ mod stub {
         _prop: *mut c_void,
         _long_description: *const c_char,
     ) {
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn obs_property_set_modified_callback2(
+        prop: *mut c_void,
+        modified: ObsPropertyModified2,
+        priv_data: *mut c_void,
+    ) {
+        if prop.is_null() {
+            return;
+        }
+        let handle = unsafe { &*prop.cast::<StubPropertyHandle>() };
+        let props = unsafe { &mut *handle.props };
+        props
+            .modified_callbacks
+            .insert(handle.name.clone(), (modified, priv_data));
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn obs_source_update_properties(source: *mut c_void) {
+        if !source.is_null()
+            && let Ok(mut guard) = HOST_STATE.lock()
+        {
+            guard.source_property_updates += 1;
+        }
     }
 
     #[unsafe(no_mangle)]

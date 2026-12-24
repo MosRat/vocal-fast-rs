@@ -22,6 +22,19 @@ pub const OBS_COMBO_FORMAT_STRING: c_int = 3;
 pub const OBS_PATH_FILE: c_int = 0;
 pub const OBS_TEXT_INFO: c_int = 3;
 
+pub type ObsPropertyModified2 = Option<
+    unsafe extern "C" fn(
+        priv_data: *mut c_void,
+        props: *mut c_void,
+        property: *mut c_void,
+        settings: *mut c_void,
+    ) -> bool,
+>;
+
+pub type ObsPropertyClicked = Option<
+    unsafe extern "C" fn(props: *mut c_void, property: *mut c_void, data: *mut c_void) -> bool,
+>;
+
 #[repr(C)]
 pub struct ObsAudioData {
     pub data: [*mut u8; MAX_AV_PLANES],
@@ -144,7 +157,23 @@ unsafe extern "C" {
         description: *const c_char,
         text_type: c_int,
     ) -> *mut c_void;
+    pub fn obs_properties_add_button2(
+        props: *mut c_void,
+        name: *const c_char,
+        text: *const c_char,
+        callback: ObsPropertyClicked,
+        priv_data: *mut c_void,
+    ) -> *mut c_void;
+    pub fn obs_properties_get(props: *mut c_void, property: *const c_char) -> *mut c_void;
+    pub fn obs_property_set_description(prop: *mut c_void, description: *const c_char);
+    pub fn obs_property_set_visible(prop: *mut c_void, visible: bool);
     pub fn obs_property_set_long_description(prop: *mut c_void, long_description: *const c_char);
+    pub fn obs_property_set_modified_callback2(
+        prop: *mut c_void,
+        modified: ObsPropertyModified2,
+        priv_data: *mut c_void,
+    );
+    pub fn obs_source_update_properties(source: *mut c_void);
 
     pub fn obs_data_set_default_string(data: *mut c_void, name: *const c_char, val: *const c_char);
     pub fn obs_data_set_default_double(data: *mut c_void, name: *const c_char, val: f64);

@@ -377,6 +377,7 @@ pub fn classify_config_change(
         || old.conversion.index_ratio != next.conversion.index_ratio
         || old.conversion.protect != next.conversion.protect
         || old.conversion.rms_mix_rate != next.conversion.rms_mix_rate
+        || old.conversion.response_threshold_db != next.conversion.response_threshold_db
         || old.device != next.device
         || old.model_directory != next.model_directory
     {

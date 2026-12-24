@@ -72,7 +72,9 @@ impl HostPort {
         processing_batch_frames: usize,
     ) -> Result<Self, AudioError> {
         let assembler = BlockAssembler::new(stream)?;
-        let drainer = BlockDrainer::new(stream)?;
+        // Conceal transient host-callback underflows with a 3 ms allocation-free
+        // per-channel fade-out/fade-in to avoid audible hard-zero clicks.
+        let drainer = BlockDrainer::new(stream)?.with_underflow_fade_ms(3.0);
         let max_chunk_frames = stream.block_frames.max(DEFAULT_MAX_CHUNK_FRAMES);
         let scratch_samples = max_chunk_frames
             .checked_mul(usize::from(stream.format.channels))

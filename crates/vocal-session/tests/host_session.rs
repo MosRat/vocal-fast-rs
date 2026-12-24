@@ -158,8 +158,13 @@ fn variable_host_callback_sizes_and_sample_rates_stream_continuously_and_return_
             };
             assert_eq!(report.frames_processed, frames);
             assert!(!report.passthrough);
+            // Rapid synthetic callbacks faster than real time can trigger brief
+            // underflows on 2048-frame bursts; allow the 3 ms recovery ramp
+            // before asserting steady-state amplitude.
+            let steady_start = ((sample_rate as usize * 3) / 1000 + 2).min(frames / 2);
             if !report.priming
-                && left[..frames]
+                && report.underflow_samples == 0
+                && left[steady_start..frames]
                     .iter()
                     .all(|sample| (*sample - 0.5).abs() < 0.02)
             {

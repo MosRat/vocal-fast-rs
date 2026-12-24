@@ -65,6 +65,9 @@ impl AutoPitchConfig {
     }
 }
 
+/// Silence gate threshold at or below which gating is disabled (-60 dBFS).
+pub const RESPONSE_THRESHOLD_OFF_DB: f32 = -60.0;
+
 /// Conversion controls shared by the audio, engine and CLI layers.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -78,6 +81,8 @@ pub struct ConversionConfig {
     pub protect: f32,
     /// Output RMS mix ratio; 1 keeps synthesizer loudness, 0 follows input.
     pub rms_mix_rate: f32,
+    /// Input silence gate threshold in dBFS, in [-60, 0]. Values at -60 dB disable gating.
+    pub response_threshold_db: f32,
 }
 
 impl Default for ConversionConfig {
@@ -88,6 +93,7 @@ impl Default for ConversionConfig {
             index_ratio: 0.0,
             protect: 0.33,
             rms_mix_rate: 1.0,
+            response_threshold_db: RESPONSE_THRESHOLD_OFF_DB,
         }
     }
 }
@@ -112,6 +118,13 @@ impl ConversionConfig {
                     _ => "RMS mix rate must be finite and within [0, 1]",
                 }));
             }
+        }
+        if !self.response_threshold_db.is_finite()
+            || !(RESPONSE_THRESHOLD_OFF_DB..=0.0).contains(&self.response_threshold_db)
+        {
+            return Err(TypesError::InvalidConversion(
+                "response threshold must be finite and within [-60, 0] dB",
+            ));
         }
         Ok(())
     }
@@ -141,5 +154,35 @@ impl AudioProcessingConfig {
         self.input.validate()?;
         self.output.validate()?;
         self.conversion.validate()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversion_response_threshold_defaults_off_and_validates_bounds() {
+        let legacy: ConversionConfig = serde_json::from_str(
+            r#"{"pitchSemitones":0,"indexRatio":0,"protect":0.33,"rmsMixRate":1}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.response_threshold_db, RESPONSE_THRESHOLD_OFF_DB);
+        legacy.validate().unwrap();
+
+        for valid in [-60.0, -40.0, -0.5, 0.0] {
+            let cfg = ConversionConfig {
+                response_threshold_db: valid,
+                ..ConversionConfig::default()
+            };
+            cfg.validate().unwrap();
+        }
+        for invalid in [-60.1, 0.1, f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+            let cfg = ConversionConfig {
+                response_threshold_db: invalid,
+                ..ConversionConfig::default()
+            };
+            assert!(cfg.validate().is_err(), "expected {invalid} to be rejected");
+        }
     }
 }

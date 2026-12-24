@@ -9,7 +9,8 @@ mod pitch_matching;
 mod state;
 
 pub use config::{
-    AudioProcessingConfig, AutoPitchConfig, ConversionConfig, recommended_cpu_threads,
+    AudioProcessingConfig, AutoPitchConfig, ConversionConfig, RESPONSE_THRESHOLD_OFF_DB,
+    recommended_cpu_threads,
 };
 pub use error::TypesError;
 pub use pitch_matching::{PitchMatcher, estimate_pitch_offset, pitch_calibration_frames};

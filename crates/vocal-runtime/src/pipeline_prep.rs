@@ -225,6 +225,10 @@ where
     trt_gui.hubert_source = Some(hubert_source.display().to_string());
     trt_gui.rmvpe_source = Some(rmvpe_source.display().to_string());
 
+    let canonical_profile = RvcTrtProfile::canonical_name(&trt_gui.profile).ok_or_else(|| {
+        RuntimeError::Config(format!("invalid TensorRT profile {:?}", trt_gui.profile))
+    })?;
+    trt_gui.profile = canonical_profile.to_owned();
     let profile = RvcTrtProfile::from_name(&trt_gui.profile)
         .map_err(|error| RuntimeError::Config(error.to_string()))?;
     let precision = parse_precision(&trt_gui.precision)?;

@@ -39,7 +39,7 @@ pub(super) fn engine_reload_config(config: &RuntimeConfig) -> RuntimeResult<Engi
     })
 }
 
-fn build_runtime_engine(
+pub(super) fn build_runtime_engine(
     config: &RuntimeConfig,
     descriptor: &ModelDescriptor,
     #[allow(unused_variables)] model_path: Option<&Path>,

@@ -14,6 +14,52 @@ use crate::{
     error::{RuntimeError, RuntimeResult},
 };
 
+fn reconcile_model_retrieval(
+    config: &mut RuntimeConfig,
+    engine: Option<&dyn InferenceEngine>,
+    artifact_has_index: bool,
+) -> RuntimeResult<()> {
+    // Explicit DirectML sources may select a different Synth than the outer voice.
+    let supports = engine.map_or(artifact_has_index, |e| e.supports_retrieval_ratio());
+    if !supports && config.conversion.index_ratio > 0. {
+        tracing::warn!(
+            previous_ratio = config.conversion.index_ratio,
+            "resetting index_ratio because the model has no active retrieval index"
+        );
+        config.conversion.index_ratio = 0.;
+    }
+    if let Some(engine) = engine {
+        engine.validate_config(config.conversion)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn directml_engine_capability_overrides_indexless_outer_artifact() {
+    let mut config = RuntimeConfig::default();
+    config.backend = RuntimeBackend::DirectMl;
+    config.conversion.index_ratio = 0.5;
+    struct IndexedSynth;
+    impl InferenceEngine for IndexedSynth {
+        fn supports_retrieval_ratio(&self) -> bool {
+            true
+        }
+        fn process(
+            &mut self,
+            _: &AudioChunk,
+            _: vocal_types::ConversionConfig,
+        ) -> Result<AudioChunk, vocal_engine::EngineError> {
+            unreachable!()
+        }
+        fn metrics(&self) -> LatencyMetrics {
+            LatencyMetrics::default()
+        }
+    }
+    let engine = IndexedSynth;
+    reconcile_model_retrieval(&mut config, Some(&engine), false).unwrap();
+    assert_eq!(config.conversion.index_ratio, 0.5);
+}
+
 const MAX_CONTROL_BLOCK_SAMPLES: usize = 1_048_576;
 
 #[cfg(test)]
@@ -1217,30 +1263,6 @@ impl RuntimeInner {
         };
         let descriptor = manifest.descriptor();
         config.model_path = Some(input.display().to_string());
-        let dml_retrieval_disabled = config.backend == RuntimeBackend::DirectMl
-            && config
-                .directml_sources_path
-                .as_deref()
-                .filter(|p| !p.is_empty())
-                .and_then(|p| std::fs::read(p).ok())
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .is_some_and(|value| {
-                    !value
-                        .get("enable_retrieval")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false)
-                });
-        if config.conversion.index_ratio > 0.0
-            && config.backend != RuntimeBackend::Passthrough
-            && (!has_retrieval || dml_retrieval_disabled)
-        {
-            tracing::warn!(
-                previous_ratio = config.conversion.index_ratio,
-                model_id = %manifest.id,
-                "resetting index_ratio to 0 because target model has no active retrieval index"
-            );
-            config.conversion.index_ratio = 0.0;
-        }
         let pending_plans =
             config.backend == RuntimeBackend::TensorRtRtx && config.tensorrt_artifacts().is_none();
         self.collect_memory = true;
@@ -1248,13 +1270,14 @@ impl RuntimeInner {
             crate::detect_processing_backends().ensure_available(config.backend)?;
             None
         } else {
-            Some(create_runtime_engine(
+            Some(engine::build_runtime_engine(
                 &config,
                 &descriptor,
                 Some(input.as_path()),
                 is_canonical_rvc,
             )?)
         };
+        reconcile_model_retrieval(&mut config, engine.as_deref(), has_retrieval)?;
         if let Some(store) = &self.config_store {
             store.save(&config)?;
         }

@@ -300,14 +300,19 @@ impl DependencyManager {
             if state.status.job_id != job_id || !state.status.phase.is_active() {
                 return;
             }
-            if state.status.phase == DependencyPhase::Cancelling {
+            if state.status.phase == DependencyPhase::Cancelling
+                || state.cancel.load(std::sync::atomic::Ordering::Acquire)
+            {
                 // Progress may have passed its cancellation check before cancel won.
                 let mut next = state.status.clone();
                 change(&mut next);
                 if next.phase.is_active() {
                     return;
                 }
-                state.status = next;
+                state.status.phase = DependencyPhase::Cancelled;
+                state.status.message = "Dependency preparation cancelled".into();
+                state.status.resolved_model_path = None;
+                state.status.complete = false;
             } else {
                 change(&mut state.status);
             }
@@ -571,7 +576,12 @@ fn execute(
         let write_result = (|| -> LibraryResult<()> {
             vocal_model::bundle_rvc_cache(&model, &h_file, &r_file, &temp)?;
             check_cancel(cancel)?;
-            fs::rename(&temp, &output)?;
+            if let Err(error) = fs::rename(&temp, &output) {
+                if !valid_complete(&output) {
+                    return Err(error.into());
+                }
+                let _ = fs::remove_file(&temp);
+            }
             Ok(())
         })();
         if write_result.is_err() {
@@ -631,7 +641,7 @@ fn resolve_local_plan(
     })
 }
 
-fn resolve_single_component(
+pub(super) fn resolve_single_component(
     kind: AcousticKind,
     explicit: Option<&Path>,
     model: &Path,
@@ -666,19 +676,10 @@ fn validate_explicit_source(
         AcousticKind::Rmvpe => inspection.components.rmvpe.present,
     };
     if has_component && inspection.components.synth.present {
-        if kind == AcousticKind::Hubert && hubert_version == Some(RvcVersion::V1) {
-            // Confirm embedded HuBERT supports v1 when the bundle itself is v2.
-            let bundle_version = inspection.manifest.rvc_version()?;
-            if bundle_version != RvcVersion::V1 {
-                let probe_cache = std::env::temp_dir().join("vocal-fast-acoustic-probe");
-                if let Ok(extracted) =
-                    vocal_model::materialize_acoustic_component(&resolved, kind, &probe_cache)
-                {
-                    let version_ok = validate_standalone_acoustic(&extracted, kind, hubert_version);
-                    let _ = fs::remove_file(&extracted);
-                    version_ok?;
-                }
-            }
+        if kind == AcousticKind::Hubert
+            && let Some(version) = hubert_version
+        {
+            vocal_model::validate_embedded_hubert(&resolved, version)?;
         }
         return Ok(AcousticOrigin::EmbeddedInBundle(resolved));
     }
@@ -703,7 +704,7 @@ fn find_in_shared_dirs(
     crate::offline_bundle::find_in_shared_dirs(dirs, kind, hubert_version)
 }
 
-fn materialize_origin(
+pub(super) fn materialize_origin(
     origin: &AcousticOrigin,
     kind: AcousticKind,
     hubert_version: Option<RvcVersion>,
@@ -752,8 +753,37 @@ fn download_shared(
             );
         },
     )?;
+    publish_shared(&downloaded, shared_root, kind, hubert_version, cancel)
+}
+
+fn publish_shared(
+    downloaded: &Path,
+    shared_root: &Path,
+    kind: AcousticKind,
+    hubert_version: Option<RvcVersion>,
+    cancel: &AtomicBool,
+) -> LibraryResult<PathBuf> {
     let kind_name = kind.as_str();
-    let output = shared_root.join(format!("{kind_name}.vfrm"));
+    // Serialize destination selection with publication across concurrent processes.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(shared_root.join(format!(".{kind_name}.lock")))?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    check_cancel(cancel)?;
+    let mut output = shared_root.join(format!("{kind_name}.vfrm"));
+    if kind == AcousticKind::Hubert
+        && hubert_version.is_some()
+        && validate_standalone_acoustic(&output, kind, None).is_ok()
+        && validate_standalone_acoustic(&output, kind, hubert_version).is_err()
+    {
+        output = shared_root.join(if hubert_version == Some(RvcVersion::V1) {
+            "hubert-v1.vfrm"
+        } else {
+            "hubert-v2.vfrm"
+        });
+    }
     let existing_valid = validate_standalone_acoustic(&output, kind, hubert_version).is_ok();
     if !existing_valid {
         static NEXT_SHARED_TEMP: std::sync::atomic::AtomicU64 =
@@ -777,7 +807,12 @@ fn download_shared(
                 return Err(error);
             }
             check_cancel(cancel)?;
-            fs::rename(&temp, &output)?;
+            if let Err(error) = fs::rename(&temp, &output) {
+                if validate_standalone_acoustic(&output, kind, hubert_version).is_err() {
+                    return Err(error.into());
+                }
+                let _ = fs::remove_file(&temp);
+            }
             Ok(())
         })();
         if publish_result.is_err() {
@@ -1141,6 +1176,122 @@ mod tests {
     }
 
     #[test]
+    fn v1_publication_preserves_v2_and_import_skips_incompatible_bundle() {
+        let root = temp_dir("hubert-version");
+        let shared = root.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        let old = shared.join("hubert.vfrm");
+        let kind = AcousticKind::Hubert;
+        let mut pkg = tiny_acoustic_package(kind, 1);
+        write_cache(&old, &pkg).unwrap();
+        let before = fs::read(&old).unwrap();
+        for (name, shape) in [("weight", vec![768u64, 256]), ("bias", vec![256])] {
+            pkg.tensors.push(Tensor {
+                name: format!("hubert.model.final_proj.{name}"),
+                dtype: TensorDType::F32,
+                data: vec![0; 4 * shape.iter().product::<u64>() as usize],
+                shape,
+            });
+        }
+        let bad = root.join("integer-projection.vfrm");
+        let bias = pkg.tensors.last_mut().unwrap();
+        bias.dtype = TensorDType::U8;
+        bias.data.truncate(256);
+        write_cache(&bad, &pkg).unwrap();
+        assert!(validate_standalone_acoustic(&bad, kind, Some(RvcVersion::V1)).is_err());
+        let bias = pkg.tensors.last_mut().unwrap();
+        bias.dtype = TensorDType::F32;
+        bias.data.resize(1024, 0);
+        let download = root.join("new.vfrm");
+        write_cache(&download, &pkg).unwrap();
+        let cancel = AtomicBool::new(false);
+        let new = publish_shared(&download, &shared, kind, Some(RvcVersion::V1), &cancel).unwrap();
+        assert_eq!(new, shared.join("hubert-v1.vfrm"));
+        assert_eq!(before, fs::read(&old).unwrap());
+        for (v, p) in [(RvcVersion::V1, &new), (RvcVersion::V2, &old)] {
+            assert_eq!(
+                find_in_shared_dirs(std::slice::from_ref(&shared), kind, Some(v)).unwrap(),
+                fs::canonicalize(p).unwrap()
+            );
+        }
+        let synth = root.join("voice.vfrm");
+        let r = shared.join("rmvpe.vfrm");
+        write_cache(&synth, &tiny_synth_package("v2")).unwrap();
+        write_cache(&r, &tiny_acoustic_package(AcousticKind::Rmvpe, 2)).unwrap();
+        let a = root.join("a.vfrm");
+        let b = root.join("b.vfrm");
+        vocal_model::bundle_rvc_cache(&synth, &old, &r, &a).unwrap();
+        assert!(validate_explicit_source(&a, kind, Some(RvcVersion::V1)).is_err());
+        assert!(
+            super::super::convert::find_bundle(&root, Some(RvcVersion::V1), &cancel)
+                .unwrap()
+                .is_none()
+        );
+        // When HuBERT is already satisfied and only RMVPE is missing (None),
+        // the V2 complete bundle can still supply RMVPE.
+        assert_eq!(
+            super::super::convert::find_bundle(&root, None, &cancel).unwrap(),
+            Some(a)
+        );
+        vocal_model::bundle_rvc_cache(&synth, &new, &r, &b).unwrap();
+        assert_eq!(
+            super::super::convert::find_bundle(&root, Some(RvcVersion::V1), &cancel).unwrap(),
+            Some(b)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn partial_import_keeps_embedded_hubert_and_fills_missing_rmvpe() {
+        use super::super::{ImportSource, ModelImportRequest, convert};
+        let root = temp_dir("partial-import");
+        let shared = root.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        let h = root.join("embedded.vfrm");
+        let r = shared.join("rmvpe.vfrm");
+        write_cache(&h, &tiny_acoustic_package(AcousticKind::Hubert, 3)).unwrap();
+        write_cache(
+            shared.join("hubert.vfrm"),
+            &tiny_acoustic_package(AcousticKind::Hubert, 4),
+        )
+        .unwrap();
+        write_cache(&r, &tiny_acoustic_package(AcousticKind::Rmvpe, 5)).unwrap();
+        let synth = root.join("voice.vfrm");
+        let mut pkg = tiny_synth_package("partial");
+        let data = fs::read(&h).unwrap();
+        pkg.tensors.push(Tensor {
+            name: vocal_model::HUBERT_BUNDLE_TENSOR.into(),
+            dtype: TensorDType::U8,
+            shape: vec![data.len() as u64],
+            data,
+        });
+        write_cache(&synth, &pkg).unwrap();
+        let request = ModelImportRequest {
+            source: ImportSource::Local {
+                model_path: synth.clone(),
+                index_path: None,
+            },
+            display_name: "test".into(),
+            library_directory: Some(root.clone()),
+            acoustic_bundle: None,
+            hubert_source: None,
+            rmvpe_source: None,
+        };
+        let info = vocal_model::inspect_model_artifact(&synth).unwrap();
+        let (actual_h, actual_r) =
+            convert::acoustic_sources(&request, &root, &synth, &info, &AtomicBool::new(false))
+                .unwrap()
+                .unwrap();
+        let output = root.join("imported.vfrm");
+        vocal_model::bundle_rvc_cache(&synth, actual_h, actual_r, &output).unwrap();
+        let [bundled_h, bundled_r] =
+            vocal_model::materialize_acoustic_sources(&output, root.join("verify")).unwrap();
+        assert_eq!(fs::read(bundled_h).unwrap(), fs::read(h).unwrap());
+        assert_eq!(fs::read(bundled_r).unwrap(), fs::read(r).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn missing_shared_cache_requires_both_verified_artifacts() {
         let root = std::env::temp_dir().join(format!("vocal-missing-deps-{}", std::process::id()));
         let shared = shared_status(&root);
@@ -1355,8 +1506,18 @@ mod tests {
                 jobs.update(1, |s| s.phase = DependencyPhase::Downloading);
                 assert_eq!(jobs.cancel(1).unwrap().revision, cancelling.revision);
             }
-            jobs.update(1, |s| s.phase = DependencyPhase::Cancelled);
+            jobs.update(1, |s| {
+                s.phase = if cancel_first {
+                    s.complete = true;
+                    s.resolved_model_path = Some("late.vfrm".into());
+                    DependencyPhase::Ready
+                } else {
+                    DependencyPhase::Cancelled
+                }
+            });
             let done = jobs.status();
+            assert!(done.resolved_model_path.is_none());
+            assert!(!done.complete);
             jobs.update(1, |s| s.phase = DependencyPhase::Binding);
             assert_eq!(jobs.cancel(1).unwrap().phase, DependencyPhase::Cancelled);
             assert_eq!(jobs.status().revision, done.revision);

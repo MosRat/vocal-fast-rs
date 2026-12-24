@@ -162,7 +162,7 @@ fn download_at(
             remove_if_exists(&part)?;
             continue;
         }
-        if !status.is_success() {
+        if !matches!(status.as_u16(), 200 | 206) {
             drop(rx);
             let _ = reader_handle.join();
             return Err(LibraryError::new(
@@ -186,10 +186,12 @@ fn download_at(
             };
             if let Some(total_len) = parsed.total {
                 declared_total = Some(total_len);
-            } else if declared_total.is_none()
-                && let Some(content_len) = header.content_length
-            {
-                declared_total = content_len.checked_add(offset);
+            } else if entry.size_bytes.is_none() && entry.sha256.is_none() {
+                drop(rx);
+                return Err(LibraryError::new(
+                    "download",
+                    "Partial response has no verifiable total length or checksum",
+                ));
             }
             Some(parsed.end - parsed.start + 1)
         } else {
@@ -375,7 +377,9 @@ fn spawn_stream_reader(
                 .map(ToOwned::to_owned),
             content_length: response.content_length(),
         };
-        if tx.send(StreamEvent::Header(header)).is_err() {
+        if tx.send(StreamEvent::Header(header)).is_err()
+            || !matches!(response.status().as_u16(), 200 | 206)
+        {
             return;
         }
         let mut buf = vec![0_u8; 128 * 1024];
@@ -450,7 +454,7 @@ fn parse_content_range(
     let (range, total) = rest.split_once('/')?;
     let (start, end) = range.split_once('-')?;
     let (start, end) = (start.parse::<u64>().ok()?, end.parse::<u64>().ok()?);
-    if start != expected_start || end < start {
+    if start != expected_start || end < start || end >= MAX_DOWNLOAD {
         return None;
     }
     if total == "*" {
@@ -829,6 +833,70 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"0123456789");
     }
 
+    #[test]
+    fn unknown_range_total_without_hash_cannot_publish() {
+        let f = Fixture::new();
+        let entry = RemoteFile {
+            size_bytes: None,
+            sha256: None,
+            ..entry()
+        };
+        let identity =
+            serde_json::to_vec(&(repo(), &entry.path, entry.size_bytes, &entry.sha256)).unwrap();
+        let key = format!("{:x}", Sha256::digest(identity));
+        fs::write(f.0.join(format!("{key}.part")), b"abc").unwrap();
+        let (url, _, t) = server(vec![
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/*\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndef",
+        ]);
+        let error = download_at(
+            &test_client(),
+            &repo(),
+            &entry,
+            &f.0,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            url,
+        )
+        .unwrap_err();
+        t.join().unwrap();
+        assert_eq!(error.code, "download");
+        assert!(!f.0.join(format!("{key}.pth")).exists());
+    }
+    #[test]
+    fn forbidden_response_does_not_wait_for_stalled_body() {
+        let f = Fixture::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, wait) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\n")
+                .unwrap();
+            wait.recv_timeout(Duration::from_secs(4)).is_ok()
+        });
+        let url = reqwest::Url::parse(&format!("http://{addr}/weights")).unwrap();
+        let error = download_at(
+            &test_client(),
+            &repo(),
+            &entry(),
+            &f.0,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            url,
+        )
+        .unwrap_err();
+        let _ = release.send(());
+        assert!(server.join().unwrap(), "reader blocked on the error body");
+        assert_eq!(error.code, "accessDenied");
+    }
     #[test]
     fn stalled_server_observes_cancellation_promptly() {
         let f = Fixture::new();

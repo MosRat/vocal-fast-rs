@@ -109,20 +109,9 @@ pub(crate) fn validate_standalone_acoustic_file(
         config
             .validate_rvc_version(version)
             .map_err(|e| e.to_string())?;
-        if version == RvcVersion::V1 {
-            let has_weight = summary.tensors.iter().any(|t| {
-                t.name == "hubert.model.final_proj.weight" && t.shape.as_slice() == [768, 256]
-            });
-            let has_bias = summary
-                .tensors
-                .iter()
-                .any(|t| t.name == "hubert.model.final_proj.bias" && t.shape.as_slice() == [256]);
-            if !has_weight || !has_bias {
-                return Err(
-                    "RVC v1 requires a HuBERT VFRM with trained final_proj weights".to_owned(),
-                );
-            }
-        }
+        summary
+            .validate_hubert_projection(version)
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -133,7 +122,10 @@ pub(crate) fn find_in_shared_dirs(
     hubert_version: Option<RvcVersion>,
 ) -> Option<PathBuf> {
     let names: &[&str] = match kind {
-        AcousticKind::Hubert => &["hubert.vfrm", "hubert.vfr"],
+        AcousticKind::Hubert if hubert_version == Some(RvcVersion::V1) => {
+            &["hubert-v1.vfrm", "hubert.vfrm", "hubert.vfr"]
+        }
+        AcousticKind::Hubert => &["hubert.vfrm", "hubert.vfr", "hubert-v1.vfrm"],
         AcousticKind::Rmvpe => &["rmvpe.vfrm", "rmvpe.vfr"],
     };
     for dir in dirs {
@@ -143,6 +135,27 @@ pub(crate) fn find_in_shared_dirs(
                 && validate_standalone_acoustic_file(&candidate, kind, hubert_version).is_ok()
             {
                 return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
+            }
+        }
+        let mut others: Vec<_> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| !s.starts_with('.') && !names.contains(&s))
+                    && p.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("vfrm"))
+            })
+            .collect();
+        others.sort();
+        for path in others {
+            if path.is_file()
+                && validate_standalone_acoustic_file(&path, kind, hubert_version).is_ok()
+            {
+                return Some(fs::canonicalize(&path).unwrap_or(path));
             }
         }
     }
@@ -232,9 +245,11 @@ pub fn prepare_offline_bundle(
     hash_acoustic_origin(&mut hash, AcousticKind::Hubert, &h_origin, file_sha256)?;
     hash_acoustic_origin(&mut hash, AcousticKind::Rmvpe, &r_origin, file_sha256)?;
     let output = bound_dir.join(format!("{:x}.vfrm", hash.finalize()));
-    let valid = vocal_model::inspect_model_artifact(&output)
-        .is_ok_and(|info| info.components.automatic_tensor_rt);
-    if !valid {
+    let valid = || {
+        vocal_model::inspect_model_artifact(&output)
+            .is_ok_and(|info| info.components.automatic_tensor_rt)
+    };
+    if !valid() {
         let acoustic_cache = cache_root.join(".acoustic-cache");
         let h_file = match &h_origin {
             AcousticOrigin::Standalone(path) => path.clone(),
@@ -260,7 +275,12 @@ pub fn prepare_offline_bundle(
         ));
         let write_result = (|| -> RuntimeResult<()> {
             vocal_model::bundle_rvc_cache(&model, &h_file, &r_file, &temp)?;
-            fs::rename(&temp, &output).map_err(|error| crate::error::io_at(&output, error))?;
+            if let Err(error) = fs::rename(&temp, &output) {
+                if !valid() {
+                    return Err(crate::error::io_at(&output, error));
+                }
+                let _ = fs::remove_file(&temp);
+            }
             Ok(())
         })();
         if write_result.is_err() {

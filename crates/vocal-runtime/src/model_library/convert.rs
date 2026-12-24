@@ -6,10 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
-use vocal_model::{
-    bundle_rvc_cache, inspect_model_artifact, load_rvc_pth_auto, materialize_acoustic_sources,
-    write_cache,
-};
+use vocal_model::{bundle_rvc_cache, inspect_model_artifact, load_rvc_pth_auto, write_cache};
 type Progress<'a> =
     &'a mut dyn FnMut(ImportPhase, String, Option<String>, u64, Option<u64>) -> LibraryResult<()>;
 const MAX_FILE: u64 = 4 * 1024 * 1024 * 1024;
@@ -245,8 +242,7 @@ pub(crate) fn execute(
             0,
             None,
         )?;
-        let version = inspection.manifest.rvc_version().ok();
-        let sources = acoustic_sources(request, &root, version, cancel)?;
+        let sources = acoustic_sources(request, &root, &synth, &inspection, cancel)?;
         if let Some((hubert, rmvpe)) = sources {
             let estimate = fs::metadata(&synth)?.len()
                 + fs::metadata(&hubert)?.len()
@@ -305,83 +301,65 @@ pub(crate) fn execute(
     ))
 }
 
-fn acoustic_sources(
+pub(super) fn acoustic_sources(
     request: &ModelImportRequest,
+    root: &Path,
+    synth: &Path,
+    inspection: &vocal_model::ModelArtifactInspection,
+    cancel: &AtomicBool,
+) -> LibraryResult<Option<(PathBuf, PathBuf)>> {
+    use vocal_model::AcousticKind::{Hubert, Rmvpe};
+    let cache = root.join(".acoustic-cache");
+    let version = inspection.manifest.rvc_version()?;
+    let explicit = request.acoustic_bundle.as_deref();
+    let dirs = crate::offline_bundle::candidate_shared_dirs(
+        None,
+        Some(root),
+        &crate::DataPaths::resolve().model_library_dir(),
+    );
+    let mut hubert = super::dependencies::resolve_single_component(
+        Hubert,
+        request.hubert_source.as_deref().or(explicit),
+        synth,
+        inspection.components.hubert.present,
+        Some(version),
+        &dirs,
+    )?;
+    let mut rmvpe = super::dependencies::resolve_single_component(
+        Rmvpe,
+        request.rmvpe_source.as_deref().or(explicit),
+        synth,
+        inspection.components.rmvpe.present,
+        None,
+        &dirs,
+    )?;
+    if (hubert.is_none() || rmvpe.is_none())
+        && let Some(bundle) = find_bundle(root, hubert.is_none().then_some(version), cancel)?
+    {
+        use crate::offline_bundle::AcousticOrigin::EmbeddedInBundle;
+        hubert.get_or_insert_with(|| EmbeddedInBundle(bundle.clone()));
+        rmvpe.get_or_insert_with(|| EmbeddedInBundle(bundle));
+    }
+    let (Some(hubert), Some(rmvpe)) = (hubert, rmvpe) else {
+        if request.hubert_source.is_some() || request.rmvpe_source.is_some() {
+            return Err(LibraryError::new(
+                "acoustic",
+                "Cannot apply the selected acoustic source without both HuBERT and RMVPE",
+            ));
+        }
+        return Ok(None);
+    };
+    Ok(Some((
+        super::dependencies::materialize_origin(&hubert, Hubert, Some(version), &cache)?,
+        super::dependencies::materialize_origin(&rmvpe, Rmvpe, None, &cache)?,
+    )))
+}
+
+pub(super) fn find_bundle(
     root: &Path,
     hubert_version: Option<vocal_model::RvcVersion>,
     cancel: &AtomicBool,
-) -> LibraryResult<Option<(PathBuf, PathBuf)>> {
-    let cache = root.join(".acoustic-cache");
-    if request.hubert_source.is_some() || request.rmvpe_source.is_some() {
-        let h = request.hubert_source.clone().ok_or_else(|| {
-            LibraryError::new(
-                "acoustic",
-                "Select both HuBERT and RMVPE canonical VFRM files",
-            )
-        })?;
-        let r = request.rmvpe_source.clone().ok_or_else(|| {
-            LibraryError::new(
-                "acoustic",
-                "Select both HuBERT and RMVPE canonical VFRM files",
-            )
-        })?;
-        let h = resolve_standalone_or_extract(
-            &h,
-            vocal_model::AcousticKind::Hubert,
-            hubert_version,
-            &cache,
-        )?;
-        let r = resolve_standalone_or_extract(&r, vocal_model::AcousticKind::Rmvpe, None, &cache)?;
-        return Ok(Some((h, r)));
-    }
-    if let Some(bundle) = request.acoustic_bundle.clone() {
-        let [h, r] = materialize_acoustic_sources(&bundle, &cache)?;
-        return Ok(Some((h, r)));
-    }
-    let (shared_h, shared_r) = crate::offline_bundle::resolve_local_shared_acoustics_for_version(
-        None,
-        Some(root),
-        None,
-        hubert_version,
-    );
-    if let (Some(h), Some(r)) = (shared_h, shared_r) {
-        return Ok(Some((h, r)));
-    }
-    if let Some(bundle) = find_bundle(root, cancel)? {
-        let [h, r] = materialize_acoustic_sources(&bundle, &cache)?;
-        return Ok(Some((h, r)));
-    }
-    Ok(None)
-}
-
-fn resolve_standalone_or_extract(
-    path: &Path,
-    kind: vocal_model::AcousticKind,
-    hubert_version: Option<vocal_model::RvcVersion>,
-    cache_root: &Path,
-) -> LibraryResult<PathBuf> {
-    if vocal_model::validate_acoustic_file(path, Some(kind)).is_ok() {
-        crate::offline_bundle::validate_standalone_acoustic_file(path, kind, hubert_version)
-            .map_err(|message| LibraryError::new("acoustic", message))?;
-        return Ok(path.to_path_buf());
-    }
-    let inspection = inspect_model_artifact(path)?;
-    let has_component = match kind {
-        vocal_model::AcousticKind::Hubert => inspection.components.hubert.present,
-        vocal_model::AcousticKind::Rmvpe => inspection.components.rmvpe.present,
-    };
-    if has_component && inspection.components.synth.present {
-        let extracted = vocal_model::materialize_acoustic_component(path, kind, cache_root)?;
-        crate::offline_bundle::validate_standalone_acoustic_file(&extracted, kind, hubert_version)
-            .map_err(|message| LibraryError::new("acoustic", message))?;
-        return Ok(extracted);
-    }
-    Err(LibraryError::new(
-        "acoustic",
-        "Acoustic source kinds do not match",
-    ))
-}
-fn find_bundle(root: &Path, cancel: &AtomicBool) -> LibraryResult<Option<PathBuf>> {
+) -> LibraryResult<Option<PathBuf>> {
     let mut pending = vec![(root.to_path_buf(), 0)];
     let mut seen = 0;
     while let Some((dir, depth)) = pending.pop() {
@@ -399,6 +377,9 @@ fn find_bundle(root: &Path, cancel: &AtomicBool) -> LibraryResult<Option<PathBuf
             } else if t.is_file()
                 && matches!(extension(&p).as_str(), "vfr" | "vfrm")
                 && inspect_model_artifact(&p).is_ok_and(|i| i.components.automatic_tensor_rt)
+                && hubert_version.is_none_or(|version| {
+                    vocal_model::validate_embedded_hubert(&p, version).is_ok()
+                })
             {
                 return Ok(Some(p));
             }

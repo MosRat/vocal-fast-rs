@@ -251,16 +251,15 @@ impl CpuEngine {
                         "CPU decoder output is shorter than streaming tail".into(),
                     ));
                 }
-                crate::streaming_output::apply_realtime_rms_mix_with_scratch(
-                    crate::streaming_output::decoder_source_tail(
-                        wave,
-                        result.audio.len(),
-                        self.pipeline.sample_rate,
-                    ),
-                    16000,
+                crate::streaming_output::apply_realtime_dynamics_with_scratch(
+                    wave,
+                    result.audio.len(),
+                    self.pipeline.sample_rate,
+                    self.chunk_scratch.len(),
                     &mut self.converted_scratch,
                     format.sample_rate,
                     conversion.rms_mix_rate,
+                    conversion.response_threshold_db,
                     &mut self.rms_scratch,
                 );
                 self.joiner.process_into(
@@ -290,6 +289,7 @@ impl InferenceEngine for CpuEngine {
         self.window.reset();
         self.buffers.reset();
         self.joiner.reset();
+        self.rms_scratch.reset();
 
         self.adapter.reset();
         self.warmup = if self.stream.warmup {

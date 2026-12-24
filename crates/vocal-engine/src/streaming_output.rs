@@ -1,11 +1,56 @@
-//! Time-aligned envelope matching and speech-safe overlap joining.
+//! Time-aligned envelope matching, input-referenced silence gating, and
+//! speech-safe overlap joining.
 //!
-//! A decoder tail starts before the newest input chunk. Envelope matching must
-//! use that same source interval, before SOLA moves/crossfades either waveform.
+//! A decoder tail starts before the newest input chunk. Envelope matching and
+//! silence gating must use that same source interval, before SOLA moves or
+//! crossfades either waveform.
 
 use crate::pipeline;
 
+/// 4 dB hysteresis prevents gate chatter when mic noise hovers near threshold.
+const GATE_HYSTERESIS_DB: f32 = 4.0;
+/// 40 ms hold (4 × 10 ms hops) keeps soft syllable tails and short consonant
+/// pauses open before beginning release.
+const GATE_HOLD_HOPS: usize = 4;
+/// 80 ms linear release (8 × 10 ms hops) fades trailing noise out smoothly.
+const GATE_RELEASE_STEP: f32 = 1.0 / 8.0;
+/// Cap maximum upward RMS boost (+12 dB) so brief near-silent decoder dips do
+/// not explode into loud gain bursts.
+const MAX_RMS_GAIN: f32 = 4.0;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct GateState {
+    open: bool,
+    hold_remaining: usize,
+    env: f32,
+}
+
+impl GateState {
+    fn step(&mut self, src_rms: f32, open_rms: f32, close_rms: f32) -> f32 {
+        if self.open {
+            if src_rms >= close_rms {
+                self.hold_remaining = GATE_HOLD_HOPS;
+                self.env = 1.0;
+            } else if self.hold_remaining > 0 {
+                self.hold_remaining -= 1;
+                self.env = 1.0;
+            } else {
+                self.open = false;
+                self.env = (self.env - GATE_RELEASE_STEP).max(0.0);
+            }
+        } else if src_rms >= open_rms {
+            self.open = true;
+            self.hold_remaining = GATE_HOLD_HOPS;
+            self.env = 1.0;
+        } else {
+            self.env = (self.env - GATE_RELEASE_STEP).max(0.0);
+        }
+        self.env
+    }
+}
+
 /// Select the source interval represented by a cropped decoder waveform.
+#[cfg(test)]
 pub(crate) fn decoder_source_tail(
     window: &[f32],
     decoded_samples: usize,
@@ -19,8 +64,25 @@ pub(crate) fn decoder_source_tail(
 pub(crate) struct RmsMixScratch {
     source_rms: Vec<f32>,
     output_rms: Vec<f32>,
+    gate_env: Vec<f32>,
     gains: Vec<f32>,
     hop_energy: Vec<f64>,
+    gate_state: GateState,
+}
+
+impl RmsMixScratch {
+    #[cfg_attr(
+        not(any(
+            feature = "cpu-graph",
+            feature = "directml",
+            feature = "tensorrt-rtx",
+            test
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn reset(&mut self) {
+        self.gate_state = GateState::default();
+    }
 }
 
 /// RVC/WebUI-style centered 40 ms RMS, sampled every 10 ms and interpolated.
@@ -33,17 +95,30 @@ pub(crate) fn apply_realtime_rms_mix(
     output_rate: u32,
     rate: f32,
 ) {
+    debug_assert_eq!(source_rate, 16_000);
     let mut scratch = RmsMixScratch::default();
-    apply_realtime_rms_mix_with_scratch(
+    apply_realtime_dynamics_with_scratch(
         source,
+        source.len(),
         source_rate,
+        source.len(),
         output,
         output_rate,
         rate,
+        vocal_types::RESPONSE_THRESHOLD_OFF_DB,
         &mut scratch,
     );
 }
 
+/// Apply input-referenced silence gating and RVC/WebUI-style centered 40 ms
+/// RMS envelope matching on the time-aligned decoder tail inside `window_16k`.
+///
+/// `advance_samples_16k` is the number of new 16 kHz input samples advanced
+/// between consecutive calls (the streaming chunk size for overlapping F0
+/// revisions, or the block length for non-overlapping non-F0 blocks). Carrying
+/// the gate state forward by `advance_samples_16k` ensures sustained hysteresis
+/// and hold/release state stay identical across consecutive SOLA overlaps even
+/// on short-history profiles (`11,200` samples) or multi-second quiet holds.
 #[cfg_attr(
     not(any(
         feature = "cpu-graph",
@@ -53,42 +128,114 @@ pub(crate) fn apply_realtime_rms_mix(
     )),
     allow(dead_code)
 )]
-pub(crate) fn apply_realtime_rms_mix_with_scratch(
-    source: &[f32],
-    source_rate: u32,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_realtime_dynamics_with_scratch(
+    window_16k: &[f32],
+    decoded_samples: usize,
+    decoded_rate: u32,
+    advance_samples_16k: usize,
     output: &mut [f32],
     output_rate: u32,
-    rate: f32,
+    rms_mix_rate: f32,
+    response_threshold_db: f32,
     scratch: &mut RmsMixScratch,
 ) {
-    if rate >= 1.0 || source.is_empty() || output.is_empty() {
+    let gate_enabled = response_threshold_db.is_finite()
+        && response_threshold_db > vocal_types::RESPONSE_THRESHOLD_OFF_DB;
+    let rms_enabled = rms_mix_rate < 1.0;
+    if !gate_enabled {
+        scratch.gate_state = GateState::default();
+    }
+    if (!gate_enabled && !rms_enabled)
+        || window_16k.is_empty()
+        || output.is_empty()
+        || decoded_samples == 0
+        || decoded_rate == 0
+    {
         return;
     }
+    let source_len =
+        pipeline::resampled_len(decoded_samples, decoded_rate, 16_000).min(window_16k.len());
+    if source_len == 0 {
+        return;
+    }
+    let source_start = window_16k.len() - source_len;
+    const SRC_HOP_16K: usize = 160;
+    // Include up to 2 hops (20 ms) of left context so the centered 40 ms RMS
+    // window at `source[0]` sees the same real history as the previous
+    // revision saw at `source[advance_hops]`.
+    let preroll_hops = (source_start / SRC_HOP_16K).min(2);
+    let source_with_preroll = &window_16k[source_start - preroll_hops * SRC_HOP_16K..];
+
     rms_envelope_into(
-        source,
-        source_rate,
+        source_with_preroll,
+        16_000,
         &mut scratch.hop_energy,
         &mut scratch.source_rms,
     );
-    rms_envelope_into(
-        output,
-        output_rate,
-        &mut scratch.hop_energy,
-        &mut scratch.output_rms,
-    );
+
+    if gate_enabled {
+        let open_rms = 10.0_f32.powf(response_threshold_db / 20.0);
+        let close_rms = 10.0_f32.powf((response_threshold_db - GATE_HYSTERESIS_DB) / 20.0);
+        let source_frames = scratch.source_rms.len().saturating_sub(preroll_hops);
+        let advance_hops =
+            ((advance_samples_16k + SRC_HOP_16K / 2) / SRC_HOP_16K).min(source_frames);
+        scratch.gate_env.clear();
+        scratch.gate_env.reserve(source_frames);
+        let mut state = scratch.gate_state;
+        let mut next_state = state;
+        for (frame, &src_r) in scratch.source_rms[preroll_hops..].iter().enumerate() {
+            if frame == advance_hops {
+                next_state = state;
+            }
+            let env = state.step(src_r, open_rms, close_rms);
+            scratch.gate_env.push(env);
+        }
+        if advance_hops >= source_frames {
+            next_state = state;
+        }
+        scratch.gate_state = next_state;
+    }
+
     let hop = (output_rate / 100).max(1) as usize;
-    let exponent = 1.0 - rate.clamp(0.0, 1.0);
-    let frame_count = scratch.output_rms.len();
+    let frame_count = if rms_enabled {
+        rms_envelope_into(
+            output,
+            output_rate,
+            &mut scratch.hop_energy,
+            &mut scratch.output_rms,
+        );
+        scratch.output_rms.len()
+    } else {
+        output.len().div_ceil(hop) + 1
+    };
+
+    let exponent = 1.0 - rms_mix_rate.clamp(0.0, 1.0);
     let src_last = scratch.source_rms.len() - 1;
-    // Precompute per-frame gain once per 10 ms hop (~30-90 `powf` calls)
-    // instead of calling `powf` on every output sample (~15,000-33,600 calls).
+    let gate_last = scratch.gate_env.len().saturating_sub(1);
+    // Precompute per-frame combined gain once per 10 ms hop (~30-90 calls)
+    // instead of per output sample (~15,000-33,600 calls).
     scratch.gains.clear();
     scratch.gains.reserve(frame_count);
-    for (frame, &out_r) in scratch.output_rms.iter().enumerate() {
-        let src_r = scratch.source_rms[frame.min(src_last)];
-        // WebUI floors decoder RMS at 1e-3 to avoid amplifying near-silence.
-        scratch.gains.push((src_r / out_r.max(1e-3)).powf(exponent));
+    for frame in 0..frame_count {
+        let src_idx = (preroll_hops + frame).min(src_last);
+        let rms_gain = if rms_enabled {
+            let src_r = scratch.source_rms[src_idx];
+            let out_r = scratch.output_rms[frame];
+            // WebUI floors decoder RMS at 1e-3; cap upward boost to avoid
+            // amplifying brief near-silent decoder dips into bursts.
+            (src_r / out_r.max(1e-3)).powf(exponent).min(MAX_RMS_GAIN)
+        } else {
+            1.0
+        };
+        let gate_gain = if gate_enabled && !scratch.gate_env.is_empty() {
+            scratch.gate_env[frame.min(gate_last)]
+        } else {
+            1.0
+        };
+        scratch.gains.push(rms_gain * gate_gain);
     }
+
     let inv_hop = 1.0 / hop as f32;
     let last_gain = frame_count - 1;
     for (frame, chunk) in output.chunks_mut(hop).enumerate() {
@@ -107,12 +254,14 @@ fn rms_envelope_into(samples: &[f32], rate: u32, hop_energy: &mut Vec<f64>, resu
     let hop = (rate / 100).max(1) as usize;
     let half = (rate / 50).max(1) as usize;
     let frames = samples.len().div_ceil(hop);
-    let inv_window = 1.0 / (2 * half) as f64;
     result.clear();
     result.reserve(frames + 1);
     // Standard sample rates satisfy `half == 2 * hop`. Summing per-hop energy
     // buckets avoids allocating a full-length `Vec<f64>` prefix array and has
-    // zero floating-point subtraction drift on silent tails.
+    // zero floating-point subtraction drift on silent tails. Always normalize
+    // by the actual clamped window sample count so slices with and without
+    // left preroll report identical RMS on steady signals (preventing periodic
+    // boundary gain jumps on non-SOLA blocks).
     if half == 2 * hop {
         hop_energy.clear();
         hop_energy.reserve(frames);
@@ -126,27 +275,39 @@ fn rms_envelope_into(samples: &[f32], rate: u32, hop_energy: &mut Vec<f64>, resu
         }
         let exact_multiple = samples.len().is_multiple_of(hop);
         for frame in 0..=frames {
-            let sum = if frame == frames && !exact_multiple {
+            let (sum, count) = if frame == frames && !exact_multiple {
                 let start = samples.len().saturating_sub(half);
-                samples[start..]
+                let slice = &samples[start..];
+                let sum = slice
                     .iter()
                     .map(|&s| {
                         let v = f64::from(s);
                         v * v
                     })
-                    .sum::<f64>()
+                    .sum::<f64>();
+                (sum, slice.len())
             } else {
                 let first = frame.saturating_sub(2);
                 let last = (frame + 2).min(hop_energy.len());
-                hop_energy[first..last].iter().sum::<f64>()
+                let start_sample = (first * hop).min(samples.len());
+                let end_sample = (last * hop).min(samples.len());
+                (
+                    hop_energy[first..last].iter().sum::<f64>(),
+                    end_sample.saturating_sub(start_sample),
+                )
             };
-            result.push((sum * inv_window).sqrt() as f32);
+            result.push(if count == 0 {
+                0.0
+            } else {
+                (sum / count as f64).sqrt() as f32
+            });
         }
     } else {
         for frame in 0..=frames {
             let center = (frame * hop).min(samples.len());
             let start = center.saturating_sub(half);
             let end = center.saturating_add(half).min(samples.len());
+            let count = end.saturating_sub(start);
             let sum = samples[start..end]
                 .iter()
                 .map(|&s| {
@@ -154,7 +315,11 @@ fn rms_envelope_into(samples: &[f32], rate: u32, hop_energy: &mut Vec<f64>, resu
                     v * v
                 })
                 .sum::<f64>();
-            result.push((sum * inv_window).sqrt() as f32);
+            result.push(if count == 0 {
+                0.0
+            } else {
+                (sum / count as f64).sqrt() as f32
+            });
         }
     }
 }
@@ -579,6 +744,160 @@ mod tests {
         let mut output = vec![0.2; 100];
         apply_realtime_rms_mix(&[0.; 100], 16000, &mut output, 16000, 1.0);
         assert_eq!(output, vec![0.2; 100]);
+    }
+
+    #[test]
+    fn silence_gate_mutes_quiet_breath_even_when_rms_mix_is_one() {
+        // Quiet input around -52 dBFS (~0.0025), gate at -40 dBFS (0.01).
+        let window = vec![0.0025; 44_960];
+        let mut output = vec![0.15; 14_880]; // simulated breath hallucination at 48 kHz
+        let mut scratch = RmsMixScratch::default();
+        apply_realtime_dynamics_with_scratch(
+            &window,
+            12_400,
+            40_000,
+            4_000,
+            &mut output,
+            48_000,
+            1.0,
+            -40.0,
+            &mut scratch,
+        );
+        assert!(
+            output.iter().all(|&s| s == 0.0),
+            "sub-threshold breath must be muted even when rms_mix_rate == 1.0"
+        );
+    }
+
+    #[test]
+    fn silence_gate_opens_smoothly_for_speech_holds_and_releases_without_clicks() {
+        let mut window = vec![0.0; 44_960];
+        // Active speech from 40_960..42_560 (100 ms inside the 310 ms tail 40_000..44_960).
+        window[40_960..42_560].fill(0.1); // -20 dBFS, well above -35 dBFS gate
+        let mut output = vec![0.2; 14_880]; // 310 ms at 48 kHz
+        let mut scratch = RmsMixScratch::default();
+        apply_realtime_dynamics_with_scratch(
+            &window,
+            12_400,
+            40_000,
+            4_000,
+            &mut output,
+            48_000,
+            1.0,
+            -35.0,
+            &mut scratch,
+        );
+        // Leading silence stays muted (first 30 ms).
+        assert!(output[..1440].iter().all(|&s| s == 0.0));
+        // Speech region passes at full unity gain (around 70..140 ms -> 3360..6720).
+        assert!(
+            output[3360..6720].iter().all(|&s| (s - 0.2).abs() < 1e-5),
+            "voiced region must pass at unity gain"
+        );
+        // Trailing silence after hold (40 ms) + release (80 ms) returns to 0.
+        assert!(
+            output[14_400..].iter().all(|&s| s == 0.0),
+            "tail after hold + release must close cleanly"
+        );
+        // No abrupt sample-to-sample clicks.
+        let max_jump = output
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_jump < 0.002,
+            "gate transitions must be smooth: {max_jump}"
+        );
+    }
+
+    #[test]
+    fn silence_gate_state_matches_across_overlapping_sola_revisions_and_long_hysteresis() {
+        // Speech opens the gate in revision 0, then input drops into the hysteresis
+        // band (-42 dBFS for a -40 dBFS threshold / -44 dBFS close threshold) for
+        // over 1 second (4 consecutive revisions) before falling silent.
+        let quiet_in_hysteresis = 10.0_f32.powf(-42.0 / 20.0);
+        let mut stream = vec![0.0; 44_960 + 4 * 4_000];
+        stream[40_000..41_600].fill(0.1); // 100 ms speech
+        stream[41_600..56_000].fill(quiet_in_hysteresis); // 900 ms in hysteresis band
+
+        let mut scratch = RmsMixScratch::default();
+        let mut prev_out = vec![0.25; 14_880];
+        for rev in 0..5 {
+            let start = rev * 4_000;
+            let win = &stream[start..start + 44_960];
+            let mut out = vec![0.25; 14_880];
+            apply_realtime_dynamics_with_scratch(
+                win,
+                12_400,
+                40_000,
+                4_000,
+                &mut out,
+                48_000,
+                1.0,
+                -40.0,
+                &mut scratch,
+            );
+            if rev > 0 {
+                // Compare SOLA crossfade overlap: prev_out[12_000..14_400] (50 ms) vs out[0..2_400].
+                let max_diff = prev_out[12_000..14_400]
+                    .iter()
+                    .zip(&out[..2_400])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_diff < 1e-5,
+                    "SOLA overlap gate gain diverged at revision {rev} (max_diff={max_diff})"
+                );
+            }
+            if rev <= 3 {
+                // Sustained -42 dBFS audio inside hysteresis band must stay open!
+                assert!(
+                    out[4_800..12_000].iter().all(|&s| (s - 0.25).abs() < 1e-5),
+                    "gate prematurely closed during sustained hysteresis at revision {rev}"
+                );
+            }
+            prev_out = out;
+        }
+    }
+
+    #[test]
+    fn rms_mix_has_unity_gain_at_block_boundaries_when_source_has_preroll() {
+        // Non-F0 / block boundary regression: constant equal-amplitude input
+        // (with preroll history) and constant equal-amplitude output (no preroll)
+        // must produce exact unity gain at sample 0 with no 1.275x/1.414x jump.
+        let window = vec![0.2; 44_960];
+        let mut output = vec![0.2; 4_800]; // 100 ms @ 48 kHz
+        let mut scratch = RmsMixScratch::default();
+        apply_realtime_dynamics_with_scratch(
+            &window,
+            4_800,
+            48_000,
+            1_600,
+            &mut output,
+            48_000,
+            0.3,
+            vocal_types::RESPONSE_THRESHOLD_OFF_DB,
+            &mut scratch,
+        );
+        let max_err = output
+            .iter()
+            .map(|&s| (s - 0.2).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err < 1e-5,
+            "boundary RMS mismatch caused gain discontinuity: max_err={max_err}"
+        );
+    }
+
+    #[test]
+    fn rms_mix_caps_upward_boost_on_near_silent_decoder_dip() {
+        let window = vec![0.3; 1600];
+        let mut output = vec![0.001; 1600];
+        apply_realtime_rms_mix(&window, 16_000, &mut output, 16_000, 0.0);
+        assert!(
+            output.iter().all(|&s| s <= 0.001 * MAX_RMS_GAIN + 1e-6),
+            "RMS boost must stay bounded on near-silent decoder output"
+        );
     }
 
     #[test]

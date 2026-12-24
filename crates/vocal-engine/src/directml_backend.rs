@@ -11,7 +11,7 @@ use crate::{
     },
     logging,
     state::{EngineLifecycle, EngineStatus},
-    streaming_output::{RmsMixScratch, apply_realtime_rms_mix_with_scratch, decoder_source_tail},
+    streaming_output::{RmsMixScratch, apply_realtime_dynamics_with_scratch},
 };
 
 pub use crate::audio_adapter::GraphStreamConfig as DirectMlStreamConfig;
@@ -156,6 +156,7 @@ impl DirectMlEngine {
         self.window.reset();
         self.buffers.reset();
         self.joiner.reset();
+        self.rms_scratch.reset();
         self.warmup_remaining = if self.stream.warmup {
             self.window
                 .target_samples()
@@ -211,12 +212,15 @@ impl DirectMlEngine {
                 self.converted_scratch.len()
             )));
         }
-        apply_realtime_rms_mix_with_scratch(
-            decoder_source_tail(wave, result.audio.len(), self.pipeline.sample_rate),
-            16000,
+        apply_realtime_dynamics_with_scratch(
+            wave,
+            result.audio.len(),
+            self.pipeline.sample_rate,
+            internal.len(),
             &mut self.converted_scratch,
             format.sample_rate,
             config.rms_mix_rate,
+            config.response_threshold_db,
             &mut self.rms_scratch,
         );
         self.joiner

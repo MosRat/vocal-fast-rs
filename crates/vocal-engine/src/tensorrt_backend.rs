@@ -19,12 +19,12 @@ use crate::{
     EngineError, EngineReloadConfig, InferenceEngine,
     audio_adapter::{
         RealtimeBufferState, StreamingBackendAdapter, StreamingOutputJoiner, StreamingWindow,
-        apply_rms_mix, tail_into,
+        tail_into,
     },
     config::{TensorRtEngineSpec, TensorRtReloadConfig},
     logging,
     state::{EngineLifecycle, EngineStatus},
-    streaming_output::{RmsMixScratch, apply_realtime_rms_mix_with_scratch, decoder_source_tail},
+    streaming_output::{RmsMixScratch, apply_realtime_dynamics_with_scratch},
 };
 
 use vocal_tensorrt::{
@@ -299,6 +299,7 @@ impl TensorRtEngine {
         self.window.reset();
         self.output_joiner.reset();
         self.realtime_buffers.reset();
+        self.rms_scratch.reset();
 
         self.last_timings = None;
         self.adapter.reset();
@@ -384,6 +385,7 @@ impl TensorRtEngine {
             self.stream_config = realtime_config;
             self.output_joiner = joiner;
             self.realtime_buffers.reset();
+            self.rms_scratch.reset();
 
             self.speaker_id = backend.speaker_id;
             self.last_timings = None;
@@ -465,10 +467,16 @@ impl TensorRtEngine {
             );
             self.pipeline.recycle_audio(result.audio);
             tail_into(&self.converted_scratch, frames, &mut self.joined_scratch);
-            apply_rms_mix(
-                self.adapter.mono_input(format, samples),
+            apply_realtime_dynamics_with_scratch(
+                window,
+                frames,
+                format.sample_rate,
+                self.chunk_scratch.len(),
                 &mut self.joined_scratch,
+                format.sample_rate,
                 config.rms_mix_rate,
+                config.response_threshold_db,
+                &mut self.rms_scratch,
             );
             self.realtime_buffers.append_output(&self.joined_scratch);
             frames
@@ -538,12 +546,15 @@ impl TensorRtEngine {
             format.sample_rate,
             &mut self.converted_scratch,
         );
-        apply_realtime_rms_mix_with_scratch(
-            decoder_source_tail(window, model_audio.len(), self.model_sample_rate),
-            16000,
+        apply_realtime_dynamics_with_scratch(
+            window,
+            model_audio.len(),
+            self.model_sample_rate,
+            internal.len(),
             &mut self.converted_scratch,
             format.sample_rate,
             config.rms_mix_rate,
+            config.response_threshold_db,
             &mut self.rms_scratch,
         );
         self.pipeline.recycle_audio(output.audio);

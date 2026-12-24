@@ -100,15 +100,6 @@ impl StreamingBackendAdapter {
         }
         Ok(frames)
     }
-
-    #[cfg(feature = "tensorrt-rtx")]
-    pub(crate) fn mono_input<'a>(&'a self, format: AudioFormat, samples: &'a [f32]) -> &'a [f32] {
-        if format.channels == 1 {
-            samples
-        } else {
-            &self.mono_scratch
-        }
-    }
 }
 
 #[cfg(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx"))]
@@ -166,27 +157,6 @@ pub(crate) fn tail_into(samples: &[f32], frames: usize, output: &mut Vec<f32>) {
     output.clear();
     output.resize(frames.saturating_sub(samples.len()), 0.);
     output.extend_from_slice(&samples[samples.len().saturating_sub(frames)..]);
-}
-
-/// Apply the RVC RMS mix policy to a block after it has been converted back to
-/// the public output sample rate.
-#[cfg_attr(not(feature = "tensorrt-rtx"), allow(dead_code))]
-pub(crate) fn apply_rms_mix(source: &[f32], output: &mut [f32], rate: f32) {
-    if source.is_empty() || output.is_empty() || rate >= 1.0 {
-        return;
-    }
-    let rate = rate.clamp(0.0, 1.0);
-    let source_rms = rms(source).max(1e-6);
-    let output_rms = rms(output).max(1e-6);
-    let gain = (source_rms / output_rms).powf(1.0 - rate);
-    for sample in output {
-        *sample *= gain;
-    }
-}
-
-#[cfg_attr(not(feature = "tensorrt-rtx"), allow(dead_code))]
-fn rms(samples: &[f32]) -> f32 {
-    (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
 /// A reusable fixed-size internal-rate window for neural backends.

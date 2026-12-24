@@ -39,6 +39,7 @@ pub struct CpuPipeline {
     matcher: PitchMatcher,
     calibration_mask: Vec<f32>,
     calibration_fresh_frames: usize,
+    calibration_skip_frames: usize,
     buffers: PipelineBuffers,
 }
 #[derive(Default)]
@@ -247,6 +248,7 @@ impl CpuPipeline {
             matcher: PitchMatcher::default(),
             calibration_mask: Vec::with_capacity(frames + 1),
             calibration_fresh_frames: usize::MAX,
+            calibration_skip_frames: 0,
             buffers: PipelineBuffers {
                 features: vec![0.; hubert_frames * feature_width],
                 pitchf: vec![0.; frames],
@@ -260,19 +262,30 @@ impl CpuPipeline {
         self.matcher.reset();
         self.rmvpe.reset();
         self.calibration_fresh_frames = usize::MAX;
+        self.calibration_skip_frames = 0;
     }
 
     pub fn reset_pitch_matching(&mut self) {
+        self.reset_pitch_matching_with_pending(0);
+    }
+
+    /// Unlock automatic pitch matching and skip `pending_frames` already
+    /// buffered by the caller prior to the recalibration request.
+    pub fn reset_pitch_matching_with_pending(&mut self, pending_frames: usize) {
         self.matcher.reset();
         self.calibration_fresh_frames = 0;
+        self.calibration_skip_frames = pending_frames;
     }
 
     /// Record how many 10 ms frames entered the rolling waveform window for the
     /// upcoming streaming inference so recalibration ignores pre-request speech.
     pub fn note_streaming_advance(&mut self, advance_frames: usize) {
+        let skipped = advance_frames.min(self.calibration_skip_frames);
+        self.calibration_skip_frames -= skipped;
+        let fresh_advance = advance_frames - skipped;
         if self.calibration_fresh_frames < usize::MAX {
             self.calibration_fresh_frames =
-                self.calibration_fresh_frames.saturating_add(advance_frames);
+                self.calibration_fresh_frames.saturating_add(fresh_advance);
             if self.calibration_fresh_frames >= self.frames {
                 self.calibration_fresh_frames = usize::MAX;
             }

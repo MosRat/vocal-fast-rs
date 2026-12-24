@@ -311,6 +311,23 @@ pub unsafe extern "C" fn vf_core_session_set_controls_json(
     })
 }
 
+/// ABI 1.2 optional entry point to unlock automatic pitch matching so the next
+/// voiced speech frames recalibrate without resetting acoustic history or SOLA.
+///
+/// # Safety
+/// `session` must be a live `VfSession*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vf_core_session_recalibrate_pitch(session: *mut VfSession) -> VfStatus {
+    catch_ffi(|| {
+        if session.is_null() {
+            return VfStatus::InvalidArg;
+        }
+        let session = unsafe { &*session.cast::<SessionInner>() };
+        session.recalibrate_pitch();
+        VfStatus::Ok
+    })
+}
+
 unsafe extern "C" fn session_stop(session: *mut VfSession) -> VfStatus {
     catch_ffi(|| {
         if session.is_null() {

@@ -537,6 +537,10 @@ impl SessionInner {
         self.mailbox.send(&self.handoff, None)
     }
 
+    pub fn recalibrate_pitch(&self) {
+        self.handoff.controls.request_pitch_recalibration();
+    }
+
     /// Real-time planar audio callback. Zero locks, zero heap allocations (even
     /// on error paths), zero drops.
     pub unsafe fn process_planar(

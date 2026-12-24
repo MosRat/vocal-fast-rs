@@ -11,6 +11,7 @@ use vocal_fast_core::abi::{
 
 type GetApiFn = unsafe extern "C" fn(u32, *mut VfCoreApi) -> VfStatus;
 type SetControlsJsonFn = unsafe extern "C" fn(*mut VfSession, *const c_char) -> VfStatus;
+type RecalibratePitchFn = unsafe extern "C" fn(*mut VfSession) -> VfStatus;
 
 fn locate_core_dll() -> PathBuf {
     #[cfg(windows)]
@@ -282,6 +283,14 @@ fn dynamic_dll_abi_round_trip_multi_session_and_error_guards() {
         unsafe { set_controls_json(session_a, bad_gate_json.as_ptr()) },
         VfStatus::InvalidArg
     );
+    let recalibrate_pitch: libloading::Symbol<'_, RecalibratePitchFn> =
+        unsafe { library.get(b"vf_core_session_recalibrate_pitch\0") }
+            .expect("resolve vf_core_session_recalibrate_pitch");
+    assert_eq!(
+        unsafe { recalibrate_pitch(std::ptr::null_mut()) },
+        VfStatus::InvalidArg
+    );
+    assert_eq!(unsafe { recalibrate_pitch(session_a) }, VfStatus::Ok);
 
     // Rich JSON status snapshot works and frees cleanly.
     json_ptr = std::ptr::null_mut();

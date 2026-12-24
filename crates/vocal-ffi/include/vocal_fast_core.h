@@ -135,6 +135,12 @@ VfStatus vf_core_session_set_controls_json(
     VfSession* session,
     const char* controls_json_utf8);
 
+/* ABI 1.2 optional symbol: unlock automatic pitch matching so the next voiced
+ * speech frames recalibrate without resetting acoustic history or SOLA. */
+typedef VfStatus (*VfSessionRecalibratePitchFn)(VfSession* session);
+
+VfStatus vf_core_session_recalibrate_pitch(VfSession* session);
+
 #ifdef __cplusplus
 }
 #endif

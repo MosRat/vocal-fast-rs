@@ -680,6 +680,15 @@ impl Drop for AudioWriteLease<'_> {
     }
 }
 
+/// Read-only capture horizon for control-thread requests. No slot access.
+#[derive(Clone)]
+pub struct ClaimedSequenceReader(Arc<RingInner>);
+impl ClaimedSequenceReader {
+    pub fn claimed_sequence(&self) -> u64 {
+        self.0.claimed_sequence.0.load(Ordering::Acquire)
+    }
+}
+
 /// The only reader handle a ring should have. All methods are non-blocking.
 pub struct AudioConsumer {
     inner: Arc<RingInner>,
@@ -692,6 +701,10 @@ pub struct AudioConsumer {
 }
 
 impl AudioConsumer {
+    pub fn claimed_sequence_handle(&self) -> ClaimedSequenceReader {
+        ClaimedSequenceReader(Arc::clone(&self.inner))
+    }
+
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }

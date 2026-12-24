@@ -497,6 +497,7 @@ pub struct DuplexWorkerAdapter {
     logical_output_format: AudioFormat,
     batch_samples: usize,
     input_batch: Vec<f32>,
+    batch_blocks: std::collections::VecDeque<(u64, usize)>,
     converted: Vec<f32>,
     input_timestamp: AudioTimestamp,
     pending_render: Vec<f32>,
@@ -576,6 +577,11 @@ impl DuplexWorkerAdapter {
                 })?,
         )?;
         input_batch.clear();
+        // A converted block contributes at least one sample or is omitted.
+        let mut batch_blocks = std::collections::VecDeque::new();
+        batch_blocks
+            .try_reserve_exact(input_batch.capacity())
+            .map_err(|error| AudioError::AllocationFailed(error.to_string()))?;
         let mut pending_render = allocate_samples(
             output_converter
                 .output_capacity_samples()
@@ -596,6 +602,7 @@ impl DuplexWorkerAdapter {
             logical_output_format,
             batch_samples,
             converted: allocate_samples(batch_samples.max(input_batch.capacity()))?,
+            batch_blocks,
             input_batch,
             input_timestamp: AudioTimestamp::ZERO,
             pending_render,
@@ -619,15 +626,20 @@ impl DuplexWorkerAdapter {
             .div_ceil(self.capture.block_frames.max(1))
     }
 
-    /// Arm a drain barrier covering everything currently buffered in
-    /// `input_batch` plus every capture block with `sequence < boundary_sequence`
+    /// Arm a drain barrier covering buffered and incoming samples from
+    /// capture blocks with `sequence < boundary_sequence`
     /// (typically `worker.input.claimed_sequence()` plus any input resampler
     /// flush blocks). Once [`Self::input_boundary_drained`] returns true, all
     /// pre-boundary capture samples have been delivered.
     pub fn mark_input_boundary_sequence(&mut self, boundary_sequence: u64) {
         self.input_boundary_armed = true;
         self.stale_until_sequence = boundary_sequence;
-        self.stale_batch_samples = self.input_batch.len();
+        self.stale_batch_samples = self
+            .batch_blocks
+            .iter()
+            .filter(|(seq, _)| *seq < boundary_sequence)
+            .map(|(_, len)| *len)
+            .sum();
     }
 
     fn note_observed_sequence(&mut self, sequence: u64) {
@@ -699,6 +711,13 @@ impl DuplexWorkerAdapter {
         })
     }
 
+    /// Let a worker poll control requests after waking, even if the very
+    /// first arriving capture block will complete an inference batch.
+    pub fn needs_input(&self) -> bool {
+        self.pending_render.len() - self.render_offset < self.render.block_samples()
+            && (self.batch_samples == 0 || self.input_batch.len() < self.batch_samples)
+    }
+
     /// Reuse the conversion buffer across batches. The callback fills the
     /// cleared output with exactly one interleaved sample per input sample.
     pub fn process_batch_into(
@@ -753,6 +772,19 @@ impl DuplexWorkerAdapter {
         let batch_timestamp = self.input_timestamp;
         self.input_batch.copy_within(target.., 0);
         self.input_batch.truncate(self.input_batch.len() - target);
+        let mut consumed = target;
+        while consumed > 0 {
+            let (_, count) = self
+                .batch_blocks
+                .front_mut()
+                .expect("buffered samples have a source block");
+            let take = consumed.min(*count);
+            *count -= take;
+            consumed -= take;
+            if *count == 0 {
+                self.batch_blocks.pop_front();
+            }
+        }
         self.stale_batch_samples = self.stale_batch_samples.saturating_sub(target);
         self.input_timestamp = self
             .input_timestamp
@@ -792,6 +824,7 @@ impl DuplexWorkerAdapter {
             converter.reset();
         }
         self.input_batch.clear();
+        self.batch_blocks.clear();
         self.input_timestamp = AudioTimestamp::ZERO;
         self.pending_render.clear();
         self.render_offset = 0;
@@ -846,8 +879,12 @@ impl DuplexWorkerAdapter {
         let before = self.input_batch.len();
         self.input_converter
             .process_append(input.samples(), &mut self.input_batch)?;
+        let added = self.input_batch.len() - before;
+        if added > 0 {
+            self.batch_blocks.push_back((sequence, added));
+        }
         if self.input_boundary_armed && sequence < self.stale_until_sequence {
-            self.stale_batch_samples = self.input_batch.len();
+            self.stale_batch_samples += added;
         }
         let input_frames = input.samples().len() / usize::from(self.capture.format.channels);
         drop(input);
@@ -1339,6 +1376,43 @@ mod tests {
             image_18k < 0.001,
             "18 kHz upsampling image should be suppressed > 60 dB: {image_18k}"
         );
+    }
+
+    #[test]
+    fn delayed_boundary_counts_only_pre_request_buffered_blocks() {
+        use super::super::{BlockAssembler, StreamIo, StreamQueueConfig};
+        let stream = StreamConfig {
+            format: AudioFormat::MONO_48K,
+            block_frames: 480,
+            queue_blocks: 4,
+        };
+        let (mut device, mut worker) =
+            StreamIo::new_with_queue_config(stream, StreamQueueConfig::new(4, 4))
+                .unwrap()
+                .split();
+        let mut adapter =
+            DuplexWorkerAdapter::with_batch_frames(&worker, stream.format, stream.format, 12000)
+                .unwrap();
+        let mut assembler = BlockAssembler::new(stream).unwrap();
+        let horizon = worker.input.claimed_sequence_handle();
+        let before = horizon.claimed_sequence();
+        assembler.push(&[0.9; 960], &mut device.input).unwrap();
+        for _ in 0..2 {
+            adapter
+                .receive_input(
+                    &mut worker,
+                    WorkerInputPolicy::Fifo,
+                    Some(std::time::Duration::ZERO),
+                )
+                .unwrap();
+        }
+        adapter.mark_input_boundary_sequence(before);
+        assert!(adapter.input_boundary_drained());
+        adapter.mark_input_boundary_sequence(before + 1);
+        assert_eq!(adapter.stale_batch_samples, 480);
+        adapter.reset_history();
+        assert!(adapter.batch_blocks.is_empty());
+        assert!(adapter.input_boundary_drained());
     }
 
     #[test]

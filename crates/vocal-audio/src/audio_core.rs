@@ -226,7 +226,8 @@ mod tests {
         let dual_clock = RealtimeBufferConfig::for_batch(stream, 12_000).unwrap();
         let host = RealtimeBufferConfig::for_host_callback(stream, 12_000, 960).unwrap();
         assert_eq!(host.batch_frames, 12_000);
-        assert_eq!(host.queues.render_prefill_blocks, 27);
+        // The host now times the two margin blocks independently of ring depth.
+        assert_eq!(host.queues.render_prefill_blocks, 25);
         assert!(host.queues.render_prefill_blocks < dual_clock.queues.render_prefill_blocks);
         assert_eq!(host.queues.input_blocks, 52);
         assert_eq!(host.queues.output_blocks, 54);

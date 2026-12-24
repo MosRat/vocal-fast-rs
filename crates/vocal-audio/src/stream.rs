@@ -432,7 +432,7 @@ impl UnderflowFade {
     }
 
     fn set_fade_frames(&mut self, frames: usize) {
-        self.fade_frames = frames;
+        self.fade_frames = frames.min(usize::MAX - 1);
         self.reset();
     }
 
@@ -449,7 +449,7 @@ impl UnderflowFade {
             return;
         }
         let valid_samples = output.len().saturating_sub(underflow_samples);
-        let denom = (self.fade_frames + 1) as f32;
+        let denom = (self.fade_frames as f64 + 1.0) as f32;
 
         if valid_samples > 0 {
             if self.in_underflow {
@@ -774,3 +774,25 @@ impl BlockDrainer {
 /// explicit: callbacks operate on interleaved f32 samples.
 pub type F32InputCallback<'a> = dyn FnMut(&[f32]) + Send + 'a;
 pub type F32OutputCallback<'a> = dyn FnMut(&mut [f32]) + Send + 'a;
+
+#[test]
+fn extreme_public_fades_remain_finite() {
+    let cfg = StreamConfig {
+        format: vocal_types::AudioFormat::MONO_48K,
+        block_frames: 480,
+        queue_blocks: 3,
+    };
+    for mut drainer in [
+        BlockDrainer::new(cfg)
+            .unwrap()
+            .with_underflow_fade_frames(usize::MAX),
+        BlockDrainer::new(cfg)
+            .unwrap()
+            .with_underflow_fade_ms(f32::MAX),
+    ] {
+        let mut output = [1.; 8];
+        drainer.underflow_fade.apply(&mut output, 0);
+        drainer.underflow_fade.apply(&mut output, 8);
+        assert!(output.iter().all(|x| x.is_finite()));
+    }
+}

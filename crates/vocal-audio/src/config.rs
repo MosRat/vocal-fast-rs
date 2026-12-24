@@ -168,7 +168,8 @@ impl RealtimeBufferConfig {
     /// Single-clock host callback buffer policy (for example, an in-process
     /// DAW or OBS filter that pushes capture and drains render from the same
     /// callback clock). Without dual-device clock drift, render prefill only
-    /// needs one model batch plus a bounded compute margin.
+    /// needs one complete batch. The host counts elapsed frames separately
+    /// for the compute margin so it need not wait for a second batch.
     pub fn for_host_callback(
         stream: StreamConfig,
         batch_frames: usize,
@@ -187,7 +188,7 @@ impl RealtimeBufferConfig {
                 input.max(stream.queue_blocks),
                 output.max(stream.queue_blocks),
             )
-            .with_render_prefill(margin_blocks)
+            .with_render_prefill(1)
             .validate()?;
             return Ok(Self {
                 batch_frames: 0,
@@ -207,7 +208,7 @@ impl RealtimeBufferConfig {
         let output = prefill
             .and_then(|p| p.checked_add(batch_blocks))
             .and_then(|v| v.checked_add(2));
-        let (Some(prefill), Some(input), Some(output)) = (prefill, input, output) else {
+        let (Some(input), Some(output)) = (input, output) else {
             return Err(AudioError::InvalidConfig(
                 "host callback queue capacity overflows usize".into(),
             ));
@@ -216,7 +217,7 @@ impl RealtimeBufferConfig {
             input.max(stream.queue_blocks),
             output.max(stream.queue_blocks),
         )
-        .with_render_prefill(prefill)
+        .with_render_prefill((batch_frames / stream.block_frames).max(1))
         .validate()?;
         Ok(Self {
             batch_frames,

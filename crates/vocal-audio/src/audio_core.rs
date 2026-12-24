@@ -757,4 +757,107 @@ mod tests {
         assert_eq!(output, [1.0, 2.0, 0.0, 0.0]);
         assert_eq!(report.underflow_samples, 2);
     }
+
+    #[test]
+    fn optional_underflow_fade_smooths_entry_recovery_and_frame_slip() {
+        let cfg = StreamConfig {
+            format: AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+            block_frames: 4,
+            queue_blocks: 4,
+        };
+        let ring = AudioRing::new(cfg).unwrap();
+        let (mut producer, mut consumer) = ring.split();
+        let mut drainer = BlockDrainer::new(cfg)
+            .unwrap()
+            .with_underflow_fade_frames(3);
+
+        // 1. Steady audio establishes per-channel last_frame = [0.8, -0.4].
+        producer
+            .try_push(&[0.8, -0.4, 0.8, -0.4, 0.8, -0.4, 0.8, -0.4])
+            .unwrap();
+        let mut out = [0.0; 8];
+        let r1 = drainer.drain(&mut out, &mut consumer).unwrap();
+        assert_eq!(r1.underflow_samples, 0);
+        assert_eq!(out, [0.8, -0.4, 0.8, -0.4, 0.8, -0.4, 0.8, -0.4]);
+
+        // 2. Underflow split across two short 2-frame callbacks smoothly decays
+        // [0.75, 0.5, 0.25, 0.0] while still reporting exact underflow_samples.
+        let mut drop_a = [9.0; 4];
+        let r2 = drainer.drain(&mut drop_a, &mut consumer).unwrap();
+        assert_eq!(r2.underflow_samples, 4);
+        assert!((drop_a[0] - 0.6).abs() < 1e-5);
+        assert!((drop_a[1] - (-0.3)).abs() < 1e-5);
+        assert!((drop_a[2] - 0.4).abs() < 1e-5);
+        assert!((drop_a[3] - (-0.2)).abs() < 1e-5);
+
+        let mut drop_b = [9.0; 4];
+        let r3 = drainer.drain(&mut drop_b, &mut consumer).unwrap();
+        assert_eq!(r3.underflow_samples, 4);
+        assert!((drop_b[0] - 0.2).abs() < 1e-5);
+        assert!((drop_b[1] - (-0.1)).abs() < 1e-5);
+        assert_eq!(drop_b[2], 0.0);
+        assert_eq!(drop_b[3], 0.0);
+
+        // 3. Recovery ramps smoothly back up [0.25, 0.5, 0.75, 1.0].
+        producer
+            .try_push(&[1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        let mut rec = [0.0; 8];
+        let r4 = drainer.drain(&mut rec, &mut consumer).unwrap();
+        assert_eq!(r4.underflow_samples, 0);
+        assert!((rec[0] - 0.25).abs() < 1e-5);
+        assert!((rec[1] - (-0.25)).abs() < 1e-5);
+        assert!((rec[2] - 0.5).abs() < 1e-5);
+        assert!((rec[4] - 0.75).abs() < 1e-5);
+        assert!((rec[6] - 1.0).abs() < 1e-5);
+
+        // 4. FrameSlip::Drop underflow also applies smooth fade-out.
+        let mut slip_out = [9.0; 8];
+        let r5 = drainer
+            .drain_with_slip(&mut slip_out, &mut consumer, FrameSlip::Drop)
+            .unwrap();
+        assert_eq!(r5.underflow_samples, 8);
+        assert!((slip_out[0] - 0.75).abs() < 1e-5);
+        assert!((slip_out[2] - 0.5).abs() < 1e-5);
+        assert!((slip_out[4] - 0.25).abs() < 1e-5);
+        assert_eq!(slip_out[6], 0.0);
+
+        // 5. Short 1-frame underflow (incomplete fade-out) crossfades smoothly
+        // from the remaining tail instead of dropping abruptly back to near-zero.
+        drainer.reset();
+        producer
+            .try_push(&[1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        let mut unity = [0.0; 8];
+        drainer.drain(&mut unity, &mut consumer).unwrap();
+        let mut one_frame_gap = [0.0; 2];
+        let rgap = drainer.drain(&mut one_frame_gap, &mut consumer).unwrap();
+        assert_eq!(rgap.underflow_samples, 2);
+        assert!((one_frame_gap[0] - 0.75).abs() < 1e-5);
+        assert!((one_frame_gap[1] - (-0.75)).abs() < 1e-5);
+
+        producer
+            .try_push(&[1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
+            .unwrap();
+        let mut short_rec = [0.0; 8];
+        drainer.drain(&mut short_rec, &mut consumer).unwrap();
+        // Recovery interpolates 0.75 -> 1.0 (0.8125, 0.875, 0.9375, 1.0), never dropping to 0.25.
+        assert!((short_rec[0] - 0.8125).abs() < 1e-5);
+        assert!((short_rec[1] - (-0.8125)).abs() < 1e-5);
+        assert!((short_rec[2] - 0.875).abs() < 1e-5);
+        assert!((short_rec[4] - 0.9375).abs() < 1e-5);
+        assert!((short_rec[6] - 1.0).abs() < 1e-5);
+
+        // 6. Explicit reset clears recovery ramp so fresh audio starts at unity.
+        drainer.reset();
+        producer
+            .try_push(&[0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5])
+            .unwrap();
+        let mut after_reset = [0.0; 8];
+        drainer.drain(&mut after_reset, &mut consumer).unwrap();
+        assert_eq!(after_reset, [0.5; 8]);
+    }
 }

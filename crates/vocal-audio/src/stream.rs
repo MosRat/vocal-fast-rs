@@ -385,8 +385,108 @@ pub struct DrainStats {
     pub underflow_samples: u64,
 }
 
+/// Allocation-free per-channel fade-out/fade-in state applied optionally on
+/// render underflow and recovery to avoid hard step discontinuities (clicks).
+struct UnderflowFade {
+    fade_frames: usize,
+    channels: usize,
+    last_frame: Vec<f32>,
+    recovery_from: Vec<f32>,
+    in_underflow: bool,
+    fade_out_pos: usize,
+    fade_in_pos: usize,
+}
+
+impl UnderflowFade {
+    fn new(channels: usize) -> Result<Self, AudioError> {
+        Ok(Self {
+            fade_frames: 0,
+            channels,
+            last_frame: allocate_samples(channels)?,
+            recovery_from: allocate_samples(channels)?,
+            in_underflow: false,
+            fade_out_pos: 0,
+            fade_in_pos: 0,
+        })
+    }
+
+    fn set_fade_frames(&mut self, frames: usize) {
+        self.fade_frames = frames;
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.last_frame.fill(0.0);
+        self.recovery_from.fill(0.0);
+        self.in_underflow = false;
+        self.fade_out_pos = self.fade_frames;
+        self.fade_in_pos = self.fade_frames;
+    }
+
+    fn apply(&mut self, output: &mut [f32], underflow_samples: usize) {
+        if self.fade_frames == 0 || output.is_empty() || self.channels == 0 {
+            return;
+        }
+        let valid_samples = output.len().saturating_sub(underflow_samples);
+        let denom = (self.fade_frames + 1) as f32;
+
+        if valid_samples > 0 {
+            if self.in_underflow {
+                self.in_underflow = false;
+                self.fade_in_pos = 0;
+            }
+            if self.fade_in_pos < self.fade_frames {
+                let valid_frames = valid_samples / self.channels;
+                for frame in 0..valid_frames {
+                    if self.fade_in_pos >= self.fade_frames {
+                        break;
+                    }
+                    let gain = (self.fade_in_pos + 1) as f32 / denom;
+                    let base = frame * self.channels;
+                    for ch in 0..self.channels {
+                        output[base + ch] =
+                            self.recovery_from[ch] * (1.0 - gain) + output[base + ch] * gain;
+                    }
+                    self.fade_in_pos += 1;
+                }
+            }
+            let tail_start = valid_samples - self.channels;
+            self.last_frame
+                .copy_from_slice(&output[tail_start..valid_samples]);
+        }
+
+        if underflow_samples > 0 {
+            if !self.in_underflow {
+                self.in_underflow = true;
+                self.fade_out_pos = 0;
+                self.recovery_from.copy_from_slice(&self.last_frame);
+            }
+            let missing_frames = underflow_samples / self.channels;
+            for frame in 0..missing_frames {
+                if self.fade_out_pos >= self.fade_frames {
+                    self.recovery_from.fill(0.0);
+                    break;
+                }
+                let gain = 1.0 - (self.fade_out_pos + 1) as f32 / denom;
+                let base = valid_samples + frame * self.channels;
+                for ch in 0..self.channels {
+                    let sample = self.last_frame[ch] * gain;
+                    output[base + ch] = sample;
+                    self.recovery_from[ch] = sample;
+                }
+                self.fade_out_pos += 1;
+            }
+            if self.fade_out_pos >= self.fade_frames {
+                self.last_frame.fill(0.0);
+                self.recovery_from.fill(0.0);
+            }
+        }
+    }
+}
+
 /// Drain fixed blocks into arbitrary device callback sizes. Underflow is
-/// rendered as silence and reported to the caller for telemetry.
+/// rendered as silence (or optional short fade concealment) and reported to
+/// the caller for telemetry.
 pub struct BlockDrainer {
     config: StreamConfig,
     current: Vec<f32>,
@@ -394,11 +494,13 @@ pub struct BlockDrainer {
     current_timestamp: AudioTimestamp,
     stats: DrainStats,
     epoch: u64,
+    underflow_fade: UnderflowFade,
 }
 
 impl BlockDrainer {
     pub fn new(config: StreamConfig) -> Result<Self, AudioError> {
         let config = config.validate()?;
+        let channels = usize::from(config.format.channels);
         Ok(Self {
             config,
             current: allocate_samples(config.block_samples())?,
@@ -406,7 +508,28 @@ impl BlockDrainer {
             current_timestamp: AudioTimestamp::ZERO,
             stats: DrainStats::default(),
             epoch: 0,
+            underflow_fade: UnderflowFade::new(channels)?,
         })
+    }
+
+    /// Enable allocation-free per-channel fade-out/fade-in concealment on
+    /// underflow and recovery. Passing `<= 0.0` keeps exact zero-fill behavior.
+    pub fn with_underflow_fade_ms(mut self, fade_ms: f32) -> Self {
+        let frames = if fade_ms.is_finite() && fade_ms > 0.0 {
+            ((f64::from(self.config.format.sample_rate) * f64::from(fade_ms)) / 1000.0)
+                .round()
+                .max(1.0) as usize
+        } else {
+            0
+        };
+        self.underflow_fade.set_fade_frames(frames);
+        self
+    }
+
+    /// Enable allocation-free fade concealment using an exact frame count.
+    pub fn with_underflow_fade_frames(mut self, fade_frames: usize) -> Self {
+        self.underflow_fade.set_fade_frames(fade_frames);
+        self
     }
 
     pub fn drain(
@@ -428,6 +551,7 @@ impl BlockDrainer {
         }
         if !consumer.ready_for_playback() {
             output.fill(0.0);
+            self.underflow_fade.reset();
             return Ok(report);
         }
         // The common WASAPI/cpal path uses a fixed engine period equal to one
@@ -438,12 +562,14 @@ impl BlockDrainer {
                 Ok((_, timestamp)) => {
                     report.blocks_consumed = 1;
                     report.source_timestamp = timestamp;
+                    self.underflow_fade.apply(output, 0);
                     self.record(report);
                     return Ok(report);
                 }
                 Err(AudioError::QueueEmpty) => {
                     output.fill(0.0);
                     report.underflow_samples = output.len();
+                    self.underflow_fade.apply(output, report.underflow_samples);
                     self.record(report);
                     return Ok(report);
                 }
@@ -476,6 +602,7 @@ impl BlockDrainer {
             self.offset += take;
             written += take;
         }
+        self.underflow_fade.apply(output, report.underflow_samples);
         self.record(report);
         Ok(report)
     }
@@ -505,6 +632,7 @@ impl BlockDrainer {
         }
         if !consumer.ready_for_playback() {
             output.fill(0.0);
+            self.underflow_fade.reset();
             return Ok(DrainReport::default());
         }
         let channels = self.config.format.channels as usize;
@@ -568,6 +696,7 @@ impl BlockDrainer {
                 self.offset += channels;
             }
         }
+        self.underflow_fade.apply(output, report.underflow_samples);
         self.record(report);
         Ok(report)
     }
@@ -616,6 +745,7 @@ impl BlockDrainer {
     pub fn reset(&mut self) {
         self.offset = self.current.len();
         self.current_timestamp = AudioTimestamp::ZERO;
+        self.underflow_fade.reset();
     }
 }
 

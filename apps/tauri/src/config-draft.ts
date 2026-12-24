@@ -31,6 +31,13 @@ export function rebaseConfigDraft(draft: GuiConfig, base: GuiConfig, saved: GuiC
   return { config, conflicts: conflicts.filter(path => path !== 'modelPath') };
 }
 
+export function applyRetrievalClamp(config: GuiConfig, next: Snapshot): GuiConfig {
+  const retrievalUnavailable = next.engine?.supportsRetrieval === false
+    || (next.engine === null && next.lastConfigUpdate === 'planBuildRequired');
+  if (!retrievalUnavailable || next.config.conversion.indexRatio !== 0) return config;
+  return { ...config, conversion: { ...config.conversion, indexRatio: 0 } };
+}
+
 /** Preserve edits when a model operation changes only the persisted model path. */
 export function reconcileConfigDraft(
   draft: GuiConfig,
@@ -43,12 +50,12 @@ export function reconcileConfigDraft(
   const settings = (config: GuiConfig) => backendChange
     ? { ...config, modelPath: null, backend: null, backendAuto: null, directmlSourcesPath: null, directmlDeviceId: null, tensorrtArtifactsPath: null, tensorrt: { ...config.tensorrt, artifactsPath: null, hubertSource: null, rmvpeSource: null } }
     : { ...config, modelPath: null };
-  const unchangedSettings = JSON.stringify(settings(base.config)) === JSON.stringify(settings(next.config));
+  const unchangedSettings = JSON.stringify(settings(applyRetrievalClamp(base.config, next))) === JSON.stringify(settings(next.config));
   const delta = next.configRevision - base.configRevision;
   const canRebase = unchangedSettings && delta >= 0 && delta <= 1
     && (revision === base.configRevision || revision === next.configRevision);
   return {
-    config: { ...draft, modelPath: next.config.modelPath, ...(backendChange ? {
+    config: { ...applyRetrievalClamp(draft, next), modelPath: next.config.modelPath, ...(backendChange ? {
       backend: next.config.backend,
       backendAuto: next.config.backendAuto,
       directmlSourcesPath: next.config.directmlSourcesPath,

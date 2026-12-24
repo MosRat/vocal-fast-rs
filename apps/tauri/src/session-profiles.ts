@@ -1,6 +1,8 @@
 export const SESSION_PROFILES = [
   { id: 'reference', name: 'Reference', description: 'Flexible inference window', detail: '11,200 – 44,960 samples' },
   { id: 'voice_changer', name: 'Voice changer', description: 'Compact inference window', detail: '11,200 samples' },
+  { id: 'low_latency', name: 'Low latency', description: 'Short realtime context', detail: '21,440 samples' },
+  { id: 'balanced', name: 'Balanced', description: 'Medium realtime context', detail: '35,520 samples' },
   { id: 'realtime_44960', name: 'Applio', description: 'Full realtime context', detail: '44,960 samples' },
 ] as const;
 

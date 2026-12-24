@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { reconcileConfigDraft } from '../src/config-draft.ts';
+import { renderSessionProfiles } from '../src/session-profiles.ts';
 import { AppState } from '../src/app-state.ts';
 import { decideDependencyInstallAction, decidePostRefreshRetryAction, dependencyGateRequiredForSelection } from '../src/dependency-policy.ts';
 import { defaultConfig } from '../src/types.ts';
@@ -165,4 +167,57 @@ test('retrying failed or cancelled dependency prep never authorizes download wit
   assert.equal(decidePostRefreshRetryAction('ready'), 'load');
   assert.equal(decidePostRefreshRetryAction('binding'), 'bind');
   assert.equal(decidePostRefreshRetryAction('needsConsent'), 'prompt-consent');
+});
+
+test('active dependency events follow the selected voice and cancellation wins over ready', () => {
+  const state = new AppState('studio', 'dark');
+  state.selectedModelPath = 'b.vfrm';
+  const event = { jobId: 7, revision: 1, phase: 'downloading', modelPath: 'b.vfrm' };
+  assert.equal(state.acceptDependencyStatus({ ...event, modelPath: 'a.vfrm' }, 1), false);
+  assert.equal(state.acceptDependencyStatus(event, 2), true);
+  assert.equal(state.acceptDependencyStatus({ ...event, jobId: 8, modelPath: 'a.vfrm' }, 3), false);
+  assert.equal(state.acceptDependencyStatus({ ...event, revision: 2, phase: 'cancelling' }, 4), true);
+  assert.equal(state.acceptDependencyStatus({ ...event, revision: 3, phase: 'ready' }, 5), false);
+  assert.equal(state.acceptDependencyStatus({ ...event, revision: 3, phase: 'cancelled' }, 6), true);
+  assert.equal(state.modelDependencyStatus.phase, 'cancelled');
+});
+
+test('authoritative retrieval clamp preserves pitch edits without a draft conflict', () => {
+  const config = defaultConfig();
+  config.conversion.indexRatio = 0.7;
+  const base = { config, configRevision: 1 };
+  const next = { config: defaultConfig(), configRevision: 2, engine: { supportsRetrieval: false } };
+  const draft = { ...config, conversion: { ...config.conversion, pitchSemitones: 2, indexRatio: 0.4 } };
+  const result = reconcileConfigDraft(draft, base, next, 1, false);
+  assert.equal(result.conflict, false);
+  assert.equal(result.config.conversion.indexRatio, 0);
+  assert.equal(result.config.conversion.pitchSemitones, 2);
+  const state = new AppState('studio', 'dark');
+  state.acceptSnapshot(base);
+  state.stageDraft(draft);
+  state.acceptSnapshot(next);
+  assert.equal(state.draftConflict, false);
+  assert.equal(state.draftConfig.conversion.indexRatio, 0);
+
+  // Loading an indexless model under TensorRT before plans exist (engine: null,
+  // lastConfigUpdate: 'planBuildRequired') must also reconcile the clamp cleanly.
+  const pendingPlansNext = {
+    config: defaultConfig(),
+    configRevision: 2,
+    engine: null,
+    lastConfigUpdate: 'planBuildRequired',
+  };
+  const pendingResult = reconcileConfigDraft(draft, base, pendingPlansNext, 1, false);
+  assert.equal(pendingResult.conflict, false);
+  assert.equal(pendingResult.config.conversion.indexRatio, 0);
+  assert.equal(pendingResult.config.conversion.pitchSemitones, 2);
+});
+
+test('both canonical TensorRT profiles render as selectable and checked', () => {
+  for (const id of ['balanced', 'low_latency']) {
+    const html = renderSessionProfiles(id, false);
+    assert.ok(html.includes(`value="${id}" data-session-profile checked`));
+    assert.equal(html.match(/data-session-profile checked/g).length, 1);
+    assert.equal(html.match(/data-session-profile/g).length, 5);
+  }
 });

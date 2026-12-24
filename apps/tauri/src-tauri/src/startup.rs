@@ -230,6 +230,7 @@ pub fn initialize(
     if let Some(notice) = state.initialize_processing_backend(processing_backends.clone())? {
         notices.push(notice);
     }
+    let config = state.snapshot()?.config;
     let requires_complete_bundle = startup_requires_complete_bundle(&config, &processing_backends);
     let saved_model = config.model_path.as_ref().and_then(|path| {
         match vocal_model::inspect_model_artifact(path) {

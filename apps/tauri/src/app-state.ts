@@ -1,7 +1,7 @@
 import { samePath } from './format.ts';
 import { defaultConfig, type AudioDeviceCatalog, type BootStatus, type ErrorReport, type GuiConfig, type ModelCatalog, type ModelArtifactInspection, type ModelComponents, type ModelDependencyStatus, type ProcessingBackendCatalog, type Snapshot, type StartupResources, type PreparationStatus, type ThemePreference } from './types.ts';
 import { DiagnosticsHistory } from './diagnostics-history.ts';
-import { automaticConfig, rebaseConfigDraft, sameConfig } from './config-draft.ts';
+import { automaticConfig, applyRetrievalClamp, rebaseConfigDraft, sameConfig } from './config-draft.ts';
 import type { ViewRoute } from './router';
 
 export class AppState {
@@ -100,7 +100,9 @@ export class AppState {
   }
 
   supportsRetrieval(): boolean {
-    if (this.snapshot?.engine && this.snapshot.engine.supportsRetrieval === false) return false;
+    if (this.snapshot?.engine?.supportsRetrieval === false) return false;
+    if (this.snapshot?.config.backend === 'directMl' && this.snapshot.config.directmlSourcesPath
+      && this.snapshot.engine?.supportsRetrieval === true) return true;
     const loadedPath = this.snapshot?.config.modelPath;
     if (loadedPath) {
       const components = samePath(this.modelSelectionPath(), loadedPath)
@@ -118,8 +120,10 @@ export class AppState {
     const current = this.modelDependencyStatus;
     const activeJob = !!current && current.jobId > 0
       && ['queued', 'listing', 'downloading', 'binding', 'cancelling'].includes(current.phase);
+    if (current && current.jobId > 0 && current.jobId === next.jobId
+      && (current.phase === 'cancelling' || current.phase === 'cancelled') && next.phase === 'ready') return false;
     if (activeJob && next.jobId === 0) return false;
-    if (next.jobId === 0 && next.modelPath) {
+    if (next.modelPath) {
       const selected = this.modelSelectionPath().trim();
       const resolvedSelected = this.modelInspection && samePath(this.modelInspection.selectionPath, selected)
         ? this.modelInspection.path
@@ -178,7 +182,7 @@ export class AppState {
       const request = this.automaticSaveRequest;
       const acknowledged = request && next.configRevision > request.revision
         && sameConfig(next.config, request.config);
-      const rebased = rebaseConfigDraft(this.draftConfig, acknowledged ? request.config : this.draftBaseConfig, next.config);
+      const rebased = rebaseConfigDraft(applyRetrievalClamp(this.draftConfig, next), acknowledged ? request.config : this.draftBaseConfig, next.config);
       this.draftConfig = rebased.config;
       this.draftConflict ||= rebased.conflicts.length > 0;
       this.draftRevision = next.configRevision;

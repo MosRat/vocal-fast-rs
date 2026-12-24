@@ -298,7 +298,10 @@ export function createAppActions(state: AppState, render: () => void, scheduleRe
       }
       const status = await call<ModelDependencyStatus>('get_model_dependency_status');
       if (status.jobId !== jobId) throw new Error('Dependency operation was replaced by another request');
-      state.acceptDependencyStatus(status, performance.now());
+      if (!state.acceptDependencyStatus(status, performance.now())) {
+        if (state.modelDependencyStatus?.jobId === jobId && state.modelDependencyStatus.revision > status.revision) continue;
+        throw new Error('Dependency operation cancelled or selection changed');
+      }
       const signature = `${status.phase}:${status.downloadedBytes}:${status.totalBytes ?? ''}:${status.message}`;
       if (signature !== lastSignature) {
         lastSignature = signature;
@@ -313,7 +316,10 @@ export function createAppActions(state: AppState, render: () => void, scheduleRe
     state.acceptDependencyStatus(started, performance.now());
     render();
     const finished = dependencyActive(started) ? await waitForDependency(started.jobId) : started;
-    if (finished.phase !== 'ready' || !finished.resolvedModelPath) {
+    const current = state.modelDependencyStatus;
+    if (finished.phase !== 'ready' || !finished.resolvedModelPath
+      || (current?.jobId === finished.jobId && (current.phase === 'cancelled' || current.phase === 'cancelling'))
+      || !samePath(state.modelSelectionPath(), path)) {
       throw new Error(finished.error?.message ?? finished.message);
     }
     const resolved = finished.resolvedModelPath;

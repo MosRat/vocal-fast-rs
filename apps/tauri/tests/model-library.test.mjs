@@ -13,4 +13,9 @@ test('index recommendation avoids selecting an unrelated index',()=>{
   const indices=['voices/a.index','voices/b.index'].map(path=>({path,kind:'index'}));
   assert.equal(suggestIndex('weights/b.pth',indices),'voices/b.index');
   assert.equal(suggestIndex('weights/c.pth',indices),'');
+  // Even a lone index must match the model name instead of silently pairing unrelated voices.
+  const lone=['voices/other.index'].map(path=>({path,kind:'index'}));
+  assert.equal(suggestIndex('weights/voice.pth',lone),'');
+  const added=['added_IVF511_Flat_nprobe_1_default_v2.index'].map(path=>({path,kind:'index'}));
+  assert.equal(suggestIndex('default.pth',added),'added_IVF511_Flat_nprobe_1_default_v2.index');
 });

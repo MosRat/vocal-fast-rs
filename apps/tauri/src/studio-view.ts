@@ -17,7 +17,7 @@ import type { ModelManagement } from './model-management';
 import type { ObsIntegration } from './obs-integration';
 import type { RoutingWizard } from './routing-wizard';
 import type { AppState } from './app-state';
-import { pipelineBusy, configLocked, conversionLocked, modelSelectionLabel } from './workspace-selectors';
+import { pipelineBusy, configLocked, conversionLocked, dependencyActive, dependencyGateRequired, modelSelectionLabel } from './workspace-selectors';
 import { button, panelHeader, slider, deviceOptions, renderConfigPersistence, renderProcessingBackend, syncDraftControls } from './workspace-controls';
 import { renderSettingsPanel } from './settings-view';
 
@@ -70,20 +70,43 @@ function renderSidebar(state: AppState): string {
 
 function renderModelControls(state: AppState, locked: boolean): string {
   const path = displayPath(state.modelSelectionPath());
-  return `<div class="model-actions"><div class="model-path-row"><input id="modelPath" aria-label="Model path" title="${escapeHtml(path)}" value="${escapeHtml(path)}" placeholder="Paste a model path…" ${locked ? 'disabled' : ''}/></div>${renderDependencySetup(state, locked)}<div class="model-action-row"><span id="modelSelectionStatus" class="model-selection-status" role="status">${modelSelectionLabel(state)}</span><div class="model-buttons">${button(state, 'load', 'Load', 'folder', 'primary compact', locked || !path.trim() || !backendAvailable(state.draftConfig ?? state.snapshot?.config ?? defaultConfig(), state.processingBackends) || (!!state.modelDependencyStatus && state.modelDependencyStatus.phase !== 'ready'), 'Load selected model')}${button(state, 'unload', 'Unload', undefined, 'secondary compact', locked || !state.snapshot?.model, 'Unload the current model')}</div></div></div>`;
+  const config = state.draftConfig ?? state.snapshot?.config ?? defaultConfig();
+  const components = state.selectedComponents();
+  const acousticOnly = !!components && !components.synth.present && (components.hubert.present || components.rmvpe.present);
+  const dependencyBlocked = dependencyGateRequired(state, config) && !!state.modelDependencyStatus && state.modelDependencyStatus.phase !== 'ready';
+  return `<div class="model-actions"><div class="model-path-row"><input id="modelPath" aria-label="Model path" title="${escapeHtml(path)}" value="${escapeHtml(path)}" placeholder="Paste a model path…" ${locked ? 'disabled' : ''}/></div>${acousticOnly ? renderAcousticRegistration(state, locked) : renderDependencySetup(state, locked)}<div class="model-action-row"><span id="modelSelectionStatus" class="model-selection-status" role="status">${modelSelectionLabel(state)}</span><div class="model-buttons">${button(state, 'load', 'Load', 'folder', 'primary compact', locked || !path.trim() || acousticOnly || !backendAvailable(config, state.processingBackends) || dependencyBlocked, 'Load selected model')}${button(state, 'unload', 'Unload', undefined, 'secondary compact', locked || !state.snapshot?.model, 'Unload the current model')}</div></div></div>`;
+}
+
+function renderAcousticRegistration(state: AppState, locked: boolean): string {
+  const path = state.modelSelectionPath().trim();
+  const components = state.selectedComponents();
+  if (!components || components.synth.present) return '';
+  const isHubert = components.hubert.present;
+  const label = isHubert ? 'HuBERT' : 'RMVPE';
+  const currentShared = isHubert ? state.sharedHubertSource : state.sharedRmvpeSource;
+  const alreadyRegistered = !!currentShared && samePath(currentShared, path);
+  return `<section class="model-dependency-setup" role="status" aria-live="polite"><div class="dependency-heading"><strong>Shared ${label} weight (not a standalone voice)</strong><span>${alreadyRegistered ? 'Active' : 'Acoustic component'}</span></div><p>Register this file as the shared ${label} source, then select a Synth-only voice model to bind and load it offline.</p><div class="dependency-actions"><button id="registerSharedAcoustic" class="button primary compact" ${locked || alreadyRegistered ? 'disabled' : ''}>${icon('check', 14)}${alreadyRegistered ? `Registered as shared ${label}` : `Use as shared ${label}`}</button></div></section>`;
 }
 
 function renderDependencySetup(state: AppState, locked: boolean): string {
   const status = state.modelDependencyStatus;
-  if (!status || status.phase === 'idle' || status.phase === 'ready') return '';
+  const hasManualSources = !!(state.effectiveHubertSource() || state.effectiveRmvpeSource());
+  const pickButtons = `<button id="pickHubertDependency" class="button ghost compact" ${locked ? 'disabled' : ''}>Choose HuBERT</button><button id="pickRmvpeDependency" class="button ghost compact" ${locked ? 'disabled' : ''}>Choose RMVPE</button>${hasManualSources ? `<button id="clearModelDependencies" class="button ghost compact" ${locked ? 'disabled' : ''}>Reset sources</button>` : ''}`;
+  if (!status || status.phase === 'idle' || status.phase === 'ready') {
+    if (hasManualSources && state.modelInspectionError) {
+      return `<section class="model-dependency-setup failed" role="status" aria-live="polite"><div class="dependency-heading"><strong>${escapeHtml(state.modelInspectionError)}</strong><span>Override error</span></div><p>Reset manual acoustic sources to fall back to your shared folder, or pick compatible weights.</p><div class="dependency-actions">${pickButtons}</div></section>`;
+    }
+    return '';
+  }
   const item = (label: string, value: ModelDependencyStatus['hubert']) => `<span class="dependency-item"><strong>${label}</strong><span>${value.present ? `Ready · ${formatBytes(value.sizeBytes)}` : `Missing${value.expectedSizeBytes ? ` · ${formatBytes(value.expectedSizeBytes)}` : ''}`}</span></span>`;
-  const active = ['queued', 'listing', 'downloading', 'binding', 'cancelling'].includes(status.phase);
+  const active = dependencyActive(status);
+  const precheckBinding = status.phase === 'binding' && !active;
   const progress = status.totalBytes ? ` · ${formatBytes(status.downloadedBytes)} / ${formatBytes(status.totalBytes)}` : '';
-  const actions = status.phase === 'needsConsent' || status.phase === 'binding'
-    ? `<button id="installModelDependencies" class="button primary compact" ${locked ? 'disabled' : ''}>${icon(status.phase === 'binding' ? 'sparkle' : 'download', 14)}${status.phase === 'binding' ? 'Prepare and continue' : 'Download and continue'}</button><button id="pickHubertDependency" class="button ghost compact" ${locked ? 'disabled' : ''}>Choose HuBERT</button><button id="pickRmvpeDependency" class="button ghost compact" ${locked ? 'disabled' : ''}>Choose RMVPE</button>`
+  const actions = status.phase === 'needsConsent' || precheckBinding
+    ? `<button id="installModelDependencies" class="button primary compact" ${locked ? 'disabled' : ''}>${icon(precheckBinding ? 'sparkle' : 'download', 14)}${precheckBinding ? 'Prepare and continue' : 'Download and continue'}</button>${pickButtons}`
     : active ? `<button id="cancelModelDependencies" class="button ghost compact">Cancel</button>`
-      : status.phase === 'failed' || status.phase === 'cancelled' ? `<button id="installModelDependencies" class="button secondary compact" ${locked ? 'disabled' : ''}>Retry</button>` : '';
-  return `<section class="model-dependency-setup ${status.phase === 'failed' ? 'failed' : ''}" role="status" aria-live="polite"><div class="dependency-heading"><strong>${escapeHtml(status.message)}</strong><span>${active ? `${escapeHtml(status.phase)}${progress}` : 'Setup required'}</span></div><div class="dependency-items">${item('HuBERT', status.hubert)}${item('RMVPE', status.rmvpe)}</div>${status.phase === 'needsConsent' ? '<p>Shared acoustic models are downloaded once and reused by every voice model on this device.</p>' : ''}<div class="dependency-actions">${actions}</div></section>`;
+      : status.phase === 'failed' || status.phase === 'cancelled' ? `<button id="installModelDependencies" class="button secondary compact" ${locked ? 'disabled' : ''}>Retry</button>${pickButtons}` : '';
+  return `<section class="model-dependency-setup ${status.phase === 'failed' ? 'failed' : ''}" role="status" aria-live="polite"><div class="dependency-heading"><strong>${escapeHtml(status.message)}</strong><span>${active ? `${escapeHtml(status.phase)}${progress}` : precheckBinding ? 'Ready to bind locally' : 'Setup required'}</span></div><div class="dependency-items">${item('HuBERT', status.hubert)}${item('RMVPE', status.rmvpe)}</div>${status.phase === 'needsConsent' ? '<p>Shared acoustic models are downloaded once and reused by every voice model on this device.</p>' : ''}<div class="dependency-actions">${actions}</div></section>`;
 }
 
 function renderModelCatalog(state: AppState, locked: boolean): string {
@@ -151,8 +174,9 @@ export function renderWorkspace(state: AppState, appRoot: HTMLElement, routingWi
   const audioPanel = activeSection === 'audio'
     ? `<article class="panel audio-panel" data-section-target="audio">${panelHeader('AUDIO ROUTING', 'Devices', button(state, 'refreshDevices', 'Refresh', 'refresh', 'icon-only', false, 'Refresh device list'))}<div class="host-line"><span class="live-indicator ${audio?.active ? 'active' : ''}"></span><span>${state.devices ? escapeHtml(state.devices.host) : 'Audio host not queried'}</span><span class="host-count">${state.devices ? `${state.devices.devices.length} devices` : '—'}</span></div><label class="field-label">Capture<select id="inputDevice" ${modelLocked ? 'disabled' : ''}>${deviceOptions(state, 'input', config.inputDevice)}</select></label><label class="field-label">Render<select id="outputDevice" ${modelLocked ? 'disabled' : ''}>${deviceOptions(state, 'output', config.outputDevice)}</select></label><div class="route-summary"><span>${icon('speaker', 14)}${escapeHtml(inputName ?? 'System default')}</span><span class="route-arrow">→</span><span>${escapeHtml(outputName ?? 'System default')}</span></div>${renderAudioRoute(audio?.route ?? null)}${obsIntegration.render('obs-audio')}${routingWizard.render('routing-audio', routingLocked)}</article>`
     : '';
+  const retrievalSupported = state.supportsRetrieval();
   const tuningPanel = activeSection === 'tuning'
-    ? `<article class="panel tuning-panel" data-section-target="tuning">${panelHeader('VOICE CONTROLS', 'Shape the sound', `<span class="panel-badge subtle">${running ? 'Live · instant update' : 'Auto-save · live'}</span>`)}${renderPitchMatching(config.conversion, conversionLocked(state))}<div class="slider-list">${slider(state, 'pitch', 'Additional pitch', `${config.conversion.pitchSemitones.toFixed(1)} st`, config.conversion.pitchSemitones, -24, 24, 0.1)}${slider(state, 'index', 'Index ratio', config.conversion.indexRatio.toFixed(2), config.conversion.indexRatio, 0, 1, 0.01)}${slider(state, 'protect', 'Unvoiced protect', config.conversion.protect.toFixed(2), config.conversion.protect, 0, 1, 0.01)}${slider(state, 'rms', 'RMS mix', config.conversion.rmsMixRate.toFixed(2), config.conversion.rmsMixRate, 0, 1, 0.01)}</div></article>`
+    ? `<article class="panel tuning-panel" data-section-target="tuning">${panelHeader('VOICE CONTROLS', 'Shape the sound', `<span class="panel-badge subtle">${running ? 'Live · instant update' : 'Auto-save · live'}</span>`)}${renderPitchMatching(config.conversion, conversionLocked(state))}<div class="slider-list">${slider(state, 'pitch', 'Additional pitch', `${config.conversion.pitchSemitones.toFixed(1)} st`, config.conversion.pitchSemitones, -24, 24, 0.1)}${slider(state, 'index', retrievalSupported ? 'Index ratio' : 'Index ratio · no index', config.conversion.indexRatio.toFixed(2), config.conversion.indexRatio, 0, 1, 0.01, !retrievalSupported)}${slider(state, 'protect', 'Unvoiced protect', config.conversion.protect.toFixed(2), config.conversion.protect, 0, 1, 0.01)}${slider(state, 'rms', 'RMS mix', config.conversion.rmsMixRate.toFixed(2), config.conversion.rmsMixRate, 0, 1, 0.01)}</div>${retrievalSupported ? '' : '<p class="field-hint">This voice model has no embedded retrieval index, so Index ratio stays locked at 0.</p>'}</article>`
     : '';
   const modelsPanel = activeSection === 'models' ? modelManagement.render(state.modelCatalog, modelLocked) : '';
   const diagnosticsPanel = activeSection === 'diagnostics'

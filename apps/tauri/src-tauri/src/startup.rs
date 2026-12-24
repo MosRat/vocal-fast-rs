@@ -204,53 +204,6 @@ pub fn initialize(
     {
         notices.push(format!("The saved model library is unavailable: {path}"));
     }
-    let saved_model = config.model_path.as_ref().and_then(|path| {
-        match vocal_model::inspect_model_artifact(path) {
-            Ok(inspection) => {
-                let request = vocal_runtime::model_library::ModelDependencyRequest {
-                    model_path: PathBuf::from(path),
-                    library_directory: config.model_directory.clone().map(PathBuf::from),
-                    cache_directory: None,
-                    allow_download: false,
-                    hubert_source: None,
-                    rmvpe_source: None,
-                };
-                match vocal_runtime::model_library::inspect_dependencies(&request) {
-                    Ok(status) if status.phase == vocal_runtime::model_library::DependencyPhase::Ready => {
-                        let resolved = status
-                            .resolved_model_path
-                            .map(|value| value.display().to_string())
-                            .unwrap_or_else(|| path.clone());
-                        let resolved_inspection = if resolved == *path {
-                            inspection
-                        } else {
-                            vocal_model::inspect_model_artifact(&resolved).unwrap_or(inspection)
-                        };
-                        Some(StartupModel {
-                            path: resolved,
-                            summary: ModelSummary::from(&resolved_inspection.manifest),
-                            components: resolved_inspection.components,
-                        })
-                    }
-                    Ok(_) => {
-                        notices.push("The saved voice needs HuBERT and RMVPE setup before it can be restored.".into());
-                        None
-                    }
-                    Err(error) => {
-                        notices.push(format!("The saved voice dependencies could not be inspected: {error}"));
-                        None
-                    }
-                }
-            }
-            Err(error) => {
-                notices.push(format!(
-                    "The saved model is unavailable: {error}. Choose a model to continue."
-                ));
-                None
-            }
-        }
-    });
-
     state.set_boot_phase(
         BootPhase::DetectingDevices,
         Some("Discovering audio devices and processing backends…".into()),
@@ -277,6 +230,69 @@ pub fn initialize(
     if let Some(notice) = state.initialize_processing_backend(processing_backends.clone())? {
         notices.push(notice);
     }
+    let requires_complete_bundle = startup_requires_complete_bundle(&config, &processing_backends);
+    let saved_model = config.model_path.as_ref().and_then(|path| {
+        match vocal_model::inspect_model_artifact(path) {
+            Ok(inspection) => {
+                if !requires_complete_bundle {
+                    if !inspection.components.synth.present {
+                        notices.push("The saved file contains only acoustic weights; choose a voice model in Studio.".into());
+                        return None;
+                    }
+                    return Some(StartupModel {
+                        path: path.clone(),
+                        summary: ModelSummary::from(&inspection.manifest),
+                        components: inspection.components,
+                    });
+                }
+                let request = vocal_runtime::model_library::ModelDependencyRequest {
+                    model_path: PathBuf::from(path),
+                    library_directory: config.model_directory.clone().map(PathBuf::from),
+                    cache_directory: None,
+                    allow_download: false,
+                    hubert_source: None,
+                    rmvpe_source: None,
+                    metadata_only: true,
+                };
+                match vocal_runtime::model_library::inspect_dependencies(&request) {
+                    Ok(status) if status.phase == vocal_runtime::model_library::DependencyPhase::Ready => {
+                        let resolved = status
+                            .resolved_model_path
+                            .map(|value| value.display().to_string())
+                            .unwrap_or_else(|| path.clone());
+                        let resolved_inspection = if resolved == *path {
+                            inspection
+                        } else {
+                            vocal_model::inspect_model_artifact(&resolved).unwrap_or(inspection)
+                        };
+                        Some(StartupModel {
+                            path: resolved,
+                            summary: ModelSummary::from(&resolved_inspection.manifest),
+                            components: resolved_inspection.components,
+                        })
+                    }
+                    Ok(status) if status.phase == vocal_runtime::model_library::DependencyPhase::Binding => {
+                        notices.push("Shared HuBERT and RMVPE weights are available locally; click Prepare and continue in Studio to finish restoring this voice.".into());
+                        None
+                    }
+                    Ok(_) => {
+                        notices.push("The saved voice needs HuBERT and RMVPE setup before it can be restored.".into());
+                        None
+                    }
+                    Err(error) => {
+                        notices.push(format!("The saved voice dependencies could not be inspected: {error}"));
+                        None
+                    }
+                }
+            }
+            Err(error) => {
+                notices.push(format!(
+                    "The saved model is unavailable: {error}. Choose a model to continue."
+                ));
+                None
+            }
+        }
+    });
     let audio_devices = match audio_devices {
         Ok(devices) => Some(devices),
         Err(error) => {
@@ -290,6 +306,31 @@ pub fn initialize(
         saved_model,
         notices,
     })
+}
+
+fn startup_requires_complete_bundle(
+    config: &vocal_runtime::RuntimeConfig,
+    backends: &vocal_runtime::ProcessingBackendCatalog,
+) -> bool {
+    let effective = if config.backend_auto {
+        backends.recommended
+    } else {
+        config.backend
+    };
+    match effective {
+        vocal_runtime::RuntimeBackend::Passthrough => false,
+        vocal_runtime::RuntimeBackend::DirectMl => config
+            .directml_sources_path
+            .as_deref()
+            .is_none_or(|path| path.trim().is_empty()),
+        vocal_runtime::RuntimeBackend::TensorRtRtx => config
+            .tensorrt
+            .artifacts_path
+            .as_deref()
+            .or(config.tensorrt_artifacts_path.as_deref())
+            .is_none_or(|path| path.trim().is_empty()),
+        vocal_runtime::RuntimeBackend::RvcCpu => true,
+    }
 }
 
 #[cfg(test)]
@@ -313,5 +354,28 @@ mod tests {
         let closing = tracker.set(BootPhase::ShuttingDown, None).unwrap();
         assert!(tracker.set(BootPhase::Ready, None).is_err());
         assert_eq!(tracker.status().unwrap().revision, closing.revision);
+    }
+
+    #[test]
+    fn startup_bundle_gate_matches_custom_backend_manifests() {
+        let mut backends = vocal_runtime::detect_processing_backends();
+        backends.recommended = vocal_runtime::RuntimeBackend::RvcCpu;
+        let mut config = vocal_runtime::RuntimeConfig::default();
+        config.backend_auto = false;
+        config.backend = vocal_runtime::RuntimeBackend::RvcCpu;
+        assert!(startup_requires_complete_bundle(&config, &backends));
+
+        config.backend = vocal_runtime::RuntimeBackend::Passthrough;
+        assert!(!startup_requires_complete_bundle(&config, &backends));
+
+        config.backend = vocal_runtime::RuntimeBackend::DirectMl;
+        assert!(startup_requires_complete_bundle(&config, &backends));
+        config.directml_sources_path = Some("E:/custom-dml".into());
+        assert!(!startup_requires_complete_bundle(&config, &backends));
+
+        config.backend = vocal_runtime::RuntimeBackend::TensorRtRtx;
+        assert!(startup_requires_complete_bundle(&config, &backends));
+        config.tensorrt.artifacts_path = Some("C:/plans/pipeline.json".into());
+        assert!(!startup_requires_complete_bundle(&config, &backends));
     }
 }

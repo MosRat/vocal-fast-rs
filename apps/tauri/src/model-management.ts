@@ -48,7 +48,13 @@ export class ModelManagement {
         this.deps.invoke<string>('default_model_library'),
         this.deps.invoke<ModelImportStatus>('get_model_import_status'),
       ]);
-      if (!this.form.directory) this.form.directory = directory;
+      const configuredDirectory = this.deps.config().modelDirectory?.trim();
+      if (!this.form.directory) this.form.directory = configuredDirectory || directory;
+      // Treat an already-completed job fetched on reconnect as historical so
+      // re-opening the window does not re-trigger completion side effects.
+      if (status.phase === 'ready' && status.jobId > this.completedJob) {
+        this.completedJob = status.jobId;
+      }
       this.observe(status);
     } catch (error) { this.error = messages(error); }
     this.deps.changed();
@@ -104,6 +110,7 @@ export class ModelManagement {
       <div class="ml-wide ml-actions"><span class="ml-save-state" role="status">${this.notice ? icon('check', 14) + e(this.notice) : locked ? 'Stop audio before editing metadata' : this.dirty() ? 'Unsaved model details' : 'Model details are up to date'}</span><button id="ml-reload" class="button ghost" ${this.pending.has('metadata') || this.pending.has('save') ? 'disabled' : ''}>Reload details</button><button id="ml-save" class="button primary" ${metadataLocked || !this.metadata?.editable || !this.dirty() ? 'disabled' : ''}>${this.pending.has('save') ? 'Saving…' : 'Save model details'}</button></div>
     </div>` : `<div class="ml-empty">${icon('database', 28)}<strong>${this.pending.has('metadata') ? 'Reading model details…' : 'Select a VFRM to edit'}</strong><span>Names, notes, author, language, license and tags.</span></div>`;
     const options = (kind: 'models' | 'indices') => (this.remote?.files ?? []).filter(f => kind === 'models' ? f.kind !== 'index' : f.kind === 'index').map(f => `<option value="${e(f.path)}" ${(kind === 'models' ? this.form.modelFile : this.form.indexFile) === f.path ? 'selected' : ''}>${e(f.path)}${f.sizeBytes ? ` · ${formatBytes(f.sizeBytes)}` : ''}</option>`).join('');
+    const localIsVfrm = /\.(vfr|vfrm)$/i.test(this.form.localModel.trim());
     const acquisition = this.mode === 'remote' ? `<div class="model-edit-grid">
       <label class="field-label"><span>Source</span><select id="ml-provider" ${importLocked ? 'disabled' : ''}>${([['hfMirror','HF Mirror'],['huggingFace','Hugging Face'],['modelScope','ModelScope']] as const).map(([v,l])=>`<option value="${v}" ${v===this.form.provider?'selected':''}>${l}</option>`).join('')}</select></label>
       ${this.field('revision', 'Revision (optional)', this.form.revision, importLocked, this.form.provider === 'modelScope' ? 'master' : 'main')}
@@ -111,7 +118,7 @@ export class ModelManagement {
       <div class="ml-wide ml-example"><span>Chinese RVC example</span><button id="ml-example" class="button ghost compact" ${importLocked?'disabled':''}>maotianchen/maobailing_rvc</button></div>
       <div class="ml-wide ml-actions"><span class="field-hint">Public repositories. Choose only the model and matching index.</span><button id="ml-list" class="button secondary" ${importLocked || this.pending.has('list') || !native || !this.form.repository.trim() ? 'disabled' : ''}>${icon('refresh',14)}${this.pending.has('list') ? 'Reading files…' : 'Browse repository'}</button></div>
       ${this.remote ? `<label class="field-label ml-wide"><span>Voice weights / model archive</span><select id="ml-modelFile" ${importLocked ? 'disabled' : ''}><option value="">Choose a model file</option>${options('models')}</select></label><label class="field-label ml-wide"><span>Retrieval index</span><select id="ml-indexFile" ${importLocked || !this.form.modelFile.toLowerCase().endsWith('.pth') ? 'disabled' : ''}><option value="">No separate index</option>${options('indices')}</select></label><div class="ml-wide ml-revision">${this.remote.files.length} supported files · revision ${e(this.remote.repository.revision?.slice(0,12) ?? 'master')}</div>` : ''}
-    </div>` : `<div class="model-edit-grid"><div class="ml-wide ml-path-picker">${this.field('localModel','RVC checkpoint, VFRM or ZIP',this.form.localModel,importLocked)}<button class="button secondary" data-ml-pick="localModel" ${!native||importLocked?'disabled':''}>${icon('folder',14)}Browse</button></div><div class="ml-wide ml-path-picker">${this.field('localIndex','Retrieval index (optional)',this.form.localIndex,importLocked)}<button class="button secondary" data-ml-pick="localIndex" ${!native||importLocked?'disabled':''}>Browse</button></div></div>`;
+    </div>` : `<div class="model-edit-grid"><div class="ml-wide ml-path-picker">${this.field('localModel','RVC checkpoint, VFRM or ZIP',this.form.localModel,importLocked)}<button class="button secondary" data-ml-pick="localModel" ${!native||importLocked?'disabled':''}>${icon('folder',14)}Browse</button></div><div class="ml-wide ml-path-picker">${this.field('localIndex','Retrieval index (optional)',this.form.localIndex,importLocked || localIsVfrm, localIsVfrm ? 'VFRM preserves its embedded index' : '')}<button class="button secondary" data-ml-pick="localIndex" ${!native||importLocked||localIsVfrm?'disabled':''}>Browse</button></div></div>`;
     return `<article class="panel model-management span-2" data-section-target="models">
       <div class="ml-header"><div><div class="kicker">MODEL WORKSPACE</div><h2>Your voice collection</h2><p>Manage details, download weights and build portable VFRM models.</p></div><span class="panel-badge">${icon('database',14)}${catalog?.entries.length ?? 0} models</span></div>
       ${this.error ? `<div class="ml-error" role="alert">${icon('alert',16)}<span>${e(this.error)}</span><button id="ml-dismiss" class="button ghost compact" aria-label="Dismiss model error">Dismiss</button></div>` : ''}
@@ -156,17 +163,21 @@ export class ModelManagement {
           this.form.indexFile=value.toLowerCase().endsWith('.pth')?suggestIndex(value,this.remote?.files??[]):'';
           if(!this.form.name)this.form.name=value.split('/').pop()?.replace(/\.[^.]+$/,'')??'';
           this.deps.changed();
+        }else if(key==='localModel'){
+          this.form.localIndex='';
+          this.deps.changed();
         }else if(key==='provider')this.deps.changed();
         const list=byId<HTMLButtonElement>('list');if(list)list.disabled=!this.form.repository.trim()||this.pending.has('list')||!this.deps.native();
         const start=byId<HTMLButtonElement>('start');if(start)start.disabled=!this.deps.native()||!this.form.name.trim()||!(this.mode==='remote'?this.remote&&this.form.modelFile:this.form.localModel)||this.pending.has('start');
       });
     }
     document.querySelectorAll<HTMLElement>('[data-ml-mode]').forEach(el=>on(el,'click',()=>{this.mode=el.dataset.mlMode as 'remote'|'local';this.deps.changed();}));
-    document.querySelectorAll<HTMLElement>('[data-ml-pick]').forEach(el=>on(el,'click',()=>{const key=el.dataset.mlPick as 'localModel'|'localIndex'|'bundle';void this.task('pick',async()=>{const path=await this.deps.invoke<string|null>('pick_model_file',{kind:key==='localIndex'?'index':key==='bundle'?'acoustic':'model'});if(path){this.form[key]=path;if(key==='localModel'&&!this.form.name)this.form.name=path.split(/[\\/]/).pop()?.replace(/\.[^.]+$/,'')??'';}});}));
+    document.querySelectorAll<HTMLElement>('[data-ml-pick]').forEach(el=>on(el,'click',()=>{const key=el.dataset.mlPick as 'localModel'|'localIndex'|'bundle';void this.task('pick',async()=>{const path=await this.deps.invoke<string|null>('pick_model_file',{kind:key==='localIndex'?'index':key==='bundle'?'acoustic':'model'});if(path){this.form[key]=path;if(key==='localModel'){this.form.localIndex='';if(!this.form.name)this.form.name=path.split(/[\\/]/).pop()?.replace(/\.[^.]+$/,'')??'';}}});}));
     on(byId('list'),'click',()=>{const generation=++this.remoteRequest;const repository={provider:this.form.provider,repository:this.form.repository,revision:this.form.revision||null};void this.task('list',async()=>{const result=await this.deps.invoke<RemoteModelCatalog>('list_remote_models',{repository});if(generation!==this.remoteRequest)return;this.remote=result;this.form.modelFile='';this.form.indexFile='';if(!result.files.length)this.notice='No supported RVC checkpoints, VFRM files or ZIP archives found.';});});
     on(byId('example'),'click',()=>{this.remoteRequest++;this.remote=null;this.form.provider='huggingFace';this.form.repository='maotianchen/maobailing_rvc';this.form.revision='';this.form.modelFile='';this.form.indexFile='';this.deps.changed();});
     const start=()=>void this.task('start',async()=>{
-      const source=this.mode==='remote'?{kind:'remote',repository:this.remote?.repository,modelFile:this.form.modelFile,indexFile:this.form.indexFile||null}:{kind:'local',modelPath:this.form.localModel,indexPath:this.form.localIndex||null};
+      const localAllowsIndex = !/\.(vfr|vfrm)$/i.test(this.form.localModel.trim());
+      const source=this.mode==='remote'?{kind:'remote',repository:this.remote?.repository,modelFile:this.form.modelFile,indexFile:this.form.indexFile||null}:{kind:'local',modelPath:this.form.localModel,indexPath:localAllowsIndex?(this.form.localIndex||null):null};
       const request={source,displayName:this.form.name,libraryDirectory:this.form.directory||null,acousticBundle:this.form.bundle||(!this.form.hubert&&!this.form.rmvpe?this.deps.completeBundle():null),hubertSource:this.form.hubert||null,rmvpeSource:this.form.rmvpe||null};
       this.observe(await this.deps.invoke<ModelImportStatus>('start_model_import',{request}));
     });

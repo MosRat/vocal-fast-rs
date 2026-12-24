@@ -91,6 +91,7 @@ pub struct UiStatus {
 pub struct UiEngineStatus {
     pub state: LifecycleState,
     pub last_error: Option<String>,
+    pub supports_retrieval: bool,
 }
 
 impl From<vocal_runtime::RuntimeEngineStatus> for UiEngineStatus {
@@ -98,6 +99,7 @@ impl From<vocal_runtime::RuntimeEngineStatus> for UiEngineStatus {
         Self {
             state: status.state,
             last_error: status.last_error,
+            supports_retrieval: status.supports_retrieval,
         }
     }
 }

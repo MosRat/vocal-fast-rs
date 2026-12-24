@@ -23,12 +23,13 @@ export function backendAvailable(config: GuiConfig, catalog: ProcessingBackendCa
     && (selected !== 'directMl' || !!selectedDirectMlDevice(config, catalog)?.available);
 }
 
-export function backendLoadSelection(config: GuiConfig, catalog: ProcessingBackendCatalog | null, expectedRevision: number) {
+export function backendLoadSelection(config: GuiConfig, catalog: ProcessingBackendCatalog | null, expectedRevision: number, preserveArtifactsPath = false) {
   return {
     expectedRevision,
     backend: resolvedBackend(config, catalog),
     automatic: config.backendAuto,
     artifactsPath: config.tensorrt.artifactsPath || config.tensorrtArtifactsPath || null,
+    preserveArtifactsPath,
     directmlSourcesPath: config.directmlSourcesPath,
     directmlDeviceId: config.directmlDeviceId,
   };

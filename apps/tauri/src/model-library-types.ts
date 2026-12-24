@@ -33,7 +33,14 @@ export function observeImport(current: ModelImportStatus | null, next: ModelImpo
 }
 export function suggestIndex(model: string, files: RemoteFile[]): string {
   const name = model.split('/').pop()?.replace(/\.(pth|vfr|vfrm|zip)$/i, '').toLowerCase() ?? '';
+  if (!name) return '';
   const indices = files.filter(f => f.kind === 'index');
-  const exact = indices.find(f => f.path.split('/').pop()?.replace(/\.index$/i, '').toLowerCase() === name);
-  return exact?.path ?? (indices.length === 1 ? indices[0].path : '');
+  const stem = (path: string) => path.split('/').pop()?.replace(/\.index$/i, '').toLowerCase() ?? '';
+  const exact = indices.find(f => stem(f.path) === name);
+  if (exact) return exact.path;
+  // Match common RVC naming such as `added_IVF511_Flat_nprobe_1_<name>_v2.index`.
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`(^|[_\\-./\\s])${escaped}($|[_\\-./\\s]|_v[12]$)`);
+  const matches = indices.filter(f => pattern.test(stem(f.path)));
+  return matches.length === 1 ? matches[0].path : '';
 }

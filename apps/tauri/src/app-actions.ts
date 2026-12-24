@@ -104,10 +104,37 @@ export function createAppActions(state: AppState, render: () => void, scheduleRe
         libraryDirectory: config.modelDirectory,
         cacheDirectory: null,
         allowDownload,
-        hubertSource: state.dependencyHubertSource,
-        rmvpeSource: state.dependencyRmvpeSource,
+        hubertSource: state.effectiveHubertSource(),
+        rmvpeSource: state.effectiveRmvpeSource(),
+        metadataOnly: false,
       },
     };
+  }
+
+  async function refreshDependencies(path?: string): Promise<ModelDependencyStatus | null> {
+    const target = (path ?? state.modelSelectionPath()).trim();
+    if (!target || !runningInTauri()) return null;
+    const dependencySequence = ++state.dependencyInspectionSequence;
+    try {
+      const dependencies = await call<ModelDependencyStatus>('inspect_model_dependencies', dependencyRequest(target));
+      if (dependencySequence !== state.dependencyInspectionSequence || !samePath(state.modelSelectionPath(), target)) {
+        return null;
+      }
+      state.modelInspectionError = null;
+      state.acceptDependencyStatus(dependencies, performance.now());
+      render();
+      return dependencies;
+    } catch (error) {
+      if (dependencySequence !== state.dependencyInspectionSequence || !samePath(state.modelSelectionPath(), target)) {
+        return null;
+      }
+      if (!state.effectiveHubertSource() && !state.effectiveRmvpeSource()) {
+        state.modelDependencyStatus = null;
+      }
+      state.modelInspectionError = normalizeError(error).message;
+      render();
+      return null;
+    }
   }
 
   function inspectSelectedModel(): void {
@@ -116,19 +143,36 @@ export function createAppActions(state: AppState, render: () => void, scheduleRe
     const path = state.modelSelectionPath().trim();
     if (!path || !runningInTauri()) return;
     state.inspectionTimer = window.setTimeout(() => {
-      void Promise.all([
-        call<ModelArtifactInspection>('inspect_model_artifact', { path }),
-        call<ModelDependencyStatus>('inspect_model_dependencies', dependencyRequest(path)),
-      ]).then(([result, dependencies]) => {
-        if (sequence !== state.inspectionSequence || dependencySequence !== state.dependencyInspectionSequence || !samePath(state.modelSelectionPath(), path)) return;
-        state.modelInspection = { ...result, selectionPath: path };
-        state.modelDependencyStatus = dependencies;
-        render();
-      }).catch(error => {
-        if (sequence !== state.inspectionSequence || dependencySequence !== state.dependencyInspectionSequence || !samePath(state.modelSelectionPath(), path)) return;
-        state.modelInspectionError = normalizeError(error).message;
-        render();
-      });
+      void call<ModelArtifactInspection>('inspect_model_artifact', { path })
+        .then(async (result) => {
+          if (sequence !== state.inspectionSequence || !samePath(state.modelSelectionPath(), path)) return;
+          state.modelInspection = { ...result, selectionPath: path };
+          state.modelInspectionError = null;
+          if (!result.components.synth.present) {
+            state.modelDependencyStatus = null;
+            render();
+            return;
+          }
+          render();
+          try {
+            const dependencies = await call<ModelDependencyStatus>('inspect_model_dependencies', dependencyRequest(path));
+            if (dependencySequence !== state.dependencyInspectionSequence || !samePath(state.modelSelectionPath(), path)) return;
+            state.acceptDependencyStatus(dependencies, performance.now());
+            render();
+          } catch (error) {
+            if (dependencySequence !== state.dependencyInspectionSequence || !samePath(state.modelSelectionPath(), path)) return;
+            if (!state.effectiveHubertSource() && !state.effectiveRmvpeSource()) {
+              state.modelDependencyStatus = null;
+            }
+            state.modelInspectionError = normalizeError(error).message;
+            render();
+          }
+        })
+        .catch(error => {
+          if (sequence !== state.inspectionSequence || !samePath(state.modelSelectionPath(), path)) return;
+          state.modelInspectionError = normalizeError(error).message;
+          render();
+        });
     }, 300);
   }
 
@@ -253,8 +297,7 @@ export function createAppActions(state: AppState, render: () => void, scheduleRe
       }
       const status = await call<ModelDependencyStatus>('get_model_dependency_status');
       if (status.jobId !== jobId) throw new Error('Dependency operation was replaced by another request');
-      state.modelDependencyStatus = status;
-      state.lastDependencyEventAt = performance.now();
+      state.acceptDependencyStatus(status, performance.now());
       const signature = `${status.phase}:${status.downloadedBytes}:${status.totalBytes ?? ''}:${status.message}`;
       if (signature !== lastSignature) {
         lastSignature = signature;
@@ -266,23 +309,31 @@ export function createAppActions(state: AppState, render: () => void, scheduleRe
 
   async function prepareDependenciesAndLoad(path: string, allowDownload: boolean): Promise<Snapshot> {
     const started = await call<ModelDependencyStatus>('start_model_dependency_install', dependencyRequest(path, allowDownload));
-    state.modelDependencyStatus = started;
-    state.lastDependencyEventAt = performance.now();
+    state.acceptDependencyStatus(started, performance.now());
     render();
     const finished = dependencyActive(started) ? await waitForDependency(started.jobId) : started;
     if (finished.phase !== 'ready' || !finished.resolvedModelPath) {
       throw new Error(finished.error?.message ?? finished.message);
     }
-    state.selectedModelPath = finished.resolvedModelPath;
+    const resolved = finished.resolvedModelPath;
     const config = state.draftConfig ?? state.snapshot?.config ?? defaultConfig();
     const backendChanged = backendSelectionChanged(config, state.snapshot?.config ?? defaultConfig(), state.processingBackends);
-    return call<Snapshot>('load_model', {
-      path: finished.resolvedModelPath,
+    const loaded = await call<Snapshot>('load_model', {
+      path: resolved,
       selection: backendChanged ? backendLoadSelection(config, state.processingBackends, state.draftRevision ?? state.snapshot?.configRevision ?? 0) : null,
     });
+    state.selectedModelPath = undefined;
+    try {
+      const inspected = await call<ModelArtifactInspection>('inspect_model_artifact', { path: resolved });
+      state.modelInspection = { ...inspected, selectionPath: resolved };
+      state.modelInspectionError = null;
+    } catch {
+      /* Snapshot already committed; component metadata can refresh on demand. */
+    }
+    return loaded;
   }
 
-  return { setDraftConfig, clearDraftConfig, queueAutomaticSave, dependencyRequest, inspectSelectedModel, acceptSnapshot, acceptPreparation, validateConfig, openInspector, runAction, prepareDependenciesAndLoad };
+  return { setDraftConfig, clearDraftConfig, queueAutomaticSave, dependencyRequest, refreshDependencies, inspectSelectedModel, acceptSnapshot, acceptPreparation, validateConfig, openInspector, runAction, prepareDependenciesAndLoad };
 }
 
 export type AppActions = ReturnType<typeof createAppActions>;

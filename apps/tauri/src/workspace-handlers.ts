@@ -71,6 +71,8 @@ export function wireHandlers({ state, actions, commands, windowActions, routingW
   on(byId('errorAudioRouting'), 'click', () => { state.errorDialogOpen = false; windowActions.navigateTo('audio'); });
   on(byId<HTMLButtonElement>('load'), 'click', commands.loadModel);
   on(byId<HTMLButtonElement>('installModelDependencies'), 'click', commands.installDependencies);
+  on(byId<HTMLButtonElement>('clearModelDependencies'), 'click', commands.clearDependencies);
+  on(byId<HTMLButtonElement>('registerSharedAcoustic'), 'click', commands.registerSelectedAcoustic);
   for (const kind of ['HuBERT', 'RMVPE'] as const) {
     const hubert = kind === 'HuBERT';
     on(byId<HTMLButtonElement>(hubert ? 'pickHubertDependency' : 'pickRmvpeDependency'), 'click', () => commands.pickDependency(hubert));
@@ -91,6 +93,7 @@ export function wireHandlers({ state, actions, commands, windowActions, routingW
         if (input) input.value = directory;
         state.modelCatalog = await call<ModelCatalog>('list_models', { path: directory });
         actions.setDraftConfig(readConfigForm(state));
+        if (state.modelSelectionPath().trim()) actions.inspectSelectedModel();
       }, settings ? 'settings-browse-models' : 'browse-models'));
     on(byId<HTMLButtonElement>(settings ? 'settingsScanModels' : 'scanModels'), 'click', () =>
       actions.runAction(async () => {
@@ -98,6 +101,7 @@ export function wireHandlers({ state, actions, commands, windowActions, routingW
         if (!directory) throw new Error('Model library folder is required');
         state.modelCatalog = await call<ModelCatalog>('list_models', { path: directory });
         actions.setDraftConfig({ ...(state.draftConfig ?? state.snapshot?.config ?? defaultConfig()), modelDirectory: directory });
+        if (state.modelSelectionPath().trim()) actions.inspectSelectedModel();
       }, settings ? 'settings-scan-models' : 'scan-models'));
   }
   document.querySelectorAll<HTMLButtonElement>('[data-model-path]').forEach((item) =>
@@ -198,6 +202,7 @@ export function wireHandlers({ state, actions, commands, windowActions, routingW
     if (key === 'artifacts') {
       config.tensorrt.artifactsPath = value;
       config.tensorrtArtifactsPath = value;
+      state.customTensorRtArtifactsForPath = value ? state.modelSelectionPath().trim() || null : null;
     } else if (key === 'hubert') config.tensorrt.hubertSource = value;
     else if (key === 'rmvpe') config.tensorrt.rmvpeSource = value;
     else if (key === 'dmlSources') config.directmlSourcesPath = value;

@@ -68,17 +68,20 @@ impl AppState {
         let started = Instant::now();
         let progress = self.preparation.begin(PreparationKind::PrepareTensorRt);
         let prepared = self.prepare_pipeline(&config, request, &progress)?;
+        let prepared_model_path = prepared.model_path.display().to_string();
         config.backend = RuntimeBackend::TensorRtRtx;
         config.tensorrt = prepared.config.clone();
         config.tensorrt.artifacts_path = Some(prepared.artifacts_path.display().to_string());
         config.tensorrt_artifacts_path = config.tensorrt.artifacts_path.clone();
         config.tensorrt_window_samples = config.tensorrt.window_samples;
-        config.model_path = Some(prepared.model_path.display().to_string());
+        config.model_path = Some(prepared_model_path.clone());
         progress.report(
             PreparationPhase::LoadingEngine,
             "Applying the prepared pipeline to the idle engine",
         );
-        if let Err(error) = runtime.apply_prepared_tensorrt_pipeline(config, revision) {
+        let apply_result =
+            runtime.apply_or_load_prepared_tensorrt_pipeline(prepared_model_path, config, revision);
+        if let Err(error) = apply_result {
             let error = GuiError::idle_update(error);
             self.pipeline_failed(&error, started);
             progress.report(PreparationPhase::Failed, error.to_string());

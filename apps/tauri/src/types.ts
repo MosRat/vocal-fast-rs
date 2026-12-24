@@ -265,6 +265,7 @@ export interface Snapshot {
   engine: {
     state: Lifecycle;
     lastError: string | null;
+    supportsRetrieval?: boolean;
   } | null;
   audio: AudioTelemetry;
   tensorrtPipeline: TensorRtPipelineStatus;

@@ -53,6 +53,9 @@ export class AppState {
   lastDependencyEventAt = 0;
   dependencyHubertSource: string | null = null;
   dependencyRmvpeSource: string | null = null;
+  sharedHubertSource: string | null = null;
+  sharedRmvpeSource: string | null = null;
+  customTensorRtArtifactsForPath: string | null = null;
   dependencyInspectionSequence = 0;
   inspectionSequence = 0;
   inspectionTimer: number | undefined;
@@ -79,10 +82,60 @@ export class AppState {
     return this.selectedModelPath ?? this.snapshot?.config.modelPath ?? '';
   }
 
+  effectiveHubertSource(): string | null {
+    return this.dependencyHubertSource ?? this.sharedHubertSource;
+  }
+
+  effectiveRmvpeSource(): string | null {
+    return this.dependencyRmvpeSource ?? this.sharedRmvpeSource;
+  }
+
   selectedComponents(): ModelComponents | null {
     const path = this.modelSelectionPath();
-    return this.modelCatalog?.entries.find(entry => samePath(entry.path, path))?.components
-      ?? (this.modelInspection && (samePath(this.modelInspection.path, path) || samePath(this.modelInspection.selectionPath, path)) ? this.modelInspection.components : null);
+    const inspected = this.modelInspection
+      && (samePath(this.modelInspection.path, path) || samePath(this.modelInspection.selectionPath, path))
+      ? this.modelInspection.components
+      : null;
+    return inspected ?? this.modelCatalog?.entries.find(entry => samePath(entry.path, path))?.components ?? null;
+  }
+
+  supportsRetrieval(): boolean {
+    if (this.snapshot?.engine && this.snapshot.engine.supportsRetrieval === false) return false;
+    const loadedPath = this.snapshot?.config.modelPath;
+    if (loadedPath) {
+      const components = samePath(this.modelSelectionPath(), loadedPath)
+        ? this.selectedComponents()
+        : this.modelCatalog?.entries.find(entry => samePath(entry.path, loadedPath))?.components ?? null;
+      if (components && !components.retrieval.present) return false;
+    } else {
+      const components = this.selectedComponents();
+      if (components?.synth.present && !components.retrieval.present) return false;
+    }
+    return true;
+  }
+
+  acceptDependencyStatus(next: ModelDependencyStatus, observedAt: number): boolean {
+    const current = this.modelDependencyStatus;
+    const activeJob = !!current && current.jobId > 0
+      && ['queued', 'listing', 'downloading', 'binding', 'cancelling'].includes(current.phase);
+    if (activeJob && next.jobId === 0) return false;
+    if (next.jobId === 0 && next.modelPath) {
+      const selected = this.modelSelectionPath().trim();
+      const resolvedSelected = this.modelInspection && samePath(this.modelInspection.selectionPath, selected)
+        ? this.modelInspection.path
+        : null;
+      const matchesSelection = !selected
+        || samePath(selected, next.modelPath)
+        || (!!resolvedSelected && samePath(resolvedSelected, next.modelPath));
+      if (!matchesSelection) return false;
+    }
+    if (current && next.jobId > 0 && current.jobId > 0
+      && (next.jobId < current.jobId || (next.jobId === current.jobId && next.revision < current.revision))) {
+      return false;
+    }
+    this.modelDependencyStatus = next;
+    this.lastDependencyEventAt = observedAt;
+    return true;
   }
 
   profileBuildRequired(): boolean {
@@ -114,6 +167,7 @@ export class AppState {
     this.modelDependencyStatus = null;
     this.dependencyHubertSource = null;
     this.dependencyRmvpeSource = null;
+    this.customTensorRtArtifactsForPath = null;
     return { sequence, dependencySequence };
   }
 

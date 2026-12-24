@@ -6,7 +6,7 @@ import { backendAvailable, renderProcessingBackend as renderBackendView } from '
 import { renderComponentDetails } from './model-components';
 import { preparationActive, renderPreparationProgress } from './preparation-progress';
 import type { AppState } from './app-state';
-import { configLocked, conversionLocked, modelSelectionLabel } from './workspace-selectors';
+import { configLocked, conversionLocked, dependencyGateRequired, modelSelectionLabel } from './workspace-selectors';
 
 export function button(
   state: AppState,
@@ -42,8 +42,9 @@ export function slider(
   min: number,
   max: number,
   step: number,
+  disabled = false,
 ): string {
-  return `<label class="slider-field"><span><span>${label}</span><output id="${id}Value">${value}</output></span><input id="${id}" ${conversionLocked(state) ? 'disabled' : ''} type="range" min="${min}" max="${max}" step="${step}" value="${number}"/></label>`;
+  return `<label class="slider-field"><span><span>${label}</span><output id="${id}Value">${value}</output></span><input id="${id}" ${disabled || conversionLocked(state) ? 'disabled' : ''} type="range" min="${min}" max="${max}" step="${step}" value="${number}"/></label>`;
 }
 
 export function deviceOptions(state: AppState, kind: 'input' | 'output', selected: string | null): string {
@@ -101,7 +102,10 @@ export function syncDraftControls(state: AppState): void {
   const start = document.querySelector<HTMLButtonElement>('#start');
   if (start) start.disabled = locked || dirty || !state.snapshot?.engine || !backendAvailable({ ...state.snapshot.config, backendAuto: false }, state.processingBackends) || state.profileBuildRequired();
   const load = document.querySelector<HTMLButtonElement>('#load');
-  if (load) load.disabled = locked || state.automaticConfigIsDirty() || !state.modelSelectionPath().trim() || state.selectedComponents()?.synth.present === false || !backendAvailable(state.draftConfig ?? state.snapshot?.config ?? defaultConfig(), state.processingBackends) || (!!state.modelDependencyStatus && state.modelDependencyStatus.phase !== 'ready');
+  const activeConfig = state.draftConfig ?? state.snapshot?.config ?? defaultConfig();
+  if (load) load.disabled = locked || state.automaticConfigIsDirty() || !state.modelSelectionPath().trim() || state.selectedComponents()?.synth.present === false || !backendAvailable(activeConfig, state.processingBackends) || (dependencyGateRequired(state, activeConfig) && !!state.modelDependencyStatus && state.modelDependencyStatus.phase !== 'ready');
+  const indexSlider = document.querySelector<HTMLInputElement>('#index');
+  if (indexSlider) indexSlider.disabled = conversionLocked(state) || !state.supportsRetrieval();
   document.querySelectorAll<HTMLButtonElement>('[data-prepare-backend]').forEach((control) => {
     const config = state.draftConfig ?? state.snapshot?.config ?? defaultConfig();
     control.disabled = locked || state.configIsDirty() || state.draftConflict || !state.modelSelectionPath().trim()

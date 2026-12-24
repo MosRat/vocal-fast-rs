@@ -1,4 +1,5 @@
 import { runningInTauri } from './native-window';
+import { samePath } from './format';
 import { defaultConfig, type ModelCatalog, type Snapshot } from './types';
 import { navigate as commitRoute } from './router';
 import { ModelManagement } from './model-management';
@@ -52,10 +53,12 @@ export function createWorkspaceTools(state: AppState, actions: AppActions, windo
     },
     completed: async directory => {
       if (!directory) return;
-      state.modelCatalog = await call<ModelCatalog>('list_models', { path: directory });
-      actions.inspectSelectedModel();
-      if (!state.snapshot?.audio.active && state.snapshot?.lifecycle !== 'running') {
-        actions.setDraftConfig({ ...state.draftConfig ?? state.snapshot?.config ?? defaultConfig(), modelDirectory: directory });
+      const currentDirectory = (state.draftConfig ?? state.snapshot?.config ?? defaultConfig()).modelDirectory;
+      if (!currentDirectory || samePath(currentDirectory, directory)) {
+        state.modelCatalog = await call<ModelCatalog>('list_models', { path: directory });
+        if (!currentDirectory && !state.snapshot?.audio.active && state.snapshot?.lifecycle !== 'running') {
+          actions.setDraftConfig({ ...state.draftConfig ?? state.snapshot?.config ?? defaultConfig(), modelDirectory: directory });
+        }
       }
       scheduleRender();
     },

@@ -94,59 +94,101 @@ pub struct VfSessionStatus {
     pub _pad: [u8; 6],
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VfCoreApi {
-    pub abi_major: u32,
-    pub abi_minor: u32,
-    pub struct_size: u32,
-    pub _reserved: u32,
-
-    pub core_create:
-        unsafe extern "C" fn(config: *const VfCoreConfig, out_core: *mut *mut VfCore) -> VfStatus,
-    pub core_destroy: unsafe extern "C" fn(core: *mut VfCore),
-    pub core_list_models_json: unsafe extern "C" fn(
+// Keep the nullable DLL output and validated ABI table in lockstep.
+macro_rules! core_api {
+    ($($name:ident: $ty:ty,)*) => {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        pub struct VfCoreApi {
+            pub abi_major: u32,
+            pub abi_minor: u32,
+            pub struct_size: u32,
+            pub _reserved: u32,
+            $(pub $name: $ty,)*
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        pub struct RawVfCoreApi {
+            pub abi_major: u32,
+            pub abi_minor: u32,
+            pub struct_size: u32,
+            pub _reserved: u32,
+            $(pub $name: Option<$ty>,)*
+        }
+        const _: () = assert!(size_of::<RawVfCoreApi>() == size_of::<VfCoreApi>());
+        impl RawVfCoreApi {
+            pub fn validate(self) -> Result<VfCoreApi, String> {
+                if (self.struct_size as usize) < size_of::<VfCoreApi>() {
+                    return Err(format!("incompatible VfCoreApi struct_size={}", self.struct_size));
+                }
+                Ok(VfCoreApi {
+                    abi_major: self.abi_major,
+                    abi_minor: self.abi_minor,
+                    struct_size: self.struct_size,
+                    _reserved: self._reserved,
+                    $($name: self.$name.ok_or_else(|| {
+                        format!("null VfCoreApi.{}", stringify!($name))
+                    })?,)*
+                })
+            }
+        }
+    };
+}
+core_api! {
+    core_create: unsafe extern "C" fn(config: *const VfCoreConfig, out_core: *mut *mut VfCore) -> VfStatus,
+    core_destroy: unsafe extern "C" fn(core: *mut VfCore),
+    core_list_models_json: unsafe extern "C" fn(
         core: *mut VfCore,
         directory_utf8: *const c_char,
         out_json: *mut *mut c_char,
     ) -> VfStatus,
-    pub core_list_backends_json:
-        unsafe extern "C" fn(core: *mut VfCore, out_json: *mut *mut c_char) -> VfStatus,
-    pub core_check_runtime_dlls_json:
-        unsafe extern "C" fn(core: *mut VfCore, out_json: *mut *mut c_char) -> VfStatus,
-    pub string_free: unsafe extern "C" fn(ptr: *mut c_char),
+    core_list_backends_json: unsafe extern "C" fn(core: *mut VfCore, out_json: *mut *mut c_char) -> VfStatus,
+    core_check_runtime_dlls_json: unsafe extern "C" fn(core: *mut VfCore, out_json: *mut *mut c_char) -> VfStatus,
+    string_free: unsafe extern "C" fn(ptr: *mut c_char),
 
-    pub session_create:
-        unsafe extern "C" fn(core: *mut VfCore, out_session: *mut *mut VfSession) -> VfStatus,
-    pub session_destroy: unsafe extern "C" fn(session: *mut VfSession),
-    pub session_configure_async:
-        unsafe extern "C" fn(session: *mut VfSession, config_json_utf8: *const c_char) -> VfStatus,
-    pub session_set_controls: unsafe extern "C" fn(
+    session_create: unsafe extern "C" fn(core: *mut VfCore, out_session: *mut *mut VfSession) -> VfStatus,
+    session_destroy: unsafe extern "C" fn(session: *mut VfSession),
+    session_configure_async: unsafe extern "C" fn(session: *mut VfSession, config_json_utf8: *const c_char) -> VfStatus,
+    session_set_controls: unsafe extern "C" fn(
         session: *mut VfSession,
         controls: *const VfConversionControls,
     ) -> VfStatus,
-    pub session_stop: unsafe extern "C" fn(session: *mut VfSession) -> VfStatus,
-    pub session_process_planar: unsafe extern "C" fn(
+    session_stop: unsafe extern "C" fn(session: *mut VfSession) -> VfStatus,
+    session_process_planar: unsafe extern "C" fn(
         session: *mut VfSession,
         planes: *const *mut f32,
         channels: u32,
         frames: u32,
         out_report: *mut VfProcessReport,
     ) -> VfStatus,
-    pub session_process_interleaved: unsafe extern "C" fn(
+    session_process_interleaved: unsafe extern "C" fn(
         session: *mut VfSession,
         samples: *mut f32,
         channels: u32,
         frames: u32,
         out_report: *mut VfProcessReport,
     ) -> VfStatus,
-    pub session_get_status:
-        unsafe extern "C" fn(session: *mut VfSession, out_status: *mut VfSessionStatus) -> VfStatus,
-    pub session_get_status_json:
-        unsafe extern "C" fn(session: *mut VfSession, out_json: *mut *mut c_char) -> VfStatus,
+    session_get_status: unsafe extern "C" fn(session: *mut VfSession, out_status: *mut VfSessionStatus) -> VfStatus,
+    session_get_status_json: unsafe extern "C" fn(session: *mut VfSession, out_json: *mut *mut c_char) -> VfStatus,
 }
 
-pub type VfCoreGetApiFn = unsafe extern "C" fn(abi_major: u32, out_api: *mut VfCoreApi) -> VfStatus;
+#[test]
+fn rejects_truncated_and_null_api_tables() {
+    assert!(
+        RawVfCoreApi::default()
+            .validate()
+            .err()
+            .unwrap()
+            .contains("struct_size")
+    );
+    let raw = RawVfCoreApi {
+        struct_size: size_of::<VfCoreApi>() as u32,
+        ..Default::default()
+    };
+    assert!(raw.validate().err().unwrap().contains("core_create"));
+}
+pub type VfCoreGetApiFn =
+    unsafe extern "C" fn(abi_major: u32, out_api: *mut RawVfCoreApi) -> VfStatus;
 
 /// Optional ABI 1.2 symbol for control-thread JSON live conversion updates.
 pub type VfSessionSetControlsJsonFn =

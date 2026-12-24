@@ -192,7 +192,7 @@ impl StatusWatcher {
                         rc == VfStatus::Ok && status.state == guard.prior_state;
                     if !guard.seen_loading
                         && unchanged_before_loading
-                        && guard.pending_since.elapsed() < Duration::from_millis(250)
+                        && guard.pending_since.elapsed() < Duration::from_millis(1500)
                     {
                         // Coordinator thread may not have transitioned into Loading yet.
                         let (next_guard, _) = condvar
@@ -249,6 +249,7 @@ struct LiveSessionView {
     session: Mutex<Option<usize>>,
 }
 
+const UNAVAILABLE_TOKEN: usize = usize::MAX;
 static NEXT_CALLBACK_TOKEN: AtomicUsize = AtomicUsize::new(1);
 static LIVE_INSTANCES: OnceLock<Mutex<HashMap<usize, Arc<LiveSessionView>>>> = OnceLock::new();
 
@@ -258,7 +259,7 @@ fn live_instances() -> &'static Mutex<HashMap<usize, Arc<LiveSessionView>>> {
 
 fn lookup_live_view(token_ptr: *mut c_void) -> Option<Arc<LiveSessionView>> {
     let token = token_ptr as usize;
-    if token == 0 {
+    if token == 0 || token == UNAVAILABLE_TOKEN {
         return None;
     }
     live_instances()
@@ -389,6 +390,13 @@ unsafe fn build_properties(data: *mut c_void) -> *mut c_void {
         unsafe { (&*(data.cast::<FilterInstance>())).callback_token as *mut c_void }
     };
 
+    // libobs substitutes context->data for null callback private data.
+    let callback_token_ptr = if callback_token_ptr.is_null() {
+        UNAVAILABLE_TOKEN as *mut c_void
+    } else {
+        callback_token_ptr
+    };
+
     // Live status & A/V sync guidance banner + explicit refresh button.
     let status_text = format_status_banner_for_token(callback_token_ptr);
     if let Ok(c_status) = CString::new(status_text) {
@@ -509,6 +517,9 @@ unsafe fn build_properties(data: *mut c_void) -> *mut c_void {
         }
     }
 
+    let modern_profiles = lookup_live_view(callback_token_ptr)
+        .map(|view| view.core.api.abi_minor >= 2)
+        .unwrap_or_else(|| acquire_core().is_ok_and(|core| core.api.abi_minor >= 2));
     // Latency profile selector.
     let profile_list = unsafe {
         obs_properties_add_list(
@@ -535,17 +546,18 @@ unsafe fn build_properties(data: *mut c_void) -> *mut c_void {
             module_text(c"VocalFast.ProfileRealtime", c"Realtime (44960)"),
             c"realtime_44960".as_ptr(),
         );
-        obs_property_list_add_string(
-            profile_list,
-            module_text(c"VocalFast.ProfileLowLatency", c"Low Latency"),
-            c"low_latency".as_ptr(),
-        );
-        obs_property_list_add_string(
-            profile_list,
-            module_text(c"VocalFast.ProfileBalanced", c"Balanced"),
-            c"balanced".as_ptr(),
-        );
-
+        if modern_profiles {
+            obs_property_list_add_string(
+                profile_list,
+                module_text(c"VocalFast.ProfileLowLatency", c"Low Latency"),
+                c"low_latency".as_ptr(),
+            );
+            obs_property_list_add_string(
+                profile_list,
+                module_text(c"VocalFast.ProfileBalanced", c"Balanced"),
+                c"balanced".as_ptr(),
+            );
+        }
         let margin_prop = obs_properties_add_int(
             props,
             c"compute_margin_ms".as_ptr(),
@@ -855,7 +867,7 @@ unsafe extern "C" fn filter_create(settings: *mut c_void, source: *mut c_void) -
         let (callback_token, live_view) = match (core.as_ref(), session.is_null()) {
             (Some(loaded), false) => {
                 let mut token = NEXT_CALLBACK_TOKEN.fetch_add(1, Ordering::Relaxed);
-                if token == 0 {
+                while token == 0 || token == UNAVAILABLE_TOKEN {
                     token = NEXT_CALLBACK_TOKEN.fetch_add(1, Ordering::Relaxed);
                 }
                 let view = Arc::new(LiveSessionView {
@@ -921,6 +933,77 @@ unsafe extern "C" fn filter_update(data: *mut c_void, settings: *mut c_void) {
     });
 }
 
+fn compatible_profile(profile: &str, minor: u32) -> &str {
+    match (minor, profile) {
+        (0..=1, "balanced") => "rvc_webui_legacy",
+        (0..=1, "low_latency") => "realtime_44960",
+        _ => profile,
+    }
+}
+
+#[test]
+fn unavailable_callback_token_preserves_runtime_banner() {
+    assert_eq!(
+        format_status_banner_for_token(UNAVAILABLE_TOKEN as *mut c_void),
+        format_status_banner_for_token(ptr::null_mut())
+    );
+}
+
+#[test]
+fn abi_11_profiles_fall_back_without_changing_modern_requests() {
+    for (name, legacy) in [
+        ("balanced", "rvc_webui_legacy"),
+        ("low_latency", "realtime_44960"),
+    ] {
+        assert_eq!(compatible_profile(name, 1), legacy);
+        assert_eq!(compatible_profile(name, 2), name);
+    }
+}
+
+fn submit_configure_with_index_fallback(
+    payload: &serde_json::Value,
+    index_ratio: f32,
+    mut submit: impl FnMut(&str) -> VfStatus,
+) -> (VfStatus, bool) {
+    let rc = submit(&payload.to_string());
+    if rc != VfStatus::Ok && index_ratio > 0.0 {
+        let mut clamped = payload.clone();
+        clamped["conversion"]["indexRatio"] = json!(0.0);
+        let retry_rc = submit(&clamped.to_string());
+        if retry_rc == VfStatus::Ok {
+            return (retry_rc, true);
+        }
+        return (retry_rc, false);
+    }
+    (rc, false)
+}
+
+#[test]
+fn configure_retries_zero_index_ratio_when_same_indexless_engine_rejects() {
+    let payload = json!({
+        "conversion": {
+            "pitchSemitones": 2.0,
+            "indexRatio": 0.5,
+        },
+        "backend": "tensorRtRtx",
+        "bypass": true,
+    });
+    let mut seen_ratios = Vec::new();
+    let (rc, clamped) = submit_configure_with_index_fallback(&payload, 0.5, |raw| {
+        let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let ratio = parsed["conversion"]["indexRatio"].as_f64().unwrap();
+        seen_ratios.push(ratio);
+        if ratio > 0.0 {
+            VfStatus::SessionError
+        } else {
+            VfStatus::Ok
+        }
+    });
+    assert_eq!(rc, VfStatus::Ok);
+    assert!(clamped);
+    assert_eq!(seen_ratios, vec![0.5, 0.0]);
+}
+
 unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
     let compensate_ts = unsafe { obs_data_get_bool(settings, c"compensate_timestamp".as_ptr()) };
     instance
@@ -947,6 +1030,14 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
 
     let backend = unsafe { read_cstr(obs_data_get_string(settings, c"backend".as_ptr())) };
     let profile = unsafe { read_cstr(obs_data_get_string(settings, c"profile".as_ptr())) };
+    let mapped = compatible_profile(&profile, api.abi_minor);
+    if mapped != profile {
+        obs_log(
+            LOG_WARNING,
+            &format!("Profile {profile} requires ABI 1.2+. Using {mapped} on this runtime."),
+        );
+    }
+    let profile = mapped.to_owned();
     let speaker_id = unsafe { obs_data_get_int(settings, c"speaker_id".as_ptr()) } as i32;
     let raw_margin = unsafe { obs_data_get_int(settings, c"compute_margin_ms".as_ptr()) };
     let compute_margin_ms = if raw_margin <= 0 {
@@ -967,82 +1058,6 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
     let response_threshold_db =
         unsafe { obs_data_get_double(settings, c"response_threshold_db".as_ptr()) } as f32;
 
-    // Publish live conversion parameters lock-free first. Prefer the ABI 1.2
-    // JSON control setter (supports `responseThresholdDb`), falling back to
-    // the ABI 1.1 struct setter on older core DLLs. If the loaded model has no
-    // retrieval index, retry with `index_ratio = 0` so unrelated edits still
-    // apply cleanly.
-    let controls_rc = if let Some(set_controls_json) = core.session_set_controls_json {
-        let send_json = |ratio: f32| -> VfStatus {
-            let payload = json!({
-                "pitchSemitones": pitch_semitones,
-                "autoPitch": {
-                    "enabled": auto_pitch_enabled,
-                    "targetHz": auto_pitch_target_hz,
-                },
-                "indexRatio": ratio,
-                "protect": protect,
-                "rmsMixRate": rms_mix_rate,
-                "responseThresholdDb": response_threshold_db,
-                "bypass": bypass,
-            });
-            match CString::new(payload.to_string()) {
-                Ok(c_json) => unsafe { set_controls_json(instance.session, c_json.as_ptr()) },
-                Err(_) => VfStatus::InvalidArg,
-            }
-        };
-        let mut rc = send_json(index_ratio);
-        if rc == VfStatus::InvalidArg && index_ratio > 0.0 {
-            rc = send_json(0.0);
-            if rc == VfStatus::Ok {
-                obs_log(
-                    LOG_WARNING,
-                    "loaded model has no retrieval index; clamped index_ratio to 0 while applying live controls",
-                );
-            }
-        }
-        rc
-    } else {
-        if response_threshold_db > DEFAULT_RESPONSE_THRESHOLD_DB as f32 {
-            obs_log(
-                LOG_WARNING,
-                "Input Silence Gate requires vocal_fast_core.dll ABI 1.2+; ignoring response_threshold_db on ABI 1.1 runtime",
-            );
-        }
-        let mut controls = VfConversionControls {
-            pitch_semitones,
-            auto_pitch_enabled: u8::from(auto_pitch_enabled),
-            _pad0: [0; 3],
-            auto_pitch_target_hz,
-            index_ratio,
-            protect,
-            rms_mix_rate,
-            bypass: u8::from(bypass),
-            _pad1: [0; 3],
-        };
-        let mut rc = unsafe { (api.session_set_controls)(instance.session, &controls) };
-        if rc == VfStatus::InvalidArg && controls.index_ratio > 0.0 {
-            controls.index_ratio = 0.0;
-            rc = unsafe { (api.session_set_controls)(instance.session, &controls) };
-            if rc == VfStatus::Ok {
-                obs_log(
-                    LOG_WARNING,
-                    "loaded model has no retrieval index; clamped index_ratio to 0 while applying live controls",
-                );
-            }
-        }
-        rc
-    };
-    if controls_rc != VfStatus::Ok {
-        obs_log(
-            LOG_WARNING,
-            &format!("rejected live conversion controls update (status={controls_rc:?})"),
-        );
-    }
-
-    // Only submit `session_configure_async` when an engine-affecting field
-    // changed; dragging pitch/index/protect/RMS sliders or toggling bypass
-    // already took effect lock-free via `session_set_controls` above.
     let engine_key = SubmittedEngineConfig {
         model_path: model_path.clone(),
         backend: if backend.is_empty() {
@@ -1072,30 +1087,127 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         in_error || last.as_ref() != Some(&engine_key)
     };
-    if needs_configure {
-        let payload = json!({
-            "modelPath": if engine_key.model_path.is_empty() { serde_json::Value::Null } else { json!(engine_key.model_path) },
-            "backend": engine_key.backend,
-            "profile": engine_key.profile,
-            "speakerId": engine_key.speaker_id,
-            "sampleRate": instance.sample_rate,
-            "channels": instance.channels,
-            "computeMarginMs": engine_key.compute_margin_ms,
-            "bypass": bypass,
-        });
-        if let Ok(c_json) = CString::new(payload.to_string()) {
-            let rc = unsafe { (api.session_configure_async)(instance.session, c_json.as_ptr()) };
-            if rc == VfStatus::Ok {
-                let mut last = instance
-                    .last_engine_config
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *last = Some(engine_key);
-                if let Some(watcher) = instance.status_watcher.as_ref() {
-                    watcher.notify_loading(pre_status.state);
+    let conversion = json!({
+        "pitchSemitones": pitch_semitones,
+        "autoPitch": {"enabled": auto_pitch_enabled, "targetHz": auto_pitch_target_hz},
+        "indexRatio": index_ratio,
+        "protect": protect,
+        "rmsMixRate": rms_mix_rate,
+        "responseThresholdDb": response_threshold_db,
+    });
+    if !needs_configure {
+        // For live-only edits prefer the ABI 1.2
+        // JSON control setter (supports `responseThresholdDb`), falling back to
+        // the ABI 1.1 struct setter on older core DLLs. If the loaded model has no
+        // retrieval index, retry with `index_ratio = 0` so unrelated edits still
+        // apply cleanly.
+        let controls_rc = if let Some(set_controls_json) = core.session_set_controls_json {
+            let send_json = |ratio: f32| -> VfStatus {
+                let mut payload = conversion.clone();
+                payload["indexRatio"] = json!(ratio);
+                payload["bypass"] = json!(bypass);
+                match CString::new(payload.to_string()) {
+                    Ok(c_json) => unsafe { set_controls_json(instance.session, c_json.as_ptr()) },
+                    Err(_) => VfStatus::InvalidArg,
+                }
+            };
+            let mut rc = send_json(index_ratio);
+            if rc == VfStatus::InvalidArg && index_ratio > 0.0 {
+                rc = send_json(0.0);
+                if rc == VfStatus::Ok {
+                    obs_log(
+                        LOG_WARNING,
+                        "loaded model has no retrieval index; clamped index_ratio to 0 while applying live controls",
+                    );
                 }
             }
+            rc
+        } else {
+            if response_threshold_db > DEFAULT_RESPONSE_THRESHOLD_DB as f32 {
+                obs_log(
+                    LOG_WARNING,
+                    "Input Silence Gate requires vocal_fast_core.dll ABI 1.2+; ignoring response_threshold_db on ABI 1.1 runtime",
+                );
+            }
+            let mut controls = VfConversionControls {
+                pitch_semitones,
+                auto_pitch_enabled: u8::from(auto_pitch_enabled),
+                _pad0: [0; 3],
+                auto_pitch_target_hz,
+                index_ratio,
+                protect,
+                rms_mix_rate,
+                bypass: u8::from(bypass),
+                _pad1: [0; 3],
+            };
+            let mut rc = unsafe { (api.session_set_controls)(instance.session, &controls) };
+            if rc == VfStatus::InvalidArg && controls.index_ratio > 0.0 {
+                controls.index_ratio = 0.0;
+                rc = unsafe { (api.session_set_controls)(instance.session, &controls) };
+                if rc == VfStatus::Ok {
+                    obs_log(
+                        LOG_WARNING,
+                        "loaded model has no retrieval index; clamped index_ratio to 0 while applying live controls",
+                    );
+                }
+            }
+            rc
+        };
+        if controls_rc != VfStatus::Ok {
+            obs_log(
+                LOG_WARNING,
+                &format!("rejected live conversion controls update (status={controls_rc:?})"),
+            );
         }
+
+        return;
+    }
+    // Preserve the requested ratio for the new engine. The core applies
+    // safe live controls to the outgoing engine while the switch is pending.
+    // If OBS's raw backend/profile string changed (e.g. "auto" -> explicit
+    // backend or profile alias) while targeting the same active indexless
+    // engine, the core rejects `indexRatio > 0`; retry once with `0.0` so
+    // `last_engine_config` converges and subsequent live controls (including
+    // bypass and pitch) are never locked out.
+    let payload = json!({
+        "conversion": conversion,
+        "modelPath": if engine_key.model_path.is_empty() { serde_json::Value::Null } else { json!(engine_key.model_path) },
+        "backend": engine_key.backend,
+        "profile": engine_key.profile,
+        "speakerId": engine_key.speaker_id,
+        "sampleRate": instance.sample_rate,
+        "channels": instance.channels,
+        "computeMarginMs": engine_key.compute_margin_ms,
+        "bypass": bypass,
+    });
+    let (rc, clamped) = submit_configure_with_index_fallback(&payload, index_ratio, |raw| {
+        match CString::new(raw) {
+            Ok(c_json) => unsafe {
+                (api.session_configure_async)(instance.session, c_json.as_ptr())
+            },
+            Err(_) => VfStatus::InvalidArg,
+        }
+    });
+    if clamped {
+        obs_log(
+            LOG_WARNING,
+            "loaded model has no retrieval index; clamped index_ratio to 0 while updating engine configuration",
+        );
+    }
+    if rc == VfStatus::Ok {
+        let mut last = instance
+            .last_engine_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *last = Some(engine_key);
+        if let Some(watcher) = instance.status_watcher.as_ref() {
+            watcher.notify_loading(pre_status.state);
+        }
+    } else {
+        obs_log(
+            LOG_WARNING,
+            &format!("rejected engine configuration update (status={rc:?})"),
+        );
     }
 }
 
@@ -1159,7 +1271,7 @@ unsafe extern "C" fn filter_audio(
 }
 
 fn format_status_banner_for_token(token_ptr: *mut c_void) -> String {
-    if token_ptr.is_null() {
+    if token_ptr.is_null() || token_ptr as usize == UNAVAILABLE_TOKEN {
         return with_core(|res| match res {
             Ok(_) => "Ready: select a voice model to begin.".to_owned(),
             Err(err) => format!("Runtime unavailable: {err}"),

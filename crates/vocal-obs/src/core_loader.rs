@@ -236,8 +236,8 @@ fn try_load_core() -> Result<LoadedCore, String> {
     }
 
     let get_api: VfCoreGetApiFn = unsafe { std::mem::transmute(sym) };
-    let mut api = std::mem::MaybeUninit::<VfCoreApi>::zeroed();
-    let status = unsafe { get_api(VF_CORE_ABI_MAJOR, api.as_mut_ptr()) };
+    let mut api = crate::vf_abi::RawVfCoreApi::default();
+    let status = unsafe { get_api(VF_CORE_ABI_MAJOR, &mut api) };
     if status != VfStatus::Ok {
         unsafe {
             FreeLibrary(handle);
@@ -249,20 +249,15 @@ fn try_load_core() -> Result<LoadedCore, String> {
             "vocal_fast_core.dll ABI handshake failed (status={status:?}; expected ABI major {VF_CORE_ABI_MAJOR})"
         ));
     }
-    let api = unsafe { api.assume_init() };
-    if (api.struct_size as usize) < std::mem::size_of::<VfCoreApi>() {
+    let api = api.validate().map_err(|error| {
         unsafe {
             FreeLibrary(handle);
             if !cookie.is_null() {
                 RemoveDllDirectory(cookie);
             }
         }
-        return Err(format!(
-            "vocal_fast_core.dll returned incompatible VfCoreApi struct_size={}",
-            api.struct_size
-        ));
-    }
-
+        format!("vocal_fast_core.dll returned {error}")
+    })?;
     let data_cstr = data_dir
         .as_deref()
         .and_then(|s| std::ffi::CString::new(s).ok());

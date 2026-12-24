@@ -46,6 +46,7 @@ export interface ConversionConfig {
   indexRatio: number;
   protect: number;
   rmsMixRate: number;
+  responseThresholdDb: number;
 }
 
 export interface TensorRtPipelineConfig {
@@ -347,6 +348,7 @@ export function defaultConfig(): GuiConfig {
       indexRatio: 0,
       protect: 0.33,
       rmsMixRate: 1,
+      responseThresholdDb: -60,
     },
     backend: 'passthrough',
     backendAuto: true,

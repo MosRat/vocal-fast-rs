@@ -46,6 +46,7 @@ function readConfigForm(state: AppState): GuiConfig {
       indexRatio: number('index', current.conversion.indexRatio),
       protect: number('protect', current.conversion.protect),
       rmsMixRate: number('rms', current.conversion.rmsMixRate),
+      responseThresholdDb: number('gate', current.conversion.responseThresholdDb ?? -60),
     },
   };
 }
@@ -216,12 +217,17 @@ export function wireHandlers({ state, actions, commands, windowActions, routingW
     ['index', 'indexValue', 2],
     ['protect', 'protectValue', 2],
     ['rms', 'rmsValue', 2],
+    ['gate', 'gateValue', 1],
   ];
   for (const [id, outputId, digits] of sliderFields)
     on(byId<HTMLInputElement>(id), 'input', (event) => {
       const value = Number((event.target as HTMLInputElement).value);
       const output = byId<HTMLOutputElement>(outputId);
-      if (output) output.value = value.toFixed(digits) + (id === 'pitch' ? ' st' : '');
+      if (output) {
+        output.value = id === 'gate'
+          ? (value <= -60 ? 'Off' : `${Number.isInteger(value) ? value.toFixed(0) : Math.max(-59.9, value).toFixed(1)} dB`)
+          : value.toFixed(digits) + (id === 'pitch' ? ' st' : '');
+      }
       actions.setDraftConfig(readConfigForm(state));
       syncDraftControls(state);
     });

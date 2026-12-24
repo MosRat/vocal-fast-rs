@@ -203,6 +203,7 @@ export function createAppActions(state: AppState, render: () => void, scheduleRe
       ['index ratio', config.conversion.indexRatio, 0, 1],
       ['unvoiced protect', config.conversion.protect, 0, 1],
       ['RMS mix', config.conversion.rmsMixRate, 0, 1],
+      ['silence gate', config.conversion.responseThresholdDb ?? -60, -60, 0],
     ];
     for (const [label, value, minimum, maximum] of numbers) {
       if (!Number.isFinite(value) || value < minimum || value > maximum) {

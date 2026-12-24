@@ -260,7 +260,7 @@ impl TensorRtEngine {
         // GPU now owns the retrieval vectors; drop host copy immediately.
         drop(retrieval);
         let window = StreamingWindow::new(window_samples)?;
-        let realtime_config = realtime_config_for_window(window_samples);
+        let realtime_config = artifacts.profile.resolved_realtime_config(window_samples);
         Ok(Self {
             pipeline,
             retrieval_source,
@@ -371,7 +371,7 @@ impl TensorRtEngine {
         let pipeline = load_pipeline(&artifacts, &self.synth_config, &backend, retrieval_ref)?;
         drop(loaded_retrieval);
         let window = StreamingWindow::new(window_samples)?;
-        let realtime_config = realtime_config_for_window(window_samples);
+        let realtime_config = artifacts.profile.resolved_realtime_config(window_samples);
         let joiner = StreamingOutputJoiner::new(
             16_000,
             realtime_config.crossfade_samples_16k,
@@ -696,17 +696,9 @@ fn read_artifacts(path: &Path) -> Result<RvcTrtPipelineArtifacts, EngineError> {
     })
 }
 
+#[cfg(test)]
 fn realtime_config_for_window(window_samples: usize) -> RvcRealtimeConfig {
-    match window_samples {
-        11_200 => RvcRealtimeConfig::voice_changer(),
-        35_520 => RvcRealtimeConfig::rvc_webui_legacy(),
-        44_960 => RvcRealtimeConfig::applio(),
-        // Custom profiles still use the current WebUI/Applio overlap policy.
-        // The model-specific extra context is derived from the profile's
-        // output frame count below, so this fallback remains safe for a
-        // deployment with a non-standard fixed profile.
-        _ => RvcRealtimeConfig::applio(),
-    }
+    vocal_tensorrt::RvcTrtProfile::reference().resolved_realtime_config(window_samples)
 }
 
 fn crop_realtime_audio<'a>(

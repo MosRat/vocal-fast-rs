@@ -40,6 +40,7 @@ pub struct CpuPipeline {
     calibration_mask: Vec<f32>,
     calibration_fresh_samples: usize,
     calibration_skip_samples: usize,
+    advance_noted: bool,
     buffers: PipelineBuffers,
 }
 #[derive(Default)]
@@ -249,6 +250,7 @@ impl CpuPipeline {
             calibration_mask: Vec::with_capacity(frames + 1),
             calibration_fresh_samples: usize::MAX,
             calibration_skip_samples: 0,
+            advance_noted: false,
             buffers: PipelineBuffers {
                 features: vec![0.; hubert_frames * feature_width],
                 pitchf: vec![0.; frames],
@@ -262,6 +264,7 @@ impl CpuPipeline {
         self.matcher.reset();
         self.rmvpe.reset();
         self.calibration_fresh_samples = usize::MAX;
+        self.advance_noted = false;
         self.calibration_skip_samples = 0;
     }
 
@@ -274,6 +277,7 @@ impl CpuPipeline {
     pub fn reset_pitch_matching_with_pending_samples(&mut self, pending_samples_16k: usize) {
         self.matcher.reset();
         self.calibration_fresh_samples = 0;
+        self.advance_noted = false;
         self.calibration_skip_samples = pending_samples_16k;
     }
 
@@ -281,6 +285,7 @@ impl CpuPipeline {
     /// window for the upcoming streaming inference so recalibration admits only
     /// frames composed 100% of post-request samples.
     pub fn note_streaming_advance_samples(&mut self, advance_samples_16k: usize) {
+        self.advance_noted = true;
         let skipped = advance_samples_16k.min(self.calibration_skip_samples);
         self.calibration_skip_samples -= skipped;
         let fresh_advance = advance_samples_16k - skipped;
@@ -365,6 +370,10 @@ impl CpuPipeline {
                 "invalid waveform, random tensors, speaker or unavailable retrieval".into(),
             ));
         }
+        if !self.advance_noted {
+            self.note_streaming_advance_samples(wave.len());
+        }
+        self.advance_noted = false;
         let start = Instant::now();
         let stage = Instant::now();
         self.hubert.run_f32_into(

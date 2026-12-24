@@ -248,6 +248,27 @@ mod stub {
     }
 
     #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn stub_obs_settings_set_double(
+        settings: *mut c_void,
+        name: *const c_char,
+        val: f64,
+    ) {
+        if settings.is_null() || name.is_null() {
+            return;
+        }
+        let s = unsafe { &mut *settings.cast::<StubSettings>() };
+        s.doubles.insert(read_key(name), val);
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn stub_obs_settings_get_double(
+        settings: *mut c_void,
+        name: *const c_char,
+    ) -> f64 {
+        unsafe { obs_data_get_double(settings, name) }
+    }
+
+    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn stub_obs_properties_count(props: *mut c_void) -> usize {
         if props.is_null() {
             return 0;

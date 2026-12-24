@@ -121,6 +121,14 @@ fn obs_plugin_loads_external_core_and_streams_planar_audio_end_to_end() {
             '_,
             unsafe extern "C" fn(*mut c_void, *const c_char, bool),
         > = obs_lib.get(b"stub_obs_settings_set_bool\0").unwrap();
+        let settings_set_double: libloading::Symbol<
+            '_,
+            unsafe extern "C" fn(*mut c_void, *const c_char, f64),
+        > = obs_lib.get(b"stub_obs_settings_set_double\0").unwrap();
+        let settings_get_double: libloading::Symbol<
+            '_,
+            unsafe extern "C" fn(*mut c_void, *const c_char) -> f64,
+        > = obs_lib.get(b"stub_obs_settings_get_double\0").unwrap();
         let properties_count: libloading::Symbol<'_, unsafe extern "C" fn(*mut c_void) -> usize> =
             obs_lib.get(b"stub_obs_properties_count\0").unwrap();
         let prop_desc: libloading::Symbol<
@@ -173,15 +181,32 @@ fn obs_plugin_loads_external_core_and_streams_planar_audio_end_to_end() {
 
         let settings = settings_create();
         (info.get_defaults.unwrap())(settings);
+        assert!(
+            (settings_get_double(settings, c"rms_mix_rate".as_ptr()) - 0.30).abs() < 1e-6,
+            "OBS new filter default rms_mix_rate should be 0.30"
+        );
+        assert!(
+            (settings_get_double(settings, c"response_threshold_db".as_ptr()) - (-60.0)).abs()
+                < 1e-6,
+            "OBS new filter default response_threshold_db should be -60.0 (disabled)"
+        );
         settings_set_string(settings, c"backend".as_ptr(), c"passthrough".as_ptr());
 
         let dummy_source = 0x5678usize as *mut c_void;
         let filter = (info.create.unwrap())(settings, dummy_source);
         assert!(!filter.is_null());
 
-        // Inspect OBS properties UI creation (including refresh button and compute margin).
+        // Inspect OBS properties UI creation (including refresh button, compute margin, and silence gate).
         let props = (info.get_properties.unwrap())(filter);
-        assert!(properties_count(props) >= 14);
+        assert!(properties_count(props) >= 15);
+        let gate_label = CStr::from_ptr(prop_desc(props, c"response_threshold_db".as_ptr()))
+            .to_str()
+            .unwrap();
+        assert!(gate_label.contains("Silence Gate"));
+        settings_set_double(settings, c"response_threshold_db".as_ptr(), -40.0);
+        (info.update.unwrap())(filter, settings);
+        settings_set_double(settings, c"response_threshold_db".as_ptr(), -60.0);
+        (info.update.unwrap())(filter, settings);
         assert!(trigger_modified(
             props,
             c"auto_pitch_enabled".as_ptr(),

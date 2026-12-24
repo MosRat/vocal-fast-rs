@@ -13,7 +13,10 @@ use std::sync::{Arc, Mutex};
 use serde::Deserialize;
 
 use crate::obs_ffi::{LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_WARNING, obs_log};
-use crate::vf_abi::{VF_CORE_ABI_MAJOR, VfCore, VfCoreApi, VfCoreConfig, VfCoreGetApiFn, VfStatus};
+use crate::vf_abi::{
+    VF_CORE_ABI_MAJOR, VfCore, VfCoreApi, VfCoreConfig, VfCoreGetApiFn, VfSessionSetControlsJsonFn,
+    VfStatus,
+};
 
 const CORE_DLL_NAME: &str = "vocal_fast_core.dll";
 const POINTER_FILE_NAME: &str = "runtime-pointer.json";
@@ -46,6 +49,7 @@ struct RuntimePointer {
 
 pub struct LoadedCore {
     pub api: VfCoreApi,
+    pub session_set_controls_json: Option<VfSessionSetControlsJsonFn>,
     pub core: *mut VfCore,
     pub runtime_dir: PathBuf,
     module_handle: *mut c_void,
@@ -282,8 +286,25 @@ fn try_load_core() -> Result<LoadedCore, String> {
         ));
     }
 
+    let set_controls_json_sym = unsafe {
+        GetProcAddress(
+            handle,
+            c"vf_core_session_set_controls_json".as_ptr().cast::<u8>(),
+        )
+    };
+    let session_set_controls_json: Option<VfSessionSetControlsJsonFn> = if set_controls_json_sym
+        .is_null()
+    {
+        None
+    } else {
+        Some(unsafe {
+            std::mem::transmute::<*mut c_void, VfSessionSetControlsJsonFn>(set_controls_json_sym)
+        })
+    };
+
     Ok(LoadedCore {
         api,
+        session_set_controls_json,
         core,
         runtime_dir,
         module_handle: handle,

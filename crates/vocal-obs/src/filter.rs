@@ -34,6 +34,8 @@ const MODEL_CUSTOM_SENTINEL: &str = "__custom__";
 const DEFAULT_COMPUTE_MARGIN_MS: u32 = 30;
 const MIN_COMPUTE_MARGIN_MS: u32 = 5;
 const MAX_COMPUTE_MARGIN_MS: u32 = 100;
+const DEFAULT_OBS_RMS_MIX_RATE: f64 = 0.30;
+const DEFAULT_RESPONSE_THRESHOLD_DB: f64 = -60.0;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -356,7 +358,16 @@ unsafe extern "C" fn filter_get_defaults(settings: *mut c_void) {
             obs_data_set_default_double(settings, c"auto_pitch_target_hz".as_ptr(), 255.0);
             obs_data_set_default_double(settings, c"index_ratio".as_ptr(), 0.0);
             obs_data_set_default_double(settings, c"protect".as_ptr(), 0.33);
-            obs_data_set_default_double(settings, c"rms_mix_rate".as_ptr(), 1.0);
+            obs_data_set_default_double(
+                settings,
+                c"rms_mix_rate".as_ptr(),
+                DEFAULT_OBS_RMS_MIX_RATE,
+            );
+            obs_data_set_default_double(
+                settings,
+                c"response_threshold_db".as_ptr(),
+                DEFAULT_RESPONSE_THRESHOLD_DB,
+            );
             obs_data_set_default_bool(settings, c"compensate_timestamp".as_ptr(), false);
         }
     });
@@ -623,7 +634,7 @@ unsafe fn build_properties(data: *mut c_void) -> *mut c_void {
             1.0,
             0.01,
         );
-        obs_properties_add_float_slider(
+        let rms_prop = obs_properties_add_float_slider(
             props,
             c"rms_mix_rate".as_ptr(),
             module_text(c"VocalFast.RmsMixRate", c"RMS Mix Rate"),
@@ -631,6 +642,38 @@ unsafe fn build_properties(data: *mut c_void) -> *mut c_void {
             1.0,
             0.01,
         );
+        obs_property_set_long_description(
+            rms_prop,
+            module_text(
+                c"VocalFast.RmsMixRateTip",
+                c"Blends original microphone loudness (0.0) with synthesizer loudness (1.0). Lower values (e.g. 0.25-0.40) keep speech dynamics natural and reduce quiet breath noise.",
+            ),
+        );
+        let gate_prop = obs_properties_add_float_slider(
+            props,
+            c"response_threshold_db".as_ptr(),
+            module_text(c"VocalFast.ResponseThreshold", c"Input Silence Gate (dB)"),
+            -60.0,
+            0.0,
+            1.0,
+        );
+        obs_property_set_long_description(
+            gate_prop,
+            module_text(
+                c"VocalFast.ResponseThresholdTip",
+                c"Smoothly attenuates microphone breath and background noise below this level before output. Set to -60 dB to disable; try -45 to -35 dB to mute idle breath noise.",
+            ),
+        );
+        // Hide the silence gate control if running against an older ABI 1.1
+        // core DLL that does not export `vf_core_session_set_controls_json`.
+        let gate_supported = if let Some(view) = lookup_live_view(callback_token_ptr) {
+            view.core.session_set_controls_json.is_some()
+        } else {
+            acquire_core().map_or(true, |loaded| loaded.session_set_controls_json.is_some())
+        };
+        if !gate_supported {
+            obs_property_set_visible(gate_prop, false);
+        }
 
         let ts_prop = obs_properties_add_bool(
             props,
@@ -864,33 +907,75 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
     let index_ratio = unsafe { obs_data_get_double(settings, c"index_ratio".as_ptr()) } as f32;
     let protect = unsafe { obs_data_get_double(settings, c"protect".as_ptr()) } as f32;
     let rms_mix_rate = unsafe { obs_data_get_double(settings, c"rms_mix_rate".as_ptr()) } as f32;
+    let response_threshold_db =
+        unsafe { obs_data_get_double(settings, c"response_threshold_db".as_ptr()) } as f32;
 
-    // Publish live conversion parameters lock-free first. If the loaded model
-    // has no retrieval index, OBS settings may still hold a stale nonzero
-    // `index_ratio` from a previous indexed voice; retry with `index_ratio = 0`
-    // so unrelated edits (pitch, bypass, protect, RMS) still apply cleanly.
-    let mut controls = VfConversionControls {
-        pitch_semitones,
-        auto_pitch_enabled: u8::from(auto_pitch_enabled),
-        _pad0: [0; 3],
-        auto_pitch_target_hz,
-        index_ratio,
-        protect,
-        rms_mix_rate,
-        bypass: u8::from(bypass),
-        _pad1: [0; 3],
-    };
-    let mut controls_rc = unsafe { (api.session_set_controls)(instance.session, &controls) };
-    if controls_rc == VfStatus::InvalidArg && controls.index_ratio > 0.0 {
-        controls.index_ratio = 0.0;
-        controls_rc = unsafe { (api.session_set_controls)(instance.session, &controls) };
-        if controls_rc == VfStatus::Ok {
+    // Publish live conversion parameters lock-free first. Prefer the ABI 1.2
+    // JSON control setter (supports `responseThresholdDb`), falling back to
+    // the ABI 1.1 struct setter on older core DLLs. If the loaded model has no
+    // retrieval index, retry with `index_ratio = 0` so unrelated edits still
+    // apply cleanly.
+    let controls_rc = if let Some(set_controls_json) = core.session_set_controls_json {
+        let send_json = |ratio: f32| -> VfStatus {
+            let payload = json!({
+                "pitchSemitones": pitch_semitones,
+                "autoPitch": {
+                    "enabled": auto_pitch_enabled,
+                    "targetHz": auto_pitch_target_hz,
+                },
+                "indexRatio": ratio,
+                "protect": protect,
+                "rmsMixRate": rms_mix_rate,
+                "responseThresholdDb": response_threshold_db,
+                "bypass": bypass,
+            });
+            match CString::new(payload.to_string()) {
+                Ok(c_json) => unsafe { set_controls_json(instance.session, c_json.as_ptr()) },
+                Err(_) => VfStatus::InvalidArg,
+            }
+        };
+        let mut rc = send_json(index_ratio);
+        if rc == VfStatus::InvalidArg && index_ratio > 0.0 {
+            rc = send_json(0.0);
+            if rc == VfStatus::Ok {
+                obs_log(
+                    LOG_WARNING,
+                    "loaded model has no retrieval index; clamped index_ratio to 0 while applying live controls",
+                );
+            }
+        }
+        rc
+    } else {
+        if response_threshold_db > DEFAULT_RESPONSE_THRESHOLD_DB as f32 {
             obs_log(
                 LOG_WARNING,
-                "loaded model has no retrieval index; clamped index_ratio to 0 while applying live controls",
+                "Input Silence Gate requires vocal_fast_core.dll ABI 1.2+; ignoring response_threshold_db on ABI 1.1 runtime",
             );
         }
-    }
+        let mut controls = VfConversionControls {
+            pitch_semitones,
+            auto_pitch_enabled: u8::from(auto_pitch_enabled),
+            _pad0: [0; 3],
+            auto_pitch_target_hz,
+            index_ratio,
+            protect,
+            rms_mix_rate,
+            bypass: u8::from(bypass),
+            _pad1: [0; 3],
+        };
+        let mut rc = unsafe { (api.session_set_controls)(instance.session, &controls) };
+        if rc == VfStatus::InvalidArg && controls.index_ratio > 0.0 {
+            controls.index_ratio = 0.0;
+            rc = unsafe { (api.session_set_controls)(instance.session, &controls) };
+            if rc == VfStatus::Ok {
+                obs_log(
+                    LOG_WARNING,
+                    "loaded model has no retrieval index; clamped index_ratio to 0 while applying live controls",
+                );
+            }
+        }
+        rc
+    };
     if controls_rc != VfStatus::Ok {
         obs_log(
             LOG_WARNING,

@@ -179,6 +179,14 @@ pub async fn update_live_conversion(
 }
 
 #[tauri::command]
+pub async fn recalibrate_pitch(window: WebviewWindow, state: State<'_, AppState>) -> GuiResult<()> {
+    run_blocking(state.for_window(window.label()), move |state| {
+        state.recalibrate_pitch()
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn prepare_tensorrt_pipeline(
     window: WebviewWindow,
     state: State<'_, AppState>,

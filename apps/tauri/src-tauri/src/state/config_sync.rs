@@ -136,4 +136,20 @@ impl AppState {
         }
         self.command_snapshot()
     }
+
+    /// Unlock automatic pitch matching on the active worker (or idle resident
+    /// engine) so the next voiced frames recalibrate without interrupting audio.
+    pub fn recalibrate_pitch(&self) -> GuiResult<()> {
+        let (runtime, controls) = {
+            let state = self.lock()?;
+            (
+                state.runtime.clone(),
+                state.audio.as_ref().map(|audio| audio.controls().clone()),
+            )
+        };
+        if let Some(controls) = controls {
+            controls.request_pitch_recalibration();
+        }
+        runtime.recalibrate_pitch().map_err(GuiError::from)
+    }
 }

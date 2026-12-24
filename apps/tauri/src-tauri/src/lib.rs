@@ -100,6 +100,7 @@ pub fn run() {
             commands::pick_model_directory,
             commands::update_config,
             commands::update_live_conversion,
+            commands::recalibrate_pitch,
             commands::prepare_tensorrt_pipeline,
             commands::load_model,
             commands::unload_model,

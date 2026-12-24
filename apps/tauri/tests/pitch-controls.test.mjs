@@ -27,9 +27,15 @@ test('session lock disables every matching control and manual pitch remains addi
   assert.match(html, /role="switch"[^>]*checked[^>]*disabled/);
   assert.match(html, /id="autoPitchTarget"[^>]*disabled/);
   assert.equal((html.match(/data-pitch-target="\d+" disabled/g) ?? []).length, 2);
+  assert.match(html, /id="recalibratePitch"[^>]*disabled/);
   assert.match(html, /Additional pitch below is added/);
+  const active = renderPitchMatching(config, false, true);
+  assert.doesNotMatch(active, /id="recalibratePitch"[^>]*disabled/);
+  const noEngine = renderPitchMatching(config, false, false);
+  assert.match(noEngine, /id="recalibratePitch"[^>]*disabled/);
   config.autoPitch.enabled = false;
   const off = renderPitchMatching(config, false);
   assert.doesNotMatch(off, /role="switch"[^>]*checked/);
   assert.match(off, /id="autoPitchTarget"[^>]*disabled/);
+  assert.match(off, /id="recalibratePitch"[^>]*disabled/);
 });

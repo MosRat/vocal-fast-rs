@@ -6,6 +6,7 @@ import type { ModelManagement } from './model-management';
 import type { ObsIntegration } from './obs-integration';
 import type { RoutingWizard } from './routing-wizard';
 import { call, type AppActions } from './app-actions';
+import { normalizeError } from './error-report';
 import type { WindowActions } from './window-actions';
 import type { AppState } from './app-state';
 import { pipelineBusy, configLocked } from './workspace-selectors';
@@ -247,6 +248,19 @@ export function wireHandlers({ state, actions, commands, windowActions, routingW
       render();
     }),
   );
+  on(byId<HTMLButtonElement>('recalibratePitch'), 'click', () => {
+    void call('recalibrate_pitch')
+      .then(() => {
+        if (state.localError) {
+          state.localError = null;
+          render();
+        }
+      })
+      .catch((error) => {
+        state.localError = normalizeError(error);
+        render();
+      });
+  });
   ['modelDirectory', 'inputDevice', 'outputDevice'].forEach((id) =>
     on(byId<HTMLInputElement | HTMLSelectElement>(id), 'change', () => {
       actions.setDraftConfig(readConfigForm(state));

@@ -37,6 +37,8 @@ pub struct CpuPipeline {
     compact_random: Vec<f32>,
     audio_workspace: Vec<f32>,
     matcher: PitchMatcher,
+    calibration_mask: Vec<f32>,
+    calibration_fresh_frames: usize,
     buffers: PipelineBuffers,
 }
 #[derive(Default)]
@@ -243,6 +245,8 @@ impl CpuPipeline {
             audio_workspace: Vec::new(),
             seed: 0x1234_5678_9abc_def0,
             matcher: PitchMatcher::default(),
+            calibration_mask: Vec::with_capacity(frames + 1),
+            calibration_fresh_frames: usize::MAX,
             buffers: PipelineBuffers {
                 features: vec![0.; hubert_frames * feature_width],
                 pitchf: vec![0.; frames],
@@ -255,6 +259,24 @@ impl CpuPipeline {
     pub fn reset_stream(&mut self) {
         self.matcher.reset();
         self.rmvpe.reset();
+        self.calibration_fresh_frames = usize::MAX;
+    }
+
+    pub fn reset_pitch_matching(&mut self) {
+        self.matcher.reset();
+        self.calibration_fresh_frames = 0;
+    }
+
+    /// Record how many 10 ms frames entered the rolling waveform window for the
+    /// upcoming streaming inference so recalibration ignores pre-request speech.
+    pub fn note_streaming_advance(&mut self, advance_frames: usize) {
+        if self.calibration_fresh_frames < usize::MAX {
+            self.calibration_fresh_frames =
+                self.calibration_fresh_frames.saturating_add(advance_frames);
+            if self.calibration_fresh_frames >= self.frames {
+                self.calibration_fresh_frames = usize::MAX;
+            }
+        }
     }
     pub fn process(
         &mut self,
@@ -361,12 +383,27 @@ impl CpuPipeline {
         }
         let retrieval_ms = stage.elapsed().as_secs_f64() * 1000.;
         let stage = Instant::now();
-        let semitones = self.matcher.resolve(
-            f0,
-            conversion.auto_pitch,
-            conversion.pitch_semitones,
-            self.config.append_hubert_frame,
-        );
+        let streaming = self.config.append_hubert_frame;
+        let semitones = if streaming {
+            let aligned = &f0[..self.frames.min(f0.len())];
+            vocal_types::compute_pitch_calibration_mask_into(
+                wave,
+                aligned.len(),
+                &mut self.calibration_mask,
+            );
+            let min_frame = aligned.len().saturating_sub(self.calibration_fresh_frames);
+            self.calibration_mask[..min_frame].fill(0.0);
+            self.matcher.resolve_masked(
+                aligned,
+                &self.calibration_mask,
+                conversion.auto_pitch,
+                conversion.pitch_semitones,
+                true,
+            )
+        } else {
+            self.matcher
+                .resolve(f0, conversion.auto_pitch, conversion.pitch_semitones, false)
+        };
         let shift = 2f32.powf(semitones / 12.);
         for (dst, src) in pitchf.iter_mut().zip(&f0[..self.frames]) {
             *dst = src * shift;

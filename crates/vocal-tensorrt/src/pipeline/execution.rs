@@ -7,7 +7,7 @@ impl RvcTrtPipeline {
         &mut self,
         waveform: &[f32],
         sid: i32,
-        realtime_advance_frames: Option<usize>,
+        realtime_advance: Option<(usize, usize)>,
     ) -> Result<RvcTrtOutput, NativeBuildError> {
         let trace = self.diagnostics.trace;
         let start = Instant::now();
@@ -41,10 +41,12 @@ impl RvcTrtPipeline {
             tracing::trace!(target: "vocal_tensorrt", "trt trace: waveform uploaded samples={}", waveform.len());
         }
         let upload_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let realtime_advance_frames = realtime_advance.map(|(frames, _)| frames);
         let window = self.prepare_window(waveform.len(), sid, realtime_advance_frames)?;
-        if let Some(advance) = realtime_advance_frames {
+        if let Some((_, advance_samples)) = realtime_advance {
             self.pitch_matcher.advance_calibration_window(
-                advance,
+                advance_samples,
+                waveform.len(),
                 self.active.pitch,
                 &self.streams.main,
             )?;

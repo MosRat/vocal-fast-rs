@@ -66,6 +66,12 @@ impl StreamingBackendAdapter {
         self.input.as_ref().map(|(format, _)| *format)
     }
 
+    pub(crate) fn history_samples_16k(&self) -> usize {
+        self.input
+            .as_ref()
+            .map_or(0, |(_, converter)| converter.history_samples_16k())
+    }
+
     pub(crate) fn reset(&mut self) {
         if let Some((_, converter)) = &mut self.input {
             converter.reset();

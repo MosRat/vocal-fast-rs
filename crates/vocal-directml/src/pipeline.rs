@@ -52,8 +52,8 @@ pub struct DirectMlPipeline {
     random_workspace: Vec<f32>,
     noise_workspace: Vec<f32>,
     calibration_mask_workspace: Vec<f32>,
-    calibration_fresh_frames: usize,
-    calibration_skip_frames: usize,
+    calibration_fresh_samples: usize,
+    calibration_skip_samples: usize,
     last_auto_pitch: Option<vocal_types::AutoPitchConfig>,
     pending_pitch_reset: bool,
     input_order: Vec<usize>,
@@ -137,8 +137,8 @@ impl PreparedPipeline {
             random_workspace: vec![0.; self.latent_channels * self.frames],
             noise_workspace: vec![0.; self.frames * self.upsample],
             calibration_mask_workspace: vec![1.0; self.frames],
-            calibration_fresh_frames: usize::MAX,
-            calibration_skip_frames: 0,
+            calibration_fresh_samples: usize::MAX,
+            calibration_skip_samples: 0,
             last_auto_pitch: None,
             pending_pitch_reset: false,
             input_order,
@@ -412,36 +412,37 @@ impl DirectMlPipeline {
         self.graph.reset_states()?;
         self.seed = 0x1234_5678_9abc_def0;
         self.pending_pitch_reset = false;
-        self.calibration_fresh_frames = usize::MAX;
-        self.calibration_skip_frames = 0;
+        self.calibration_fresh_samples = usize::MAX;
+        self.calibration_skip_samples = 0;
         Ok(())
     }
 
     /// Schedule a pitch-matching unlock on the next inference step without
     /// wiping rolling F0 history or forcing a full DirectML state reset.
     pub fn reset_pitch_matching(&mut self) {
-        self.reset_pitch_matching_with_pending(0);
+        self.reset_pitch_matching_with_pending_samples(0);
     }
 
-    /// Schedule a pitch-matching unlock and skip `pending_frames` already
+    /// Schedule a pitch-matching unlock and skip `pending_samples_16k` already
     /// buffered by the caller prior to the recalibration request.
-    pub fn reset_pitch_matching_with_pending(&mut self, pending_frames: usize) {
+    pub fn reset_pitch_matching_with_pending_samples(&mut self, pending_samples_16k: usize) {
         self.pending_pitch_reset = true;
-        self.calibration_fresh_frames = 0;
-        self.calibration_skip_frames = pending_frames;
+        self.calibration_fresh_samples = 0;
+        self.calibration_skip_samples = pending_samples_16k;
     }
 
-    /// Record how many 10 ms frames entered the rolling waveform window for the
-    /// upcoming streaming inference so recalibration ignores pre-request speech.
-    pub fn note_streaming_advance(&mut self, advance_frames: usize) {
-        let skipped = advance_frames.min(self.calibration_skip_frames);
-        self.calibration_skip_frames -= skipped;
-        let fresh_advance = advance_frames - skipped;
-        if self.calibration_fresh_frames < usize::MAX {
-            self.calibration_fresh_frames =
-                self.calibration_fresh_frames.saturating_add(fresh_advance);
-            if self.calibration_fresh_frames >= self.frames {
-                self.calibration_fresh_frames = usize::MAX;
+    /// Record the exact number of 16 kHz samples entering the rolling waveform
+    /// window for the upcoming streaming inference so recalibration admits only
+    /// frames composed 100% of post-request samples.
+    pub fn note_streaming_advance_samples(&mut self, advance_samples_16k: usize) {
+        let skipped = advance_samples_16k.min(self.calibration_skip_samples);
+        self.calibration_skip_samples -= skipped;
+        let fresh_advance = advance_samples_16k - skipped;
+        if self.calibration_fresh_samples < usize::MAX {
+            self.calibration_fresh_samples =
+                self.calibration_fresh_samples.saturating_add(fresh_advance);
+            if self.calibration_fresh_samples >= self.config.window_samples {
+                self.calibration_fresh_samples = usize::MAX;
             }
         }
     }
@@ -536,7 +537,12 @@ impl DirectMlPipeline {
             self.frames,
             &mut self.calibration_mask_workspace,
         );
-        let min_frame = self.frames.saturating_sub(self.calibration_fresh_frames);
+        let stale_samples = waveform
+            .len()
+            .saturating_sub(self.calibration_fresh_samples);
+        let min_frame = stale_samples
+            .div_ceil(vocal_types::PITCH_CALIBRATION_FRAME_SAMPLES)
+            .min(self.frames);
         self.calibration_mask_workspace[..min_frame].fill(0.0);
         let auto_enabled = f32::from(u8::from(auto_pitch.enabled)).to_le_bytes();
         let auto_target = auto_pitch.target_hz.to_le_bytes();

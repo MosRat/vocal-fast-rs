@@ -43,6 +43,7 @@ impl ModelOutputResampler {
 }
 
 pub(crate) struct ModelInputResampler {
+    sample_rate: u32,
     converter: StreamingFormatConverter,
     scratch: Vec<f32>,
     max_frames: usize,
@@ -64,10 +65,20 @@ impl ModelInputResampler {
         .map_err(|error| EngineError::InvalidInput(error.to_string()))?;
         let scratch = Vec::with_capacity(converter.output_capacity_samples());
         Ok(Self {
+            sample_rate,
             converter,
             scratch,
             max_frames,
         })
+    }
+
+    pub(crate) fn history_samples_16k(&self) -> usize {
+        let hist = self.converter.input_history_frames();
+        if hist == 0 {
+            0
+        } else {
+            (hist as u64 * 16_000).div_ceil(u64::from(self.sample_rate.max(1))) as usize
+        }
     }
 
     pub(crate) fn reset(&mut self) {

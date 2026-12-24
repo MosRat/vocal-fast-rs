@@ -511,7 +511,7 @@ impl TensorRtEngine {
         let window = self.window.push(internal)?;
         let output = self
             .pipeline
-            .process_realtime(window, self.speaker_id, advance_frames)
+            .process_realtime_samples(window, self.speaker_id, advance_frames, internal.len())
             .map_err(|error| backend_error("TensorRT inference", error))?;
         self.last_timings = Some(output.timings);
         // New Synth plans crop after the encoder and already return the
@@ -607,9 +607,12 @@ impl InferenceEngine for TensorRtEngine {
     }
 
     fn recalibrate_pitch(&mut self) -> Result<(), EngineError> {
-        let pending_frames = self.realtime_buffers.pending_internal_len().div_ceil(160);
+        let pending_samples = self
+            .realtime_buffers
+            .pending_internal_len()
+            .saturating_add(self.adapter.history_samples_16k());
         self.pipeline
-            .reset_pitch_matching_with_pending(pending_frames)
+            .reset_pitch_matching_with_pending_samples(pending_samples)
             .map_err(|error| backend_error("recalibrate TensorRT pitch matching", error))
     }
 

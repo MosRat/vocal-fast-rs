@@ -10,8 +10,8 @@ pub(crate) struct DevicePitchMatcher {
     controls_host_ring: PinnedHostRing,
     state: CudaBuffer,
     last: (f32, AutoPitchConfig),
-    fresh_frames: usize,
-    skip_frames: usize,
+    fresh_samples: usize,
+    skip_samples: usize,
     last_min_frame: usize,
 }
 
@@ -36,8 +36,8 @@ impl DevicePitchMatcher {
             controls_host_ring,
             state,
             last: (0., policy),
-            fresh_frames: usize::MAX,
-            skip_frames: 0,
+            fresh_samples: usize::MAX,
+            skip_samples: 0,
             last_min_frame: 0,
         })
     }
@@ -57,8 +57,8 @@ impl DevicePitchMatcher {
     }
 
     pub fn reset(&mut self, stream: &CudaStream) -> Result<(), NativeBuildError> {
-        self.fresh_frames = usize::MAX;
-        self.skip_frames = 0;
+        self.fresh_samples = usize::MAX;
+        self.skip_samples = 0;
         if self.last_min_frame != 0 {
             self.last_min_frame = 0;
             self.upload_controls(stream)?;
@@ -67,35 +67,41 @@ impl DevicePitchMatcher {
     }
 
     /// Unlock pitch matching and exclude pre-request speech still in the
-    /// rolling waveform window (plus `pending_frames` already buffered by the
-    /// caller) until post-request frames arrive.
+    /// rolling waveform window (plus `pending_samples_16k` already buffered by
+    /// the caller) until fully post-request frames arrive.
     pub fn recalibrate(
         &mut self,
-        pending_frames: usize,
+        pending_samples_16k: usize,
         stream: &CudaStream,
     ) -> Result<(), NativeBuildError> {
-        self.fresh_frames = 0;
-        self.skip_frames = pending_frames;
+        self.fresh_samples = 0;
+        self.skip_samples = pending_samples_16k;
         self.state.zero_async(stream)
     }
 
-    /// Advance the post-recalibration fresh-frame counter for a streaming step.
+    /// Advance the post-recalibration fresh-sample counter by the exact 16 kHz
+    /// streaming chunk size so every eligible calibration frame contains 100%
+    /// post-request samples (independent of RMVPE's rounded frame advance).
     pub fn advance_calibration_window(
         &mut self,
-        advance_frames: usize,
+        advance_samples_16k: usize,
+        window_samples_16k: usize,
         total_frames: usize,
         stream: &CudaStream,
     ) -> Result<(), NativeBuildError> {
-        let skipped = advance_frames.min(self.skip_frames);
-        self.skip_frames -= skipped;
-        let fresh_advance = advance_frames - skipped;
-        let min_frame = if self.fresh_frames < usize::MAX {
-            self.fresh_frames = self.fresh_frames.saturating_add(fresh_advance);
-            if self.fresh_frames >= total_frames {
-                self.fresh_frames = usize::MAX;
+        let skipped = advance_samples_16k.min(self.skip_samples);
+        self.skip_samples -= skipped;
+        let fresh_advance = advance_samples_16k - skipped;
+        let min_frame = if self.fresh_samples < usize::MAX {
+            self.fresh_samples = self.fresh_samples.saturating_add(fresh_advance);
+            if self.fresh_samples >= window_samples_16k {
+                self.fresh_samples = usize::MAX;
                 0
             } else {
-                total_frames.saturating_sub(self.fresh_frames)
+                let stale_samples = window_samples_16k.saturating_sub(self.fresh_samples);
+                stale_samples
+                    .div_ceil(vocal_types::PITCH_CALIBRATION_FRAME_SAMPLES)
+                    .min(total_frames)
             }
         } else {
             0
@@ -396,7 +402,7 @@ mod tests {
         wave_buf.upload_f32(&wave).unwrap();
         raw_buf.upload_f32(&raw).unwrap();
         matcher
-            .advance_calibration_window(25, frames, &stream)
+            .advance_calibration_window(4_000, samples, frames, &stream)
             .unwrap();
         // Changing auto-pitch target while recalibration is pending must preserve
         // the fresh-frame exclusion boundary.
@@ -439,7 +445,7 @@ mod tests {
         wave_buf.upload_f32(&wave).unwrap();
         raw_buf.upload_f32(&raw).unwrap();
         matcher
-            .advance_calibration_window(50, frames, &stream)
+            .advance_calibration_window(8_000, samples, frames, &stream)
             .unwrap();
         matcher
             .enqueue_with_waveform(
@@ -485,6 +491,48 @@ mod tests {
         assert!(
             (actual[10] - 140.0).abs() < 1e-3,
             "CUDA energy accumulation must match Rust IEEE-754 non-FMA rejection"
+        );
+
+        // Non-integral voice_changer counterexample: window = 11,200 (70 frames,
+        // calibration minimum = 35), chunk = 8,192 samples, pending = 2,720 pre-request
+        // samples -> only 5,472 post-request samples -> 34 fully post-request frames
+        // (frame 35 contains 128 pre-request samples!) -> MUST NOT prematurely lock!
+        let vc_frames = 70_usize;
+        let vc_samples = 11_200_usize;
+        let mut vc_matcher = DevicePitchMatcher::new(vc_frames, &stream).unwrap();
+        vc_matcher
+            .set(0., AutoPitchConfig::default(), &stream)
+            .unwrap();
+        let vc_raw_buf = CudaBuffer::new(vc_frames * 4).unwrap();
+        let vc_wave_buf = CudaBuffer::new(vc_samples * 4).unwrap();
+        let mut vc_wave = vec![0.0_f32; vc_samples];
+        for f in 0..vc_frames {
+            vc_wave[f * 160..(f + 1) * 160].copy_from_slice(&sine(140.0, 0.08));
+        }
+        let vc_raw = vec![140.0_f32; vc_frames];
+        vc_wave_buf.upload_f32(&vc_wave).unwrap();
+        vc_raw_buf.upload_f32(&vc_raw).unwrap();
+        vc_matcher.recalibrate(2_720, &stream).unwrap();
+        vc_matcher
+            .advance_calibration_window(8_192, vc_samples, vc_frames, &stream)
+            .unwrap();
+        vc_matcher
+            .enqueue_with_waveform(
+                &vc_raw_buf,
+                0,
+                vc_frames,
+                true,
+                Some((&vc_wave_buf, vc_samples)),
+                &stream,
+            )
+            .unwrap();
+        stream.synchronize().unwrap();
+        let mut vc_actual = vec![0.0_f32; vc_frames];
+        vc_matcher.scaled.download_f32(&mut vc_actual).unwrap();
+        assert!(
+            (vc_actual[60] - 140.0).abs() < 1e-3,
+            "34 fully post-request frames must stay below 35-frame threshold (got {})",
+            vc_actual[60]
         );
     }
 }

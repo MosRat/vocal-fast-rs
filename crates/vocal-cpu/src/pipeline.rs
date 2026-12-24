@@ -38,8 +38,8 @@ pub struct CpuPipeline {
     audio_workspace: Vec<f32>,
     matcher: PitchMatcher,
     calibration_mask: Vec<f32>,
-    calibration_fresh_frames: usize,
-    calibration_skip_frames: usize,
+    calibration_fresh_samples: usize,
+    calibration_skip_samples: usize,
     buffers: PipelineBuffers,
 }
 #[derive(Default)]
@@ -247,8 +247,8 @@ impl CpuPipeline {
             seed: 0x1234_5678_9abc_def0,
             matcher: PitchMatcher::default(),
             calibration_mask: Vec::with_capacity(frames + 1),
-            calibration_fresh_frames: usize::MAX,
-            calibration_skip_frames: 0,
+            calibration_fresh_samples: usize::MAX,
+            calibration_skip_samples: 0,
             buffers: PipelineBuffers {
                 features: vec![0.; hubert_frames * feature_width],
                 pitchf: vec![0.; frames],
@@ -261,33 +261,34 @@ impl CpuPipeline {
     pub fn reset_stream(&mut self) {
         self.matcher.reset();
         self.rmvpe.reset();
-        self.calibration_fresh_frames = usize::MAX;
-        self.calibration_skip_frames = 0;
+        self.calibration_fresh_samples = usize::MAX;
+        self.calibration_skip_samples = 0;
     }
 
     pub fn reset_pitch_matching(&mut self) {
-        self.reset_pitch_matching_with_pending(0);
+        self.reset_pitch_matching_with_pending_samples(0);
     }
 
-    /// Unlock automatic pitch matching and skip `pending_frames` already
+    /// Unlock automatic pitch matching and skip `pending_samples_16k` already
     /// buffered by the caller prior to the recalibration request.
-    pub fn reset_pitch_matching_with_pending(&mut self, pending_frames: usize) {
+    pub fn reset_pitch_matching_with_pending_samples(&mut self, pending_samples_16k: usize) {
         self.matcher.reset();
-        self.calibration_fresh_frames = 0;
-        self.calibration_skip_frames = pending_frames;
+        self.calibration_fresh_samples = 0;
+        self.calibration_skip_samples = pending_samples_16k;
     }
 
-    /// Record how many 10 ms frames entered the rolling waveform window for the
-    /// upcoming streaming inference so recalibration ignores pre-request speech.
-    pub fn note_streaming_advance(&mut self, advance_frames: usize) {
-        let skipped = advance_frames.min(self.calibration_skip_frames);
-        self.calibration_skip_frames -= skipped;
-        let fresh_advance = advance_frames - skipped;
-        if self.calibration_fresh_frames < usize::MAX {
-            self.calibration_fresh_frames =
-                self.calibration_fresh_frames.saturating_add(fresh_advance);
-            if self.calibration_fresh_frames >= self.frames {
-                self.calibration_fresh_frames = usize::MAX;
+    /// Record the exact number of 16 kHz samples entering the rolling waveform
+    /// window for the upcoming streaming inference so recalibration admits only
+    /// frames composed 100% of post-request samples.
+    pub fn note_streaming_advance_samples(&mut self, advance_samples_16k: usize) {
+        let skipped = advance_samples_16k.min(self.calibration_skip_samples);
+        self.calibration_skip_samples -= skipped;
+        let fresh_advance = advance_samples_16k - skipped;
+        if self.calibration_fresh_samples < usize::MAX {
+            self.calibration_fresh_samples =
+                self.calibration_fresh_samples.saturating_add(fresh_advance);
+            if self.calibration_fresh_samples >= self.config.window_samples {
+                self.calibration_fresh_samples = usize::MAX;
             }
         }
     }
@@ -404,7 +405,10 @@ impl CpuPipeline {
                 aligned.len(),
                 &mut self.calibration_mask,
             );
-            let min_frame = aligned.len().saturating_sub(self.calibration_fresh_frames);
+            let stale_samples = wave.len().saturating_sub(self.calibration_fresh_samples);
+            let min_frame = stale_samples
+                .div_ceil(vocal_types::PITCH_CALIBRATION_FRAME_SAMPLES)
+                .min(aligned.len());
             self.calibration_mask[..min_frame].fill(0.0);
             self.matcher.resolve_masked(
                 aligned,

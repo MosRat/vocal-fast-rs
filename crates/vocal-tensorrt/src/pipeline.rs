@@ -326,17 +326,17 @@ impl RvcTrtPipeline {
     /// Unlock only the automatic pitch-matching state so the next voiced speech
     /// frames recalibrate without disturbing rolling F0 history or CUDA graphs.
     pub fn reset_pitch_matching(&mut self) -> Result<(), NativeBuildError> {
-        self.reset_pitch_matching_with_pending(0)
+        self.reset_pitch_matching_with_pending_samples(0)
     }
 
-    /// Unlock automatic pitch matching and skip `pending_frames` already
+    /// Unlock automatic pitch matching and skip `pending_samples_16k` already
     /// buffered by the caller prior to the recalibration request.
-    pub fn reset_pitch_matching_with_pending(
+    pub fn reset_pitch_matching_with_pending_samples(
         &mut self,
-        pending_frames: usize,
+        pending_samples_16k: usize,
     ) -> Result<(), NativeBuildError> {
         self.pitch_matcher
-            .recalibrate(pending_frames, &self.streams.main)
+            .recalibrate(pending_samples_16k, &self.streams.main)
     }
 
     /// Return the downloaded buffer to the pipeline for the next block.
@@ -398,12 +398,31 @@ impl RvcTrtPipeline {
         sid: i32,
         advance_frames: usize,
     ) -> Result<RvcTrtOutput, NativeBuildError> {
+        self.process_realtime_samples(
+            waveform,
+            sid,
+            advance_frames,
+            advance_frames.saturating_mul(160),
+        )
+    }
+
+    /// Realtime entry point that also supplies the exact 16 kHz sample advance
+    /// (`advance_samples_16k`) independently of RMVPE's rounded `advance_frames`
+    /// so post-recalibration freshness stays sample-accurate on non-integral
+    /// chunks (e.g. `8,192` samples on the `11,200`-sample profile).
+    pub fn process_realtime_samples(
+        &mut self,
+        waveform: &[f32],
+        sid: i32,
+        advance_frames: usize,
+        advance_samples_16k: usize,
+    ) -> Result<RvcTrtOutput, NativeBuildError> {
         if self.profile.offline || advance_frames == 0 || advance_frames > RVC_F0_CACHE_FRAMES {
             return Err(NativeBuildError::Argument(
                 "realtime F0 advance must be in 1..=1024 frames".into(),
             ));
         }
-        self.process_inner(waveform, sid, Some(advance_frames))
+        self.process_inner(waveform, sid, Some((advance_frames, advance_samples_16k)))
     }
 }
 

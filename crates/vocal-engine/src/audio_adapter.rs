@@ -352,8 +352,16 @@ impl RealtimeBufferState {
         Ok(())
     }
 
-    #[cfg(test)]
-    fn pending_internal_len(&self) -> usize {
+    #[cfg_attr(
+        not(any(
+            test,
+            feature = "cpu-graph",
+            feature = "directml",
+            feature = "tensorrt-rtx"
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn pending_internal_len(&self) -> usize {
         self.pending_internal.len()
     }
 

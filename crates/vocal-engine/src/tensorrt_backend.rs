@@ -607,8 +607,9 @@ impl InferenceEngine for TensorRtEngine {
     }
 
     fn recalibrate_pitch(&mut self) -> Result<(), EngineError> {
+        let pending_frames = self.realtime_buffers.pending_internal_len().div_ceil(160);
         self.pipeline
-            .reset_pitch_matching()
+            .reset_pitch_matching_with_pending(pending_frames)
             .map_err(|error| backend_error("recalibrate TensorRT pitch matching", error))
     }
 

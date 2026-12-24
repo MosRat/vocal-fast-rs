@@ -294,7 +294,8 @@ impl InferenceEngine for DirectMlEngine {
     }
 
     fn recalibrate_pitch(&mut self) -> Result<(), EngineError> {
-        self.pipeline.reset_pitch_matching();
+        self.pipeline
+            .reset_pitch_matching_with_pending(self.buffers.pending_internal_len().div_ceil(160));
         Ok(())
     }
 

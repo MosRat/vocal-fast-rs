@@ -46,6 +46,7 @@ pub use import::load_rvc_pth_auto;
 pub use inspection::{
     HUBERT_BUNDLE_TENSOR, ModelArtifactInspection, ModelComponent, ModelComponents,
     RMVPE_BUNDLE_TENSOR, inspect_model_artifact, inspect_model_artifact_with_config,
+    validate_embedded_hubert,
 };
 pub use metadata::{
     ModelMetadataEdit, ModelMetadataView, edit_model_metadata, read_model_metadata,

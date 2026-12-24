@@ -203,7 +203,16 @@ pub fn bundle_rvc_cache(
         out.get_ref().sync_all()?;
         drop(out);
         inspect_model_artifact(&temp)?;
-        fs::rename(&temp, output)?;
+        if let Err(error) = fs::rename(&temp, output) {
+            if !inspect_model_artifact(output).is_ok_and(|i| {
+                i.components.automatic_tensor_rt
+                    && i.manifest.id == voice.manifest.id
+                    && i.manifest.version == voice.manifest.version
+            }) {
+                return Err(error.into());
+            }
+            let _ = fs::remove_file(&temp);
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -306,12 +315,14 @@ fn extract_embedded_component(
         .find(|t| t.name == name)
         .ok_or_else(|| ModelError::InvalidCache(format!("missing {name}")))?;
     let path = root.join(format!("{}.vfrm", kind.as_str()));
-    let valid = fs::metadata(&path).is_ok_and(|m| m.len() == entry.len)
-        && inspect_model_artifact(&path).is_ok_and(|i| match kind {
-            AcousticKind::Hubert => i.components.hubert.present,
-            AcousticKind::Rmvpe => i.components.rmvpe.present,
-        });
-    if !valid {
+    let valid = || {
+        fs::metadata(&path).is_ok_and(|m| m.len() == entry.len)
+            && inspect_model_artifact(&path).is_ok_and(|i| match kind {
+                AcousticKind::Hubert => i.components.hubert.present,
+                AcousticKind::Rmvpe => i.components.rmvpe.present,
+            })
+    };
+    if !valid() {
         let temp = temporary(&path);
         let result = (|| -> Result<(), ModelError> {
             let mut out = io::BufWriter::with_capacity(
@@ -328,7 +339,12 @@ fn extract_embedded_component(
             let mut source = io::BufReader::new(fs::File::open(&temp)?);
             let nested = read_directory(&mut source, 0, entry.len, &ModelLoadConfig::default())?;
             crate::inspection::validate_acoustic_directory(&nested, Some(kind))?;
-            fs::rename(&temp, &path)?;
+            if let Err(error) = fs::rename(&temp, &path) {
+                if !valid() {
+                    return Err(error.into());
+                }
+                let _ = fs::remove_file(&temp);
+            }
             Ok(())
         })();
         if result.is_err() {

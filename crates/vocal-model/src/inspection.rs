@@ -235,6 +235,42 @@ pub(crate) fn validate_acoustic_directory(
     Ok(config)
 }
 
+/// Validate the target voice contract directly against the nested directory.
+/// Only metadata and tensor descriptors are read, never the weight payload.
+pub fn validate_embedded_hubert(path: &Path, version: crate::RvcVersion) -> Result<(), ModelError> {
+    let file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut input = io::BufReader::new(file);
+    let config = ModelLoadConfig::default();
+    let directory = read_directory(&mut input, 0, len, &config)?;
+    let entry = directory
+        .tensors
+        .iter()
+        .find(|t| t.name == HUBERT_BUNDLE_TENSOR)
+        .ok_or_else(|| bad("missing embedded HuBERT"))?;
+    let nested = read_directory(&mut input, entry.offset, entry.len, &config)?;
+    validate_acoustic_directory(&nested, Some(AcousticKind::Hubert))?
+        .validate_rvc_version(version)?;
+    crate::rvc_version::validate_hubert_feature_tensors(
+        version,
+        nested
+            .tensors
+            .iter()
+            .map(|t| (t.name.as_str(), t.shape.as_slice(), t.dtype)),
+    )
+}
+
+impl crate::CacheDirectorySummary {
+    pub fn validate_hubert_projection(&self, version: crate::RvcVersion) -> Result<(), ModelError> {
+        crate::rvc_version::validate_hubert_feature_tensors(
+            version,
+            self.tensors
+                .iter()
+                .map(|t| (t.name.as_str(), t.shape.as_slice(), t.dtype)),
+        )
+    }
+}
+
 pub(crate) fn inspect_directory(
     input: &mut (impl Read + Seek),
     directory: &CacheDirectory,

@@ -19,6 +19,7 @@ use crate::EngineError;
 #[cfg(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx"))]
 pub(crate) use crate::streaming_output::StreamingOutputJoiner;
 
+#[cfg(any(feature = "cpu-graph", feature = "directml"))]
 #[derive(Clone, Debug)]
 pub struct GraphStreamConfig {
     pub chunk_samples_16k: usize,
@@ -28,6 +29,7 @@ pub struct GraphStreamConfig {
     /// tails immediately so speaking just after Start does not lose audio.
     pub warmup: bool,
 }
+#[cfg(any(feature = "cpu-graph", feature = "directml"))]
 impl Default for GraphStreamConfig {
     fn default() -> Self {
         Self {
@@ -38,6 +40,7 @@ impl Default for GraphStreamConfig {
         }
     }
 }
+#[cfg(any(feature = "cpu-graph", feature = "directml"))]
 impl GraphStreamConfig {
     pub fn for_window(samples: usize) -> Self {
         if samples == 11200 {
@@ -272,7 +275,7 @@ impl RealtimeBufferState {
         self.pending_output.extend(output.iter().copied());
     }
 
-    #[cfg(any(feature = "cpu-graph", feature = "directml", feature = "tensorrt-rtx"))]
+    #[cfg(any(feature = "cpu-graph", feature = "directml"))]
     pub(crate) fn append_silence(&mut self, frames: usize) {
         self.pending_output
             .resize(self.pending_output.len() + frames, 0.0);

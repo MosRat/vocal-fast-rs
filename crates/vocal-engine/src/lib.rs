@@ -279,6 +279,18 @@ impl PipelineEngine {
 }
 
 impl InferenceEngine for PipelineEngine {
+    fn supports_retrieval_ratio(&self) -> bool {
+        self.pipeline.has_retrieval_index()
+    }
+    fn validate_config(&self, config: ConversionConfig) -> Result<(), EngineError> {
+        validate_conversion(config)?;
+        if config.index_ratio > 0. && !self.supports_retrieval_ratio() {
+            return Err(EngineError::InvalidConfig(
+                "loaded model has no retrieval index; index_ratio must be 0".into(),
+            ));
+        }
+        Ok(())
+    }
     fn prepare_reload_config(
         &mut self,
         config: EngineReloadConfig,
@@ -320,7 +332,7 @@ impl InferenceEngine for PipelineEngine {
             .begin()
             .map_err(|error| EngineError::InvalidState(error.into()))?;
         if let Err(error) =
-            validate_audio_samples(format, samples).and_then(|_| validate_conversion(config))
+            validate_audio_samples(format, samples).and_then(|_| self.validate_config(config))
         {
             self.status.failure(error.to_string());
             logging::failed(&error);
@@ -639,6 +651,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(second.frames(), input.frames());
+        assert!(!engine.supports_retrieval_ratio());
+        let invalid = ConversionConfig {
+            index_ratio: 0.5,
+            ..Default::default()
+        };
+        assert!(engine.validate_config(invalid).is_err());
+        assert!(engine.process(&input, invalid).is_err());
     }
 
     #[test]

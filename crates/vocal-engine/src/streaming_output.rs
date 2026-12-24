@@ -20,6 +20,7 @@ const MAX_RMS_GAIN: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct GateState {
+    advance_remainder_16k: usize,
     open: bool,
     hold_remaining: usize,
     env: f32,
@@ -178,8 +179,10 @@ pub(crate) fn apply_realtime_dynamics_with_scratch(
         let open_rms = 10.0_f32.powf(response_threshold_db / 20.0);
         let close_rms = 10.0_f32.powf((response_threshold_db - GATE_HYSTERESIS_DB) / 20.0);
         let source_frames = scratch.source_rms.len().saturating_sub(preroll_hops);
-        let advance_hops =
-            ((advance_samples_16k + SRC_HOP_16K / 2) / SRC_HOP_16K).min(source_frames);
+        let accumulated =
+            advance_samples_16k.saturating_add(scratch.gate_state.advance_remainder_16k);
+        scratch.gate_state.advance_remainder_16k = accumulated % SRC_HOP_16K;
+        let advance_hops = (accumulated / SRC_HOP_16K).min(source_frames);
         scratch.gate_env.clear();
         scratch.gate_env.reserve(source_frames);
         let mut state = scratch.gate_state;
@@ -746,6 +749,39 @@ mod tests {
         assert_eq!(output, vec![0.2; 100]);
     }
 
+    #[test]
+    fn sub_hop_blocks_advance_hold_and_release() {
+        let mut scratch = RmsMixScratch::default();
+        scratch.gate_state.step(1., 0.1, 0.05);
+        for _ in 0..5 {
+            apply_realtime_dynamics_with_scratch(
+                &[0.; 1600],
+                1600,
+                16000,
+                64,
+                &mut [0.2; 1600],
+                16000,
+                1.,
+                -35.,
+                &mut scratch,
+            );
+        }
+        assert_eq!(scratch.gate_state.hold_remaining, GATE_HOLD_HOPS - 2);
+        for _ in 0..32 {
+            apply_realtime_dynamics_with_scratch(
+                &[0.; 1600],
+                1600,
+                16000,
+                64,
+                &mut [0.2; 1600],
+                16000,
+                1.,
+                -35.,
+                &mut scratch,
+            );
+        }
+        assert_eq!(scratch.gate_state.env, 0.);
+    }
     #[test]
     fn silence_gate_mutes_quiet_breath_even_when_rms_mix_is_one() {
         // Quiet input around -52 dBFS (~0.0025), gate at -40 dBFS (0.01).

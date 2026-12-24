@@ -226,6 +226,10 @@ impl RvcPipeline {
         &self.config
     }
 
+    pub fn has_retrieval_index(&self) -> bool {
+        self.index.is_some()
+    }
+
     pub fn set_index(&mut self, index: Option<Box<dyn FeatureIndex>>) {
         self.index = index;
     }

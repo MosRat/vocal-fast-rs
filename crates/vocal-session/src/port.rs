@@ -43,6 +43,8 @@ pub struct HostProcessReport {
 /// heap memory.
 pub struct HostPort {
     device: DeviceIo,
+    startup_frames: usize,
+    remaining_startup: usize,
     assembler: BlockAssembler,
     drainer: BlockDrainer,
     stream: StreamConfig,
@@ -63,6 +65,7 @@ impl HostPort {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         device: DeviceIo,
+        startup_frames: usize,
         stream: StreamConfig,
         queues: StreamQueueConfig,
         latency: Arc<AudioLatencyStats>,
@@ -89,6 +92,8 @@ impl HostPort {
 
         Ok(Self {
             device,
+            startup_frames,
+            remaining_startup: startup_frames,
             assembler,
             drainer,
             stream,
@@ -140,7 +145,8 @@ impl HostPort {
         let prefill_frames = self
             .queues
             .render_prefill_blocks
-            .saturating_mul(self.stream.block_frames);
+            .saturating_mul(self.stream.block_frames)
+            .max(self.startup_frames);
         let conv_frames = ((self.conversion_delay_micros as u128
             * u128::from(self.stream.format.sample_rate))
             / 1_000_000) as usize;
@@ -162,6 +168,7 @@ impl HostPort {
     /// blocks, and signal a discontinuity to the worker so stale history is
     /// flushed before the next batch.
     pub fn mark_discontinuity(&mut self) {
+        self.remaining_startup = self.startup_frames;
         self.assembler.reset();
         self.drainer.reset();
         self.device.input.mark_discontinuity();
@@ -310,15 +317,14 @@ impl HostPort {
                 Err(AudioError::QueueFull) => report.input_overflows += 1,
                 Err(error) => return Err(error),
             }
-            let priming = !self.device.output.ready_for_playback();
-            let drain = self
-                .drainer
-                .drain(&mut self.scratch[..chunk_samples], &mut self.device.output)?;
+            let skip = self.prime(chunk_frames, &mut report);
+            self.scratch[..skip].fill(0.);
+            let drain = self.drainer.drain(
+                &mut self.scratch[skip..chunk_samples],
+                &mut self.device.output,
+            )?;
             report.blocks_consumed += drain.blocks_consumed;
             report.underflow_samples += drain.underflow_samples;
-            if priming {
-                report.priming = true;
-            }
             if drain.underflow_samples > 0 {
                 self.latency.record_underflow(drain.underflow_samples);
             }
@@ -353,6 +359,15 @@ impl HostPort {
         Ok(report)
     }
 
+    // Account in host frames so variable callback sizes and planar scratch
+    // chunks can straddle the exact first playback sample.
+    fn prime(&mut self, frames: usize, report: &mut HostProcessReport) -> usize {
+        let silent = self.remaining_startup.min(frames);
+        self.remaining_startup -= silent;
+        report.priming |= silent > 0 || !self.device.output.ready_for_playback();
+        silent * usize::from(self.stream.format.channels)
+    }
+
     fn push_and_drain_chunk(
         &mut self,
         samples: &mut [f32],
@@ -367,13 +382,16 @@ impl HostPort {
             Err(AudioError::QueueFull) => report.input_overflows += 1,
             Err(error) => return Err(error),
         }
-        let priming = !self.device.output.ready_for_playback();
-        let drain = self.drainer.drain(samples, &mut self.device.output)?;
+        let skip = self.prime(
+            samples.len() / usize::from(self.stream.format.channels),
+            report,
+        );
+        samples[..skip].fill(0.);
+        let drain = self
+            .drainer
+            .drain(&mut samples[skip..], &mut self.device.output)?;
         report.blocks_consumed += drain.blocks_consumed;
         report.underflow_samples += drain.underflow_samples;
-        if priming {
-            report.priming = true;
-        }
         if drain.underflow_samples > 0 {
             self.latency.record_underflow(drain.underflow_samples);
         }

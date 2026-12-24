@@ -73,6 +73,48 @@ pub struct SessionSpec {
 }
 
 impl SessionSpec {
+    fn buffering(
+        &self,
+        stream: StreamConfig,
+        batch_frames: usize,
+    ) -> Result<(RealtimeBufferConfig, usize), AudioError> {
+        match self.buffer_policy {
+            BufferPolicy::DualClock => {
+                Ok((RealtimeBufferConfig::for_batch(stream, batch_frames)?, 0))
+            }
+            BufferPolicy::HostCallback {
+                compute_margin_frames,
+            } => {
+                let host_batch = (batch_frames as u128 * u128::from(self.host_format.sample_rate))
+                    .div_ceil(u128::from(self.processing_format.sample_rate));
+                let host_batch = usize::try_from(host_batch)
+                    .map_err(|_| AudioError::InvalidConfig("host batch overflow".into()))?;
+                let mut config = RealtimeBufferConfig::for_host_callback(
+                    stream,
+                    host_batch,
+                    compute_margin_frames,
+                )?;
+                config.batch_frames = batch_frames;
+                let blocks = host_batch.div_ceil(stream.block_frames)
+                    + compute_margin_frames.div_ceil(stream.block_frames).max(1);
+                let startup = blocks.checked_mul(stream.block_frames).ok_or_else(|| {
+                    AudioError::InvalidConfig("host startup delay overflow".into())
+                })?;
+                // Resampling may retain up to one converter delay block plus one
+                // fractional block in the output adapter; keep full-batch prefill
+                // minus that bounded slack so batch #1 still primes without
+                // letting a concurrent multi-block callback exit priming on block 0.
+                if self.host_format.sample_rate != self.processing_format.sample_rate
+                    || self.host_format.sample_rate != self.logical_output_format.sample_rate
+                {
+                    config.queues.render_prefill_blocks =
+                        config.queues.render_prefill_blocks.saturating_sub(2).max(1);
+                }
+                Ok((config, startup))
+            }
+        }
+    }
+
     pub fn host_callback(
         host_format: AudioFormat,
         processing_format: AudioFormat,
@@ -286,23 +328,12 @@ impl ProcessingSession {
         }
         .validate()?;
         let batch_frames = runtime.processing_batch_frames()?;
-        let buffering = match spec.buffer_policy {
-            BufferPolicy::DualClock => {
-                RealtimeBufferConfig::for_batch(stream_config, batch_frames)?
-            }
-            BufferPolicy::HostCallback {
-                compute_margin_frames,
-            } => RealtimeBufferConfig::for_host_callback(
-                stream_config,
-                batch_frames,
-                compute_margin_frames,
-            )?,
-        };
+        let (buffering, startup_frames) = spec.buffering(stream_config, batch_frames)?;
         let io = StreamIo::new_duplex(stream_config, stream_config, buffering.queues)?;
         let (device, worker) = io.split();
         let latency = Arc::new(AudioLatencyStats::default());
 
-        let session = Self::start_internal(
+        let mut session = Self::start_internal(
             worker,
             spec.processing_format,
             spec.logical_output_format,
@@ -324,8 +355,14 @@ impl ProcessingSession {
             },
         )?;
 
+        if startup_frames > 0 {
+            session.metadata.playback_prefill_micros = (startup_frames as u128 * 1_000_000
+                / u128::from(stream_config.format.sample_rate))
+                as u64;
+        }
         let port = HostPort::new(
             device,
+            startup_frames,
             stream_config,
             buffering.queues,
             latency,
@@ -358,23 +395,12 @@ impl ProcessingSession {
         }
         .validate()?;
         let batch_frames = engine.preferred_batch_frames(spec.processing_format);
-        let buffering = match spec.buffer_policy {
-            BufferPolicy::DualClock => {
-                RealtimeBufferConfig::for_batch(stream_config, batch_frames)?
-            }
-            BufferPolicy::HostCallback {
-                compute_margin_frames,
-            } => RealtimeBufferConfig::for_host_callback(
-                stream_config,
-                batch_frames,
-                compute_margin_frames,
-            )?,
-        };
+        let (buffering, startup_frames) = spec.buffering(stream_config, batch_frames)?;
         let io = StreamIo::new_duplex(stream_config, stream_config, buffering.queues)?;
         let (device, worker) = io.split();
         let latency = Arc::new(AudioLatencyStats::default());
 
-        let session = Self::start_internal(
+        let mut session = Self::start_internal(
             worker,
             spec.processing_format,
             spec.logical_output_format,
@@ -394,8 +420,14 @@ impl ProcessingSession {
             },
         )?;
 
+        if startup_frames > 0 {
+            session.metadata.playback_prefill_micros = (startup_frames as u128 * 1_000_000
+                / u128::from(stream_config.format.sample_rate))
+                as u64;
+        }
         let port = HostPort::new(
             device,
+            startup_frames,
             stream_config,
             buffering.queues,
             latency,
@@ -480,11 +512,19 @@ impl ProcessingSession {
                             return;
                         }
                     }
+                    let (_binding, mut seen_recalibration) =
+                        worker_controls.bind_capture(worker.input.claimed_sequence_handle());
                     if ready.take().unwrap().send(Ok(())).is_err() {
                         return;
                     }
-                    let mut seen_recalibration = worker_controls.pitch_recalibration_generation();
                     while !worker_stop.load(Ordering::Acquire) {
+                        if adapter.needs_input()
+                            && worker_controls.pitch_recalibration_generation()
+                                == seen_recalibration
+                            && !worker.input.wait_for_data(schedule.timeout)
+                        {
+                            continue;
+                        }
                         let recal_gen = worker_controls.pitch_recalibration_generation();
                         if recal_gen != seen_recalibration {
                             // Exclude every capture block already claimed by the
@@ -492,7 +532,9 @@ impl ProcessingSession {
                             // assembler blocks, and any in-flight multi-block
                             // capture callback) plus any input resampler FIR
                             // flush blocks before unlocking pitch matching.
-                            let claimed = worker.input.claimed_sequence();
+                            let (recal_gen, boundary) = worker_controls.recalibration_snapshot();
+                            let claimed =
+                                boundary.unwrap_or_else(|| worker.input.claimed_sequence());
                             let boundary_sequence = if claimed == 0 {
                                 0
                             } else {

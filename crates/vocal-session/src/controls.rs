@@ -9,7 +9,33 @@ use vocal_types::{AutoPitchConfig, ConversionConfig, TypesError};
 #[repr(align(64))]
 struct CachePaddedBool(AtomicBool);
 
+#[derive(Default)]
+struct Recalibration {
+    reader: Option<vocal_audio::ClaimedSequenceReader>,
+    boundary: Option<u64>,
+    pending: bool,
+    binding: u64,
+}
+
+pub(crate) struct CaptureBinding(SessionControls, u64);
+impl Drop for CaptureBinding {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .inner
+            .recalibration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.binding == self.1 {
+            state.reader = None;
+            state.boundary = None;
+            state.pending = false;
+        }
+    }
+}
+
 struct ControlsInner {
+    recalibration: Mutex<Recalibration>,
     /// Even sequence means a consistent snapshot is available; odd means a
     /// control-thread writer is mid-update. Readers spin only across a handful
     /// of atomic stores and never take a lock.
@@ -60,6 +86,7 @@ impl SessionControls {
         config.validate()?;
         Ok(Self {
             inner: Arc::new(ControlsInner {
+                recalibration: Mutex::default(),
                 seq: AtomicU64::new(0),
                 revision: AtomicU64::new(0),
                 recalibrate_pitch_generation: AtomicU64::new(0),
@@ -177,13 +204,52 @@ impl SessionControls {
         self.inner.revision.load(Ordering::Acquire)
     }
 
-    /// Lock-free request for the worker to unlock automatic pitch matching
-    /// before the next inference batch without resetting acoustic or SOLA state.
+    /// Snapshot the capture horizon under the control lock. Audio callbacks
+    /// only publish the atomic producer horizon and never take this lock.
     pub fn request_pitch_recalibration(&self) -> u64 {
+        let mut state = self
+            .inner
+            .recalibration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.boundary = state
+            .reader
+            .as_ref()
+            .map(|reader| reader.claimed_sequence());
+        state.pending = true;
         self.inner
             .recalibrate_pitch_generation
-            .fetch_add(1, Ordering::AcqRel)
+            .fetch_add(1, Ordering::Release)
             .wrapping_add(1)
+    }
+
+    pub(crate) fn bind_capture(
+        &self,
+        reader: vocal_audio::ClaimedSequenceReader,
+    ) -> (CaptureBinding, u64) {
+        let mut state = self
+            .inner
+            .recalibration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.binding = state.binding.wrapping_add(1);
+        state.reader = Some(reader);
+        state.boundary = None;
+        let generation = self.pitch_recalibration_generation();
+        (
+            CaptureBinding(self.clone(), state.binding),
+            generation.wrapping_sub(u64::from(state.pending)),
+        )
+    }
+
+    pub(crate) fn recalibration_snapshot(&self) -> (u64, Option<u64>) {
+        let mut state = self
+            .inner
+            .recalibration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.pending = false;
+        (self.pitch_recalibration_generation(), state.boundary)
     }
 
     pub fn pitch_recalibration_generation(&self) -> u64 {
@@ -196,6 +262,25 @@ impl SessionControls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_horizon_is_frozen_on_request_and_unbound_on_exit() {
+        let controls = SessionControls::default();
+        let (mut producer, consumer) = vocal_audio::AudioRing::new(Default::default())
+            .unwrap()
+            .split();
+        controls.request_pitch_recalibration();
+        let (binding, seen) = controls.bind_capture(consumer.claimed_sequence_handle());
+        assert_eq!(seen, 0);
+        assert_eq!(controls.recalibration_snapshot(), (1, None));
+        producer.claim_sequence_horizon(25);
+        controls.request_pitch_recalibration();
+        producer.claim_sequence_horizon(75);
+        assert_eq!(controls.recalibration_snapshot(), (2, Some(25)));
+        drop(binding);
+        controls.request_pitch_recalibration();
+        assert_eq!(controls.recalibration_snapshot(), (3, None));
+    }
 
     #[test]
     fn validates_and_publishes_conversion_updates() {

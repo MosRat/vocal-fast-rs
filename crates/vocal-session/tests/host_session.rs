@@ -25,6 +25,7 @@ struct MockEngine {
     call_at_recalibration: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
     fault: FaultMode,
+    first_batch_gate: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 impl MockEngine {
@@ -55,6 +56,7 @@ impl MockEngine {
                 call_at_recalibration: Arc::clone(&call_at_recalibration),
                 calls: Arc::clone(&calls),
                 fault,
+                first_batch_gate: None,
             },
             resets,
             recalibrations,
@@ -88,6 +90,9 @@ impl InferenceEngine for MockEngine {
         config: ConversionConfig,
     ) -> Result<AudioChunk, EngineError> {
         let call = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(gate) = self.first_batch_gate.take() {
+            gate.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
         match self.fault {
             FaultMode::None => {}
             FaultMode::ReturnErrorAfter(limit) if call >= limit => {
@@ -301,7 +306,98 @@ fn live_controls_update_and_bypass_resume_without_restarting_session() {
 }
 
 #[test]
+fn late_first_batch_stays_priming_until_render_is_ready() {
+    let format = AudioFormat::MONO_48K;
+    let mut spec = SessionSpec::host_callback(format, format, format);
+    spec.buffer_policy = BufferPolicy::HostCallback {
+        compute_margin_frames: 1440,
+    };
+    let (mut engine, _, _) = MockEngine::new(12000, FaultMode::None);
+    let (release, gate) = std::sync::mpsc::channel();
+    engine.first_batch_gate = Some(gate);
+    let (mut session, mut port) = ProcessingSession::start_with_host_port_for_engine(
+        Box::new(engine),
+        spec,
+        SessionControls::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    for _ in 0..29 {
+        let mut audio = [0.5; 480];
+        let report = port.process_interleaved(&mut audio).unwrap();
+        assert!(report.priming);
+        assert_eq!(report.underflow_samples, 0);
+        assert_eq!(audio, [0.; 480]);
+    }
+    release.send(()).unwrap();
+    assert!(wait_until(Duration::from_secs(2), || session
+        .counters()
+        .output_frames
+        == 12000));
+    let mut audio = [0.; 480];
+    assert!(!port.process_interleaved(&mut audio).unwrap().priming);
+    assert_eq!(audio, [0.5; 480]);
+    session.stop();
+}
+
+#[test]
+fn host_impulse_delay_is_one_batch_plus_three_blocks() {
+    let format = AudioFormat::MONO_48K;
+    let mut spec = SessionSpec::host_callback(format, format, format);
+    spec.buffer_policy = BufferPolicy::HostCallback {
+        compute_margin_frames: 1440,
+    };
+    let (engine, _, _) = MockEngine::new(12000, FaultMode::None);
+    let (mut session, mut port) = ProcessingSession::start_with_host_port_for_engine(
+        Box::new(engine),
+        spec,
+        SessionControls::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(port.nominal_latency_frames(), 13440);
+    for planar in [false, true] {
+        port.mark_discontinuity();
+        let baseline = session.counters().output_frames;
+        let mut measured = None;
+        for block in 0..32 {
+            let mut audio = [0.; 480];
+            if block == 0 {
+                audio[0] = 1.;
+            }
+            if planar {
+                port.process_planar(&mut [&mut audio], 480).unwrap();
+            } else {
+                port.process_interleaved(&mut audio).unwrap();
+            }
+            if block == 24 {
+                assert!(wait_until(Duration::from_secs(2), || session
+                    .counters()
+                    .output_frames
+                    >= baseline + 12000));
+            }
+            if let Some(i) = audio.iter().position(|&x| x != 0.) {
+                measured = Some(block * 480 + i);
+                break;
+            }
+        }
+        assert!(measured.unwrap().abs_diff(port.nominal_latency_frames()) <= 480);
+    }
+    session.stop();
+}
+
+#[test]
 fn live_pitch_recalibration_drains_queued_pre_request_audio_without_resetting_stream() {
+    run_pitch_recalibration(false);
+}
+#[test]
+fn idle_request_preserves_exactly_fifty_post_request_speech_frames() {
+    run_pitch_recalibration(true);
+}
+
+fn run_pitch_recalibration(idle: bool) {
     use vocal_engine::EngineStatus;
     use vocal_types::PitchMatcher;
 
@@ -461,6 +557,30 @@ fn live_pitch_recalibration_drains_queued_pre_request_audio_without_resetting_st
     )
     .unwrap();
 
+    if idle {
+        // Finish exactly two batches so the worker is idle with no partial batch.
+        port.process_interleaved(&mut [0.5; 24000]).unwrap();
+        assert!(wait_until(Duration::from_secs(2), || session
+            .counters()
+            .input_frames
+            == 24000));
+        assert_eq!(*locked_offset.lock().unwrap(), Some(10.));
+        controls.request_pitch_recalibration();
+        assert_eq!(
+            port.process_interleaved(&mut [0.9; 24000])
+                .unwrap()
+                .input_overflows,
+            0
+        );
+        assert!(wait_until(Duration::from_secs(2), || session
+            .counters()
+            .input_frames
+            == 48000));
+        assert_eq!(recalibrations.load(Ordering::Acquire), 1);
+        assert_eq!(*locked_offset.lock().unwrap(), Some(-2.));
+        session.stop();
+        return;
+    }
     // Step 1: Feed 500 ms+ of 140 Hz (0.5) so pitch locks to +10 st.
     let mut buf = vec![0.5_f32; 480]; // 10 ms blocks
     for _ in 0..80 {

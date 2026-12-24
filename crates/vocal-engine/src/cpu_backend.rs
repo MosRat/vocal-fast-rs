@@ -216,6 +216,8 @@ impl CpuEngine {
                 .buffers
                 .next_output_frames(self.chunk_scratch.len(), format.sample_rate);
             let wave = self.window.push(&self.chunk_scratch)?;
+            self.pipeline
+                .note_streaming_advance(self.chunk_scratch.len().div_ceil(160));
             let result = self
                 .pipeline
                 .process(wave, conversion, self.speaker, false)
@@ -307,6 +309,10 @@ impl InferenceEngine for CpuEngine {
             0
         };
         self.status.ready();
+        Ok(())
+    }
+    fn recalibrate_pitch(&mut self) -> Result<(), EngineError> {
+        self.pipeline.reset_pitch_matching();
         Ok(())
     }
     fn validate_config(&self, conversion: ConversionConfig) -> Result<(), EngineError> {

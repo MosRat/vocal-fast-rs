@@ -606,6 +606,12 @@ impl InferenceEngine for TensorRtEngine {
         self.reset()
     }
 
+    fn recalibrate_pitch(&mut self) -> Result<(), EngineError> {
+        self.pipeline
+            .reset_pitch_matching()
+            .map_err(|error| backend_error("recalibrate TensorRT pitch matching", error))
+    }
+
     fn validate_config(&self, config: ConversionConfig) -> Result<(), EngineError> {
         validate_native_conversion(config, self.pipeline.has_retrieval_index())
     }

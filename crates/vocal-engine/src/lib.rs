@@ -69,6 +69,12 @@ pub trait InferenceEngine: Send {
         Ok(())
     }
 
+    /// Unlock only the automatic pitch-matching calibration state so the next
+    /// voiced frames recalibrate without discarding acoustic history or SOLA.
+    fn recalibrate_pitch(&mut self) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     /// Validate controls against this engine's capabilities before saving an
     /// idle update. This must not change stream state or poison engine status.
     fn validate_config(&self, config: ConversionConfig) -> Result<(), EngineError> {
@@ -287,6 +293,11 @@ impl InferenceEngine for PipelineEngine {
 
     fn reset_stream(&mut self) -> Result<(), EngineError> {
         self.reset();
+        Ok(())
+    }
+
+    fn recalibrate_pitch(&mut self) -> Result<(), EngineError> {
+        self.pipeline.reset_pitch_matching();
         Ok(())
     }
 

@@ -182,6 +182,8 @@ impl DirectMlEngine {
         config: ConversionConfig,
     ) -> Result<(), EngineError> {
         let wave = self.window.push(internal)?;
+        self.pipeline
+            .note_streaming_advance(internal.len().div_ceil(160));
         let controls = DirectMlControls {
             speaker_id: self.speaker,
             pitch_semitones: config.pitch_semitones,
@@ -289,6 +291,11 @@ impl InferenceEngine for DirectMlEngine {
 
     fn reset_stream(&mut self) -> Result<(), EngineError> {
         self.reset()
+    }
+
+    fn recalibrate_pitch(&mut self) -> Result<(), EngineError> {
+        self.pipeline.reset_pitch_matching();
+        Ok(())
     }
 
     fn validate_config(&self, config: ConversionConfig) -> Result<(), EngineError> {

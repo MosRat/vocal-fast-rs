@@ -234,6 +234,10 @@ impl RvcPipeline {
         self.pitch_matcher.reset();
     }
 
+    pub fn reset_pitch_matching(&mut self) {
+        self.pitch_matcher.reset();
+    }
+
     pub fn run(
         &mut self,
         input: &[f32],

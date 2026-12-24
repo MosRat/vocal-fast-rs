@@ -332,6 +332,16 @@ impl StreamingFormatConverter {
         }
     }
 
+    /// Number of input frames held in the causal FIR history that contribute
+    /// to subsequent output samples.
+    pub fn input_history_frames(&self) -> usize {
+        if self.kernel.is_empty() {
+            0
+        } else {
+            self.taps.saturating_sub(1)
+        }
+    }
+
     pub fn reset(&mut self) {
         self.history.resize(self.taps * self.history_channels, 0.0);
         self.history.fill(0.0);
@@ -495,6 +505,9 @@ pub struct DuplexWorkerAdapter {
     discontinuity: bool,
     epoch: u64,
     last_sequence: Option<u64>,
+    input_boundary_armed: bool,
+    stale_input_blocks: usize,
+    stale_batch_samples: usize,
 }
 
 impl DuplexWorkerAdapter {
@@ -590,7 +603,40 @@ impl DuplexWorkerAdapter {
             discontinuity: false,
             epoch: 0,
             last_sequence: None,
+            input_boundary_armed: false,
+            stale_input_blocks: 0,
+            stale_batch_samples: 0,
         })
+    }
+
+    /// Number of additional capture blocks needed to flush any causal FIR
+    /// history retained inside the capture->processing input resampler.
+    pub fn input_resampler_flush_blocks(&self) -> usize {
+        self.input_converter
+            .input_history_frames()
+            .div_ceil(self.capture.block_frames.max(1))
+    }
+
+    /// Arm a drain barrier covering everything currently buffered in
+    /// `input_batch` plus the next `queued_capture_blocks` capture blocks
+    /// popped from `worker.input`. Once [`Self::input_boundary_drained`]
+    /// returns true, all pre-boundary capture samples have been delivered.
+    pub fn mark_input_boundary_blocks(&mut self, queued_capture_blocks: usize) {
+        self.input_boundary_armed = true;
+        self.stale_input_blocks = queued_capture_blocks;
+        self.stale_batch_samples = self.input_batch.len();
+    }
+
+    /// True once every pre-boundary capture block and buffered batch sample
+    /// marked by [`Self::mark_input_boundary_blocks`] has been processed.
+    pub fn input_boundary_drained(&self) -> bool {
+        self.input_boundary_armed && self.stale_input_blocks == 0 && self.stale_batch_samples == 0
+    }
+
+    pub fn clear_input_boundary(&mut self) {
+        self.input_boundary_armed = false;
+        self.stale_input_blocks = 0;
+        self.stale_batch_samples = 0;
     }
 
     pub fn conversion_delay_micros(&self) -> u64 {
@@ -688,6 +734,7 @@ impl DuplexWorkerAdapter {
         let batch_timestamp = self.input_timestamp;
         self.input_batch.copy_within(target.., 0);
         self.input_batch.truncate(self.input_batch.len() - target);
+        self.stale_batch_samples = self.stale_batch_samples.saturating_sub(target);
         self.input_timestamp = self
             .input_timestamp
             .later_by(std::time::Duration::from_secs_f64(
@@ -731,6 +778,10 @@ impl DuplexWorkerAdapter {
         self.render_offset = 0;
         self.render_timestamp = AudioTimestamp::ZERO;
         self.discontinuity = true;
+        // All buffered pre-boundary batch samples were just discarded, while
+        // any armed barrier and remaining queued capture blocks stay tracked
+        // so a discontinuity during drain never silently drops recalibration.
+        self.stale_batch_samples = 0;
     }
 
     fn sync_epoch(&mut self, epoch: u64) {
@@ -756,6 +807,7 @@ impl DuplexWorkerAdapter {
         let epoch = input.capture_epoch();
         self.sync_epoch(epoch);
         if input.epoch != epoch {
+            self.stale_input_blocks = self.stale_input_blocks.saturating_sub(1);
             return Ok(0);
         }
         let sequence = input.sequence();
@@ -774,6 +826,10 @@ impl DuplexWorkerAdapter {
         let before = self.input_batch.len();
         self.input_converter
             .process_append(input.samples(), &mut self.input_batch)?;
+        if self.stale_input_blocks > 0 {
+            self.stale_input_blocks -= 1;
+            self.stale_batch_samples = self.input_batch.len();
+        }
         let input_frames = input.samples().len() / usize::from(self.capture.format.channels);
         drop(input);
         if self.input_batch.len() == before {

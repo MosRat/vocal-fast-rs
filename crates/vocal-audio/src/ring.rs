@@ -707,6 +707,13 @@ impl AudioConsumer {
         self.config
     }
 
+    /// Number of committed blocks currently waiting in the ring ahead of this
+    /// consumer's read cursor.
+    pub fn queued_blocks(&self) -> usize {
+        let write = self.inner.write.0.load(Ordering::Acquire);
+        self.inner.distance(write, self.read)
+    }
+
     /// Wait for input to become available without taking a mutex in the
     /// producer callback. The queue is checked before and after the observed
     /// generation to avoid a lost wake-up.

@@ -34,7 +34,7 @@ pub use acoustic::{
     ACOUSTIC_TENSOR_SCHEMA, AcousticConfig, AcousticKind, AcousticPort, AcousticTensorMap,
     HubertFeatureMode,
 };
-pub use bundle::{bundle_rvc_cache, materialize_acoustic_sources};
+pub use bundle::{bundle_rvc_cache, materialize_acoustic_component, materialize_acoustic_sources};
 use cache::Selection;
 pub use cache::{ModelPackageCache, SynthSource, shared_model_cache};
 pub use config::{

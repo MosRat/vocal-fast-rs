@@ -18,8 +18,13 @@ use std::{
 
 static TEMP_ID: AtomicU64 = AtomicU64::new(1);
 fn temporary(path: &Path) -> PathBuf {
-    path.with_extension(format!(
-        "tmp-{}-{}.vfrm",
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| "bundle".into());
+    parent.join(format!(
+        ".{name}.tmp-{}-{}.vfrm",
         std::process::id(),
         TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ))
@@ -207,6 +212,36 @@ pub fn bundle_rvc_cache(
     result
 }
 
+/// Extract a single embedded acoustic VFRM component atomically from a complete
+/// or partial voice bundle.
+pub fn materialize_acoustic_component(
+    model: impl AsRef<Path>,
+    kind: AcousticKind,
+    cache_root: impl AsRef<Path>,
+) -> Result<PathBuf, ModelError> {
+    let model = resolve_model_path(model)?;
+    let inspection = inspect_model_artifact(&model)?;
+    let present = match kind {
+        AcousticKind::Hubert => inspection.components.hubert.present,
+        AcousticKind::Rmvpe => inspection.components.rmvpe.present,
+    };
+    if !present {
+        return Err(ModelError::UnsupportedModel(format!(
+            "model does not contain embedded {} weights",
+            kind.as_str()
+        )));
+    }
+    let metadata = fs::metadata(&model)?;
+    let root = acoustic_source_dir(&model, &metadata, cache_root.as_ref())?;
+    let mut input = io::BufReader::new(fs::File::open(&model)?);
+    let directory = read_directory(&mut input, 0, metadata.len(), &ModelLoadConfig::default())?;
+    let tensor_name = match kind {
+        AcousticKind::Hubert => HUBERT_BUNDLE_TENSOR,
+        AcousticKind::Rmvpe => RMVPE_BUNDLE_TENSOR,
+    };
+    extract_embedded_component(&mut input, &directory, tensor_name, kind, &root)
+}
+
 /// Extract embedded acoustic VFRM files atomically. Returns real paths usable
 /// by the existing native builders and by configuration editors.
 pub fn materialize_acoustic_sources(
@@ -221,68 +256,85 @@ pub fn materialize_acoustic_sources(
         ));
     }
     let metadata = fs::metadata(&model)?;
+    let root = acoustic_source_dir(&model, &metadata, cache_root.as_ref())?;
+    let mut input = io::BufReader::new(fs::File::open(&model)?);
+    let directory = read_directory(&mut input, 0, metadata.len(), &ModelLoadConfig::default())?;
+    let hubert = extract_embedded_component(
+        &mut input,
+        &directory,
+        HUBERT_BUNDLE_TENSOR,
+        AcousticKind::Hubert,
+        &root,
+    )?;
+    let rmvpe = extract_embedded_component(
+        &mut input,
+        &directory,
+        RMVPE_BUNDLE_TENSOR,
+        AcousticKind::Rmvpe,
+        &root,
+    )?;
+    Ok([hubert, rmvpe])
+}
+
+fn acoustic_source_dir(
+    model: &Path,
+    metadata: &fs::Metadata,
+    cache_root: &Path,
+) -> Result<PathBuf, ModelError> {
     let mut hash = DefaultHasher::new();
     "vocal-acoustic-sources-v1".hash(&mut hash);
     model.hash(&mut hash);
     metadata.len().hash(&mut hash);
     metadata.modified().unwrap_or(UNIX_EPOCH).hash(&mut hash);
     let root = cache_root
-        .as_ref()
         .join("sources")
         .join(format!("{:016x}", hash.finish()));
     fs::create_dir_all(&root)?;
-    let root = fs::canonicalize(root)?;
-    let mut input = io::BufReader::new(fs::File::open(&model)?);
-    let directory = read_directory(&mut input, 0, metadata.len(), &ModelLoadConfig::default())?;
-    let mut paths = [PathBuf::new(), PathBuf::new()];
-    for (index, (name, kind)) in [
-        (HUBERT_BUNDLE_TENSOR, AcousticKind::Hubert),
-        (RMVPE_BUNDLE_TENSOR, AcousticKind::Rmvpe),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let entry = directory
-            .tensors
-            .iter()
-            .find(|t| t.name == name)
-            .ok_or_else(|| ModelError::InvalidCache(format!("missing {name}")))?;
-        let path = root.join(format!("{}.vfrm", kind.as_str()));
-        let valid = || -> bool {
-            fs::metadata(&path).is_ok_and(|m| m.len() == entry.len)
-                && inspect_model_artifact(&path).is_ok_and(|i| match kind {
-                    AcousticKind::Hubert => i.components.hubert.present,
-                    AcousticKind::Rmvpe => i.components.rmvpe.present,
-                })
-        };
-        if !valid() {
-            let temp = temporary(&path);
-            let result = (|| -> Result<(), ModelError> {
-                let mut out = io::BufWriter::with_capacity(
-                    256 * 1024,
-                    fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&temp)?,
-                );
-                stream_range_from(&mut input, entry.offset, entry.len, &mut out)?;
-                out.flush()?;
-                out.get_ref().sync_all()?;
-                drop(out);
-                // Inspect using the VFRM reader regardless of the temp extension.
-                let mut source = io::BufReader::new(fs::File::open(&temp)?);
-                let nested =
-                    read_directory(&mut source, 0, entry.len, &ModelLoadConfig::default())?;
-                crate::inspection::validate_acoustic_directory(&nested, Some(kind))?;
-                fs::rename(&temp, &path)?;
-                Ok(())
-            })();
-            if result.is_err() {
-                let _ = fs::remove_file(&temp);
-            }
-            result?;
+    Ok(fs::canonicalize(root)?)
+}
+
+fn extract_embedded_component(
+    input: &mut (impl Read + Seek),
+    directory: &crate::inspection::CacheDirectory,
+    name: &str,
+    kind: AcousticKind,
+    root: &Path,
+) -> Result<PathBuf, ModelError> {
+    let entry = directory
+        .tensors
+        .iter()
+        .find(|t| t.name == name)
+        .ok_or_else(|| ModelError::InvalidCache(format!("missing {name}")))?;
+    let path = root.join(format!("{}.vfrm", kind.as_str()));
+    let valid = fs::metadata(&path).is_ok_and(|m| m.len() == entry.len)
+        && inspect_model_artifact(&path).is_ok_and(|i| match kind {
+            AcousticKind::Hubert => i.components.hubert.present,
+            AcousticKind::Rmvpe => i.components.rmvpe.present,
+        });
+    if !valid {
+        let temp = temporary(&path);
+        let result = (|| -> Result<(), ModelError> {
+            let mut out = io::BufWriter::with_capacity(
+                256 * 1024,
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temp)?,
+            );
+            stream_range_from(input, entry.offset, entry.len, &mut out)?;
+            out.flush()?;
+            out.get_ref().sync_all()?;
+            drop(out);
+            let mut source = io::BufReader::new(fs::File::open(&temp)?);
+            let nested = read_directory(&mut source, 0, entry.len, &ModelLoadConfig::default())?;
+            crate::inspection::validate_acoustic_directory(&nested, Some(kind))?;
+            fs::rename(&temp, &path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
         }
-        paths[index] = path;
+        result?;
     }
-    Ok(paths)
+    Ok(path)
 }

@@ -62,7 +62,7 @@ pub struct AcousticConfig {
 }
 
 impl AcousticConfig {
-    pub(crate) fn validate_rvc_version(&self, version: RvcVersion) -> Result<(), ModelError> {
+    pub fn validate_rvc_version(&self, version: RvcVersion) -> Result<(), ModelError> {
         self.validate_feature_modes()?;
         if self.kind != AcousticKind::Hubert
             || (!self.rvc_feature_modes.is_empty()

@@ -301,10 +301,155 @@ fn live_controls_update_and_bypass_resume_without_restarting_session() {
 }
 
 #[test]
-fn live_pitch_recalibration_runs_at_batch_boundary_without_resetting_stream() {
+fn live_pitch_recalibration_drains_queued_pre_request_audio_without_resetting_stream() {
+    use vocal_engine::EngineStatus;
+    use vocal_types::PitchMatcher;
+
+    /// Deterministic engine backed by `PitchMatcher` with a 281-frame rolling F0
+    /// window and a slow-batch hook so we can fill the host input ring with 50
+    /// voiced pre-request blocks before triggering recalibration.
+    struct QueuedPitchEngine {
+        batch_frames: usize,
+        window_f0: Vec<f32>,
+        fresh_samples_16k: usize,
+        matcher: PitchMatcher,
+        resets: Arc<AtomicUsize>,
+        recalibrations: Arc<AtomicUsize>,
+        locked_offset: Arc<Mutex<Option<f32>>>,
+        stall_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        entered_stall: Arc<AtomicBool>,
+    }
+
+    impl InferenceEngine for QueuedPitchEngine {
+        fn preferred_batch_frames(&self, _format: AudioFormat) -> usize {
+            self.batch_frames
+        }
+
+        fn reset_stream(&mut self) -> Result<(), EngineError> {
+            self.resets.fetch_add(1, Ordering::AcqRel);
+            self.window_f0.fill(0.0);
+            self.fresh_samples_16k = usize::MAX;
+            self.matcher.reset();
+            *self.locked_offset.lock().unwrap() = None;
+            Ok(())
+        }
+
+        fn recalibrate_pitch(&mut self) -> Result<(), EngineError> {
+            self.recalibrations.fetch_add(1, Ordering::AcqRel);
+            self.matcher.reset();
+            self.fresh_samples_16k = 0;
+            *self.locked_offset.lock().unwrap() = None;
+            Ok(())
+        }
+
+        fn process(
+            &mut self,
+            input: &AudioChunk,
+            config: ConversionConfig,
+        ) -> Result<AudioChunk, EngineError> {
+            let mut out = Vec::new();
+            self.process_samples_into(
+                input.format,
+                &input.samples,
+                input.sequence,
+                config,
+                &mut out,
+            )?;
+            Ok(AudioChunk {
+                format: input.format,
+                samples: out,
+                sequence: input.sequence,
+            })
+        }
+
+        fn process_samples_into(
+            &mut self,
+            format: AudioFormat,
+            samples: &[f32],
+            _sequence: u64,
+            config: ConversionConfig,
+            output: &mut Vec<f32>,
+        ) -> Result<(), EngineError> {
+            // Optional deterministic pause so the test can queue 50 pre-request
+            // voiced blocks in the input ring before calling recalibrate.
+            {
+                let (lock, cv) = &*self.stall_gate;
+                let mut stalled = lock.lock().unwrap();
+                if *stalled {
+                    self.entered_stall.store(true, Ordering::Release);
+                    while *stalled {
+                        stalled = cv.wait(stalled).unwrap();
+                    }
+                }
+            }
+            // Encode input level as synthetic F0: >0.7 -> 280 Hz, >0.2 -> 140 Hz, else 0 Hz.
+            let frames_16k = (samples.len() * 16_000 / format.sample_rate as usize) / 160;
+            let samples_16k = frames_16k * 160;
+            let amp = samples
+                .iter()
+                .copied()
+                .map(f32::abs)
+                .fold(0.0_f32, f32::max);
+            let hz = if amp > 0.7 {
+                280.0
+            } else if amp > 0.2 {
+                140.0
+            } else {
+                0.0
+            };
+            let shift = frames_16k.min(self.window_f0.len());
+            self.window_f0.copy_within(shift.., 0);
+            let tail = self.window_f0.len() - shift;
+            self.window_f0[tail..].fill(hz);
+            if self.fresh_samples_16k < usize::MAX {
+                self.fresh_samples_16k = self.fresh_samples_16k.saturating_add(samples_16k);
+                if self.fresh_samples_16k >= self.window_f0.len() * 160 {
+                    self.fresh_samples_16k = usize::MAX;
+                }
+            }
+            let stale_samples = (self.window_f0.len() * 160).saturating_sub(self.fresh_samples_16k);
+            let min_frame = stale_samples.div_ceil(160).min(self.window_f0.len());
+            let mut mask = vec![1.0_f32; self.window_f0.len()];
+            mask[..min_frame].fill(0.0);
+            let _ = self.matcher.resolve_masked(
+                &self.window_f0,
+                &mask,
+                config.auto_pitch,
+                config.pitch_semitones,
+                true,
+            );
+            *self.locked_offset.lock().unwrap() = self.matcher.offset();
+            output.clear();
+            output.extend_from_slice(samples);
+            Ok(())
+        }
+
+        fn metrics(&self) -> LatencyMetrics {
+            LatencyMetrics::default()
+        }
+
+        fn status(&self) -> EngineStatus {
+            EngineStatus::default()
+        }
+    }
+
     let host_format = AudioFormat::MONO_48K;
-    let (engine, resets, recalibrations, call_at_recalibration, calls) =
-        MockEngine::new_with_recal(960, FaultMode::None);
+    let resets = Arc::new(AtomicUsize::new(0));
+    let recalibrations = Arc::new(AtomicUsize::new(0));
+    let locked_offset = Arc::new(Mutex::new(None));
+    let stall_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let entered_stall = Arc::new(AtomicBool::new(false));
+    let engine = QueuedPitchEngine {
+        batch_frames: 12_000, // 250 ms @ 48 kHz (= 25 RVC frames)
+        window_f0: vec![0.0; 281],
+        fresh_samples_16k: usize::MAX,
+        matcher: PitchMatcher::default(),
+        resets: Arc::clone(&resets),
+        recalibrations: Arc::clone(&recalibrations),
+        locked_offset: Arc::clone(&locked_offset),
+        stall_gate: Arc::clone(&stall_gate),
+        entered_stall: Arc::clone(&entered_stall),
+    };
     let controls = SessionControls::default();
     let spec = SessionSpec::host_callback(host_format, host_format, host_format);
     let (mut session, mut port) = ProcessingSession::start_with_host_port_for_engine(
@@ -316,39 +461,94 @@ fn live_pitch_recalibration_runs_at_batch_boundary_without_resetting_stream() {
     )
     .unwrap();
 
-    let mut buf = vec![0.4_f32; 480];
-    for _ in 0..20 {
-        buf.fill(0.4);
+    // Step 1: Feed 500 ms+ of 140 Hz (0.5) so pitch locks to +10 st.
+    let mut buf = vec![0.5_f32; 480]; // 10 ms blocks
+    for _ in 0..80 {
+        buf.fill(0.5);
+        port.process_interleaved(&mut buf).unwrap();
+        if *locked_offset.lock().unwrap() == Some(10.0) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(*locked_offset.lock().unwrap(), Some(10.0));
+    let resets_before = resets.load(Ordering::Acquire);
+
+    // Step 2: Stall the worker on its next batch, then queue 50 pre-request
+    // voiced 140 Hz blocks (500 ms = full calibration threshold!) into the
+    // input ring BEFORE clicking Recalibrate.
+    *stall_gate.0.lock().unwrap() = true;
+    for _ in 0..40 {
+        buf.fill(0.5);
+        port.process_interleaved(&mut buf).unwrap();
+        if entered_stall.load(Ordering::Acquire) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(entered_stall.load(Ordering::Acquire));
+    for _ in 0..50 {
+        buf.fill(0.5);
+        let report = port.process_interleaved(&mut buf).unwrap();
+        assert_eq!(
+            report.input_overflows, 0,
+            "50 blocks must fit without overflow"
+        );
+    }
+
+    // Step 3: Trigger recalibration while those 50 pre-request voiced blocks are queued!
+    controls.request_pitch_recalibration();
+    // Release the worker and feed ONLY SILENCE afterward.
+    {
+        let (lock, cv) = &*stall_gate;
+        *lock.lock().unwrap() = false;
+        cv.notify_all();
+    }
+    let mut drained_and_unlocked = false;
+    for _ in 0..120 {
+        buf.fill(0.0);
+        port.process_interleaved(&mut buf).unwrap();
+        if recalibrations.load(Ordering::Acquire) == 1 {
+            drained_and_unlocked = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        drained_and_unlocked,
+        "expected recalibrate_pitch to fire after all 50 queued pre-request blocks drained"
+    );
+    // Continue feeding 600 ms of silence: pitch MUST stay unlocked (None),
+    // never relocking on the 50 queued pre-request voiced blocks!
+    for _ in 0..60 {
+        buf.fill(0.0);
         port.process_interleaved(&mut buf).unwrap();
         thread::sleep(Duration::from_millis(2));
     }
-    let resets_before = resets.load(Ordering::Acquire);
-    let calls_before = calls.load(Ordering::Acquire);
-    assert_eq!(recalibrations.load(Ordering::Acquire), 0);
-
-    controls.request_pitch_recalibration();
-    let mut saw_recalibration = false;
-    for _ in 0..80 {
-        buf.fill(0.4);
-        port.process_interleaved(&mut buf).unwrap();
-        if recalibrations.load(Ordering::Acquire) == 1 {
-            saw_recalibration = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(3));
-    }
-    assert!(
-        saw_recalibration,
-        "expected worker to invoke recalibrate_pitch"
-    );
-    assert!(
-        call_at_recalibration.load(Ordering::Acquire) > calls_before,
-        "recalibration must run AFTER finishing the partially-assembled pre-request batch"
+    assert_eq!(
+        *locked_offset.lock().unwrap(),
+        None,
+        "queued pre-request voiced blocks must NEVER relock pitch after recalibration"
     );
     assert_eq!(
         resets.load(Ordering::Acquire),
         resets_before,
         "pitch recalibration must not invoke full reset_stream"
+    );
+
+    // Step 4: Now feed 280 Hz (0.9) post-request speech -> must lock cleanly to -2 st.
+    for _ in 0..120 {
+        buf.fill(0.9);
+        port.process_interleaved(&mut buf).unwrap();
+        if *locked_offset.lock().unwrap() == Some(-2.0) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        *locked_offset.lock().unwrap(),
+        Some(-2.0),
+        "post-request 280 Hz speech should recalibrate cleanly to -2 st"
     );
 
     session.stop();

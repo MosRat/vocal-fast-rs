@@ -485,6 +485,20 @@ impl ProcessingSession {
                     }
                     let mut seen_recalibration = worker_controls.pitch_recalibration_generation();
                     while !worker_stop.load(Ordering::Acquire) {
+                        let recal_gen = worker_controls.pitch_recalibration_generation();
+                        if recal_gen != seen_recalibration {
+                            // Exclude all already-queued capture blocks plus one
+                            // block for any partially assembled host callback
+                            // packet and enough blocks to flush any input
+                            // resampler FIR history before unlocking pitch.
+                            let pre_request_blocks = worker
+                                .input
+                                .queued_blocks()
+                                .saturating_add(1)
+                                .saturating_add(adapter.input_resampler_flush_blocks());
+                            adapter.mark_input_boundary_blocks(pre_request_blocks);
+                            seen_recalibration = recal_gen;
+                        }
                         let conversion = worker_controls.get();
                         let step = adapter.process_batch_into(
                             &mut worker,
@@ -495,22 +509,10 @@ impl ProcessingSession {
                                 if let Err(error) = (|| {
                                     if discontinuity {
                                         engine.reset_stream()?;
-                                        seen_recalibration =
-                                            worker_controls.pitch_recalibration_generation();
                                     }
                                     engine.process_samples_into(
                                         format, input, sequence, conversion, output,
-                                    )?;
-                                    // Apply recalibration AFTER processing the current batch so any
-                                    // pre-request audio already buffered in `input_batch` cannot
-                                    // immediately relock pitch matching before new speech arrives.
-                                    let recal_gen =
-                                        worker_controls.pitch_recalibration_generation();
-                                    if recal_gen != seen_recalibration {
-                                        engine.recalibrate_pitch()?;
-                                        seen_recalibration = recal_gen;
-                                    }
-                                    Ok::<(), vocal_engine::EngineError>(())
+                                    )
                                 })() {
                                     failure = Some((error.code().into(), error.to_string()));
                                     return Err(AudioError::Processing(error.to_string()));
@@ -531,6 +533,16 @@ impl ProcessingSession {
                                 Ok(())
                             },
                         );
+                        if step.is_ok() && adapter.input_boundary_drained() {
+                            adapter.clear_input_boundary();
+                            if let Err(error) = lease.engine_mut().recalibrate_pitch() {
+                                worker_telemetry.failures.fetch_add(1, Ordering::Relaxed);
+                                failure = Some((error.code().into(), error.to_string()));
+                                report_message = Some(error.to_string());
+                                worker_stop.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
                         match step {
                             Ok((input_frames, output_frames)) => {
                                 worker_telemetry

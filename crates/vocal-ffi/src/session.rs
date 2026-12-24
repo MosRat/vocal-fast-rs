@@ -1029,6 +1029,7 @@ fn handle_configure(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_active_runtime(
     core: &CoreInner,
     handoff: &Arc<SharedHandoff>,
@@ -1622,9 +1623,11 @@ mod tests {
             .handoff
             .supports_retrieval
             .store(false, Ordering::Release);
-        let mut valid = VfConversionControls::default();
-        valid.pitch_semitones = 2.5;
-        valid.index_ratio = 0.0;
+        let valid = VfConversionControls {
+            pitch_semitones: 2.5,
+            index_ratio: 0.0,
+            ..VfConversionControls::default()
+        };
         session.set_controls(valid).unwrap();
 
         let mut invalid = valid;
@@ -1654,10 +1657,12 @@ mod tests {
         assert!(session.handoff.controls.is_bypassed());
 
         // Legacy ABI 1.1 `set_controls` must not clobber `response_threshold_db`.
-        let mut legacy = VfConversionControls::default();
-        legacy.pitch_semitones = 1.5;
-        legacy.rms_mix_rate = 0.4;
-        legacy.bypass = 0;
+        let legacy = VfConversionControls {
+            pitch_semitones: 1.5,
+            rms_mix_rate: 0.4,
+            bypass: 0,
+            ..VfConversionControls::default()
+        };
         session.set_controls(legacy).unwrap();
         let after_legacy = session.handoff.controls.get();
         assert_eq!(after_legacy.pitch_semitones, 1.5);

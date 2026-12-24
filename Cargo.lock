@@ -1908,6 +1908,7 @@ dependencies = [
  "tracing",
  "vocal-audio",
  "vocal-engine",
+ "vocal-model",
  "vocal-runtime",
  "vocal-session",
  "vocal-types",

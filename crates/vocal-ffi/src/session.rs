@@ -91,6 +91,9 @@ struct ActiveEngineKey {
     channels: u16,
     compute_margin_ms: u32,
     directml_device_id: Option<String>,
+    tensorrt_cache_dir: Option<String>,
+    hubert_source: Option<String>,
+    rmvpe_source: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -107,6 +110,7 @@ pub(crate) struct SessionStatusJson {
     pub last_error: Option<String>,
     pub dll_conflict_detected: bool,
     pub bypassed: bool,
+    pub supports_retrieval: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +157,8 @@ enum PendingCommand {
 struct MailboxState {
     shutdown: bool,
     pending: Option<PendingCommand>,
+    active_key: Option<ActiveEngineKey>,
+    controls_revision: u64,
 }
 
 /// Bounded single-slot coalescing mailbox between UI control threads and the
@@ -169,6 +175,8 @@ impl CoordinatorMailbox {
             state: Mutex::new(MailboxState {
                 shutdown: false,
                 pending: None,
+                active_key: None,
+                controls_revision: 0,
             }),
             wake: Condvar::new(),
         }
@@ -190,10 +198,27 @@ impl CoordinatorMailbox {
         // generations and the single pending slot. Audio readers never take this lock.
         if let Some(config) = &config {
             if let Some(conversion) = config.conversion {
-                handoff
-                    .controls
-                    .set(conversion)
-                    .map_err(|e| e.to_string())?;
+                vocal_engine::validate_conversion(conversion).map_err(|e| e.to_string())?;
+                if conversion.index_ratio > 0.0
+                    && !handoff.supports_retrieval.load(Ordering::Acquire)
+                {
+                    if same_active_engine(&guard.active_key, config) {
+                        return Err(
+                            "loaded model has no retrieval index; index_ratio must remain 0".into(),
+                        );
+                    }
+                    // Keep the currently running indexless worker safe until the
+                    // replacement model finishes loading and publishes its capability.
+                    let mut safe_live = conversion;
+                    safe_live.index_ratio = 0.0;
+                    handoff.controls.set(safe_live).map_err(|e| e.to_string())?;
+                } else {
+                    handoff
+                        .controls
+                        .set(conversion)
+                        .map_err(|e| e.to_string())?;
+                }
+                guard.controls_revision = guard.controls_revision.wrapping_add(1);
             }
             if let Some(bypass) = config.bypass {
                 handoff.controls.set_bypass(bypass);
@@ -210,6 +235,15 @@ impl CoordinatorMailbox {
         drop(guard);
         self.wake.notify_one();
         Ok(())
+    }
+
+    fn reset_active_engine(&self, handoff: &SharedHandoff) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.active_key = None;
+        handoff.supports_retrieval.store(true, Ordering::Release);
     }
 
     fn shutdown(&self) {
@@ -276,6 +310,7 @@ struct SharedHandoff {
     audio: AudioThreadHandoff,
     retire_ports: [AtomicPtr<HostPort>; RETIRE_SLOTS],
     controls: SessionControls,
+    supports_retrieval: AtomicBool,
     status: Mutex<SharedStatus>,
     latest_generation: AtomicU64,
 }
@@ -289,6 +324,7 @@ impl SharedHandoff {
             },
             retire_ports: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
             controls,
+            supports_retrieval: AtomicBool::new(true),
             status: Mutex::new(SharedStatus::default()),
             latest_generation: AtomicU64::new(0),
         }
@@ -419,12 +455,17 @@ impl SessionInner {
             protect: raw.protect,
             rms_mix_rate: raw.rms_mix_rate,
         };
-        let _writer = self.mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writer = self.mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
+        if conversion.index_ratio > 0.0 && !self.handoff.supports_retrieval.load(Ordering::Acquire)
+        {
+            return Err("loaded model has no retrieval index; index_ratio must remain 0".into());
+        }
         self.handoff
             .controls
             .set(conversion)
             .map_err(|e| e.to_string())?;
         self.handoff.controls.set_bypass(raw.bypass != 0);
+        writer.controls_revision = writer.controls_revision.wrapping_add(1);
         Ok(())
     }
 
@@ -630,6 +671,7 @@ impl SessionInner {
                 last_error: guard.last_error.clone(),
                 dll_conflict_detected: guard.dll_conflict_detected,
                 bypassed,
+                supports_retrieval: self.handoff.supports_retrieval.load(Ordering::Acquire),
             }
         };
         serde_json::to_string(&payload).map_err(|e| e.to_string())
@@ -676,7 +718,7 @@ fn coordinator_loop(
         let wait = if active.is_some() {
             let now = Instant::now();
             if now >= next_telemetry {
-                poll_active_telemetry(&handoff, &mut active);
+                poll_active_telemetry(&handoff, &mailbox, &mut active);
                 next_telemetry = Instant::now() + TELEMETRY_POLL;
             }
             if active.is_some() {
@@ -690,6 +732,7 @@ fn coordinator_loop(
         };
         match mailbox.take_or_wait(wait) {
             None => {
+                mailbox.reset_active_engine(&handoff);
                 handoff.request_clear_port();
                 if let Some(running) = active.take() {
                     running.stop();
@@ -701,6 +744,7 @@ fn coordinator_loop(
                 if generation != handoff.latest_generation.load(Ordering::Acquire) {
                     continue;
                 }
+                mailbox.reset_active_engine(&handoff);
                 handoff.request_clear_port();
                 if let Some(running) = active.take() {
                     running.stop();
@@ -738,6 +782,11 @@ fn handle_configure(
     let backend = match resolve_backend(config.backend.as_deref()) {
         Ok(backend) => backend,
         Err(message) => {
+            mailbox.reset_active_engine(handoff);
+            handoff.request_clear_port();
+            if let Some(running) = active.take() {
+                running.stop();
+            }
             core.logger.log(VfLogLevel::Error, &message);
             set_error_status(handoff, message);
             return;
@@ -752,6 +801,7 @@ fn handle_configure(
 
     // Selecting no model with a non-passthrough backend moves cleanly to Idle.
     if normalized_model.is_none() && backend != RuntimeBackend::Passthrough {
+        mailbox.reset_active_engine(handoff);
         handoff.request_clear_port();
         if let Some(running) = active.take() {
             running.stop();
@@ -784,6 +834,9 @@ fn handle_configure(
         channels: config.channels,
         compute_margin_ms: config.compute_margin_ms,
         directml_device_id: config.directml_device_id.clone(),
+        tensorrt_cache_dir: config.tensorrt_cache_dir.clone(),
+        hubert_source: config.hubert_source.clone(),
+        rmvpe_source: config.rmvpe_source.clone(),
     };
 
     // If engine/model/format didn't change and worker is still alive, live
@@ -808,6 +861,7 @@ fn handle_configure(
     // replacement so two full TensorRT/DirectML engines never coexist in VRAM
     // simultaneously on 6-8 GB GPUs.
     if active.is_some() {
+        mailbox.reset_active_engine(handoff);
         handoff.request_clear_port();
         if let Some(previous) = active.take() {
             previous.stop();
@@ -821,11 +875,27 @@ fn handle_configure(
         return;
     }
 
-    match build_active_runtime(core, handoff, &config, key, &cancelled) {
+    let controls_revision_before_build = mailbox
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .controls_revision;
+
+    match build_active_runtime(
+        core,
+        handoff,
+        mailbox,
+        generation,
+        &config,
+        key,
+        controls_revision_before_build,
+        &cancelled,
+    ) {
         Ok(Some((new_active, port))) => {
             if cancelled() {
                 drop(port);
                 new_active.stop();
+                mailbox.reset_active_engine(handoff);
                 return;
             }
             let nominal_frames = port.nominal_latency_frames().min(u32::MAX as usize) as u32;
@@ -856,6 +926,7 @@ fn handle_configure(
                 return;
             }
             core.logger.log(VfLogLevel::Error, &message);
+            mailbox.reset_active_engine(handoff);
             handoff.request_clear_port();
             if let Some(previous) = active.take() {
                 previous.stop();
@@ -868,8 +939,11 @@ fn handle_configure(
 fn build_active_runtime(
     core: &CoreInner,
     handoff: &Arc<SharedHandoff>,
+    mailbox: &CoordinatorMailbox,
+    generation: u64,
     config: &SessionConfigJson,
     key: ActiveEngineKey,
+    controls_revision_before_build: u64,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<(ActiveRuntime, HostPort)>, String> {
     let host_format = AudioFormat {
@@ -901,8 +975,36 @@ fn build_active_runtime(
         runtime_config.tensorrt.rmvpe_source = Some(rmvpe.clone());
     }
 
+    let resolved_model_path = if let Some(model_path) = key.model_path.as_deref() {
+        let inspection =
+            vocal_model::inspect_model_artifact(model_path).map_err(|e| e.to_string())?;
+        if !inspection.components.synth.present {
+            return Err("select a voice model; this file contains only acoustic weights".into());
+        }
+        let has_explicit_trt_sources = key.backend == RuntimeBackend::TensorRtRtx
+            && runtime_config.tensorrt.hubert_source.is_some()
+            && runtime_config.tensorrt.rmvpe_source.is_some();
+        if key.backend != RuntimeBackend::Passthrough
+            && !inspection.components.automatic_tensor_rt
+            && !has_explicit_trt_sources
+        {
+            let library_dir = core.data_paths.model_library_dir();
+            let bound = vocal_runtime::prepare_offline_bundle(
+                std::path::Path::new(model_path),
+                Some(&library_dir),
+                Some(&library_dir),
+            )
+            .map_err(|error| error.to_string())?;
+            Some(bound.display().to_string())
+        } else {
+            Some(model_path.to_owned())
+        }
+    } else {
+        None
+    };
+
     if key.backend == RuntimeBackend::TensorRtRtx
-        && let Some(model_path) = key.model_path.as_deref()
+        && let Some(model_path) = resolved_model_path.as_deref()
     {
         let cache_dir = PathBuf::from(
             runtime_config
@@ -946,8 +1048,8 @@ fn build_active_runtime(
     }
 
     let runtime = RuntimeContext::new(runtime_config.clone()).map_err(|e| e.to_string())?;
-    if let Some(model_path) = key.model_path.as_deref() {
-        runtime.load_model(model_path).map_err(|e| e.to_string())?;
+    let loaded_snapshot = if let Some(model_path) = resolved_model_path.as_deref() {
+        runtime.load_model(model_path).map_err(|e| e.to_string())?
     } else {
         runtime
             .load_model_descriptor(ModelDescriptor {
@@ -957,11 +1059,43 @@ fn build_active_runtime(
                 sample_rate: host_format.sample_rate,
                 version: "1".into(),
             })
-            .map_err(|e| e.to_string())?;
-    }
+            .map_err(|e| e.to_string())?
+    };
 
-    if cancelled() {
-        return Ok(None);
+    let supports_retrieval = loaded_snapshot
+        .engine
+        .as_ref()
+        .is_none_or(|engine| engine.supports_retrieval);
+    // Serialize generation verification, capability publication, active key
+    // registration, and index_ratio reconciliation under the mailbox writer
+    // lock so no concurrent `set_controls` / `configure_async` can inject a
+    // nonzero index_ratio into an indexless worker.
+    {
+        let mut guard = mailbox
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Check shutdown/superseded directly via `guard` instead of calling
+        // `cancelled()` (which locks `mailbox.state` again and would deadlock).
+        if guard.shutdown || generation != handoff.latest_generation.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        handoff
+            .supports_retrieval
+            .store(supports_retrieval, Ordering::Release);
+        if !supports_retrieval {
+            let mut live = handoff.controls.get();
+            if live.index_ratio > 0.0 {
+                live.index_ratio = 0.0;
+                let _ = handoff.controls.set(live);
+            }
+        } else if guard.controls_revision == controls_revision_before_build
+            && let Some(requested) = config.conversion
+            && requested.index_ratio > 0.0
+        {
+            let _ = handoff.controls.set(requested);
+        }
+        guard.active_key = Some(key.clone());
     }
 
     runtime.start_processing().map_err(|e| e.to_string())?;
@@ -1007,13 +1141,50 @@ fn build_active_runtime(
     )))
 }
 
-fn poll_active_telemetry(handoff: &Arc<SharedHandoff>, active: &mut Option<ActiveRuntime>) {
+fn same_active_engine(active: &Option<ActiveEngineKey>, config: &SessionConfigJson) -> bool {
+    let Some(active) = active else {
+        return false;
+    };
+    let Ok(backend) = resolve_backend(config.backend.as_deref()) else {
+        return false;
+    };
+    let normalized_model = config
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(ToOwned::to_owned);
+    let profile = config
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("realtime_44960");
+    active.model_path == normalized_model
+        && active.backend == backend
+        && active.profile == profile
+        && active.speaker_id == config.speaker_id.unwrap_or(0)
+        && active.sample_rate == config.sample_rate
+        && active.channels == config.channels
+        && active.compute_margin_ms == config.compute_margin_ms
+        && active.directml_device_id == config.directml_device_id
+        && active.tensorrt_cache_dir == config.tensorrt_cache_dir
+        && active.hubert_source == config.hubert_source
+        && active.rmvpe_source == config.rmvpe_source
+}
+
+fn poll_active_telemetry(
+    handoff: &Arc<SharedHandoff>,
+    mailbox: &CoordinatorMailbox,
+    active: &mut Option<ActiveRuntime>,
+) {
     let failed = active
         .as_ref()
         .and_then(|running| running.session.failure());
     if let Some(failure) = failed {
         // Detach the dead HostPort and tear down the failed runtime/worker so
         // VRAM and thread handles are released immediately on error.
+        mailbox.reset_active_engine(handoff);
         handoff.request_clear_port();
         if let Some(dead) = active.take() {
             dead.stop();
@@ -1190,5 +1361,159 @@ mod tests {
             mailbox.take_or_wait(Some(Duration::ZERO)),
             Some(Some(PendingCommand::Stop { generation: 385 }))
         ));
+    }
+
+    #[test]
+    fn set_controls_rejects_nonzero_index_ratio_without_retrieval_index() {
+        let core = CoreInner::new(
+            None,
+            crate::logging::HostLogger::new(None, std::ptr::null_mut()),
+        );
+        let session = SessionInner::new(core).unwrap();
+        session
+            .handoff
+            .supports_retrieval
+            .store(false, Ordering::Release);
+        let mut valid = VfConversionControls::default();
+        valid.pitch_semitones = 2.5;
+        valid.index_ratio = 0.0;
+        session.set_controls(valid).unwrap();
+
+        let mut invalid = valid;
+        invalid.pitch_semitones = 5.0;
+        invalid.index_ratio = 0.35;
+        assert!(session.set_controls(invalid).is_err());
+
+        let current = session.handoff.controls.get();
+        assert_eq!(current.pitch_semitones, 2.5);
+        assert_eq!(current.index_ratio, 0.0);
+    }
+
+    #[test]
+    fn configure_async_rejects_nonzero_index_ratio_on_unchanged_indexless_engine() {
+        let core = CoreInner::new(
+            None,
+            crate::logging::HostLogger::new(None, std::ptr::null_mut()),
+        );
+        let session = SessionInner::new(core).unwrap();
+        let active_key = ActiveEngineKey {
+            model_path: Some("voice-no-index.vfrm".into()),
+            backend: RuntimeBackend::Passthrough,
+            profile: "realtime_44960".into(),
+            speaker_id: 0,
+            sample_rate: 48_000,
+            channels: 2,
+            compute_margin_ms: 10,
+            directml_device_id: None,
+            tensorrt_cache_dir: None,
+            hubert_source: None,
+            rmvpe_source: None,
+        };
+        {
+            let mut guard = session.mailbox.state.lock().unwrap();
+            guard.active_key = Some(active_key);
+        }
+        session
+            .handoff
+            .supports_retrieval
+            .store(false, Ordering::Release);
+
+        let same_engine_invalid = SessionConfigJson {
+            model_path: Some("voice-no-index.vfrm".into()),
+            backend: Some("passthrough".into()),
+            profile: Some("realtime_44960".into()),
+            speaker_id: Some(0),
+            sample_rate: 48_000,
+            channels: 2,
+            compute_margin_ms: 10,
+            conversion: Some(ConversionConfig {
+                index_ratio: 0.5,
+                pitch_semitones: 4.0,
+                ..ConversionConfig::default()
+            }),
+            bypass: Some(false),
+            directml_device_id: None,
+            tensorrt_cache_dir: None,
+            hubert_source: None,
+            rmvpe_source: None,
+        };
+        assert!(session.configure_async(same_engine_invalid).is_err());
+        assert_eq!(session.handoff.controls.get().index_ratio, 0.0);
+        assert_eq!(session.handoff.controls.get().pitch_semitones, 0.0);
+
+        // Switching to a different voice with index_ratio > 0 is accepted by the
+        // mailbox, while keeping the currently running indexless worker at 0.0
+        // until the replacement model loads.
+        let switching_model = SessionConfigJson {
+            model_path: Some("voice-with-index.vfrm".into()),
+            backend: Some("passthrough".into()),
+            profile: Some("realtime_44960".into()),
+            speaker_id: Some(0),
+            sample_rate: 48_000,
+            channels: 2,
+            compute_margin_ms: 10,
+            conversion: Some(ConversionConfig {
+                index_ratio: 0.5,
+                pitch_semitones: 2.0,
+                ..ConversionConfig::default()
+            }),
+            bypass: Some(false),
+            directml_device_id: None,
+            tensorrt_cache_dir: None,
+            hubert_source: None,
+            rmvpe_source: None,
+        };
+        session.configure_async(switching_model).unwrap();
+        assert_eq!(session.handoff.controls.get().index_ratio, 0.0);
+        assert_eq!(session.handoff.controls.get().pitch_semitones, 2.0);
+    }
+
+    #[test]
+    fn configure_async_passthrough_runs_and_stops_without_deadlocking() {
+        let core = CoreInner::new(
+            None,
+            crate::logging::HostLogger::new(None, std::ptr::null_mut()),
+        );
+        let session = SessionInner::new(core).unwrap();
+        session
+            .configure_async(SessionConfigJson {
+                model_path: None,
+                backend: Some("passthrough".into()),
+                profile: Some("realtime_44960".into()),
+                speaker_id: Some(0),
+                sample_rate: 48_000,
+                channels: 2,
+                compute_margin_ms: 10,
+                conversion: Some(ConversionConfig::default()),
+                bypass: Some(false),
+                directml_device_id: None,
+                tensorrt_cache_dir: None,
+                hubert_source: None,
+                rmvpe_source: None,
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if session.status().state == VfSessionState::Running as i32 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            session.status().state,
+            VfSessionState::Running as i32,
+            "coordinator must reach Running without deadlocking on mailbox lock"
+        );
+
+        session.stop_async().unwrap();
+        let stop_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < stop_deadline {
+            if session.status().state == VfSessionState::Idle as i32 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.status().state, VfSessionState::Idle as i32);
     }
 }

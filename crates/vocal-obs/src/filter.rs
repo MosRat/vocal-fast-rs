@@ -34,12 +34,28 @@ struct ModelCatalogLite {
     entries: Vec<ModelEntryLite>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelComponentLite {
+    #[serde(default)]
+    present: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelComponentsLite {
+    #[serde(default)]
+    synth: ModelComponentLite,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ModelEntryLite {
     path: String,
     #[serde(default)]
     display_name: String,
+    #[serde(default)]
+    components: ModelComponentsLite,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +74,10 @@ struct BackendEntryLite {
     reason: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StatusJsonLite {
@@ -69,6 +89,8 @@ struct StatusJsonLite {
     last_error: Option<String>,
     #[serde(default)]
     dll_conflict_detected: bool,
+    #[serde(default = "default_true")]
+    supports_retrieval: bool,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -480,8 +502,11 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
     let protect = unsafe { obs_data_get_double(settings, c"protect".as_ptr()) } as f32;
     let rms_mix_rate = unsafe { obs_data_get_double(settings, c"rms_mix_rate".as_ptr()) } as f32;
 
-    // Publish live conversion parameters lock-free first.
-    let controls = VfConversionControls {
+    // Publish live conversion parameters lock-free first. If the loaded model
+    // has no retrieval index, OBS settings may still hold a stale nonzero
+    // `index_ratio` from a previous indexed voice; retry with `index_ratio = 0`
+    // so unrelated edits (pitch, bypass, protect, RMS) still apply cleanly.
+    let mut controls = VfConversionControls {
         pitch_semitones,
         auto_pitch_enabled: u8::from(auto_pitch_enabled),
         _pad0: [0; 3],
@@ -492,7 +517,23 @@ unsafe fn apply_settings(instance: &FilterInstance, settings: *mut c_void) {
         bypass: u8::from(bypass),
         _pad1: [0; 3],
     };
-    let _ = unsafe { (api.session_set_controls)(instance.session, &controls) };
+    let mut controls_rc = unsafe { (api.session_set_controls)(instance.session, &controls) };
+    if controls_rc == VfStatus::InvalidArg && controls.index_ratio > 0.0 {
+        controls.index_ratio = 0.0;
+        controls_rc = unsafe { (api.session_set_controls)(instance.session, &controls) };
+        if controls_rc == VfStatus::Ok {
+            obs_log(
+                LOG_WARNING,
+                "loaded model has no retrieval index; clamped index_ratio to 0 while applying live controls",
+            );
+        }
+    }
+    if controls_rc != VfStatus::Ok {
+        obs_log(
+            LOG_WARNING,
+            &format!("rejected live conversion controls update (status={controls_rc:?})"),
+        );
+    }
 
     // Only submit `session_configure_async` when an engine-affecting field
     // changed; dragging pitch/index/protect/RMS sliders or toggling bypass
@@ -651,6 +692,9 @@ fn format_status_banner(data: *mut c_void) -> String {
             lines.push(format!(
                 "A/V sync tip: add +{lat} ms Render Delay on webcam, or -{lat} ms Sync Offset on this mic."
             ));
+            if !parsed.supports_retrieval {
+                lines.push("Retrieval index: unavailable (index ratio locked to 0).".to_owned());
+            }
         }
         "loading" => lines.push("Loading voice model / preparing inference engine...".to_owned()),
         "bypassed" => lines.push("Bypassed · passing original audio through.".to_owned()),
@@ -689,6 +733,7 @@ fn list_library_models() -> Vec<(String, String)> {
         catalog
             .entries
             .into_iter()
+            .filter(|entry| entry.components.synth.present)
             .map(|entry| {
                 let label = if entry.display_name.trim().is_empty() {
                     entry.path.clone()

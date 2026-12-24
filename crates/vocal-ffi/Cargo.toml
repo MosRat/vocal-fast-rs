@@ -20,6 +20,7 @@ serde_json.workspace = true
 tracing.workspace = true
 vocal-audio = { workspace = true, default-features = false }
 vocal-engine = { workspace = true, default-features = false }
+vocal-model.workspace = true
 vocal-runtime = { workspace = true, default-features = false }
 vocal-session.workspace = true
 vocal-types.workspace = true

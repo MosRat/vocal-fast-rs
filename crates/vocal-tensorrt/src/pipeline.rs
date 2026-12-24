@@ -326,7 +326,17 @@ impl RvcTrtPipeline {
     /// Unlock only the automatic pitch-matching state so the next voiced speech
     /// frames recalibrate without disturbing rolling F0 history or CUDA graphs.
     pub fn reset_pitch_matching(&mut self) -> Result<(), NativeBuildError> {
-        self.pitch_matcher.recalibrate(&self.streams.main)
+        self.reset_pitch_matching_with_pending(0)
+    }
+
+    /// Unlock automatic pitch matching and skip `pending_frames` already
+    /// buffered by the caller prior to the recalibration request.
+    pub fn reset_pitch_matching_with_pending(
+        &mut self,
+        pending_frames: usize,
+    ) -> Result<(), NativeBuildError> {
+        self.pitch_matcher
+            .recalibrate(pending_frames, &self.streams.main)
     }
 
     /// Return the downloaded buffer to the pipeline for the next block.

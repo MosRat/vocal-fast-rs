@@ -11,6 +11,7 @@ pub(crate) struct DevicePitchMatcher {
     state: CudaBuffer,
     last: (f32, AutoPitchConfig),
     fresh_frames: usize,
+    skip_frames: usize,
     last_min_frame: usize,
 }
 
@@ -36,6 +37,7 @@ impl DevicePitchMatcher {
             state,
             last: (0., policy),
             fresh_frames: usize::MAX,
+            skip_frames: 0,
             last_min_frame: 0,
         })
     }
@@ -56,6 +58,7 @@ impl DevicePitchMatcher {
 
     pub fn reset(&mut self, stream: &CudaStream) -> Result<(), NativeBuildError> {
         self.fresh_frames = usize::MAX;
+        self.skip_frames = 0;
         if self.last_min_frame != 0 {
             self.last_min_frame = 0;
             self.upload_controls(stream)?;
@@ -64,9 +67,15 @@ impl DevicePitchMatcher {
     }
 
     /// Unlock pitch matching and exclude pre-request speech still in the
-    /// rolling waveform window until post-request frames arrive.
-    pub fn recalibrate(&mut self, stream: &CudaStream) -> Result<(), NativeBuildError> {
+    /// rolling waveform window (plus `pending_frames` already buffered by the
+    /// caller) until post-request frames arrive.
+    pub fn recalibrate(
+        &mut self,
+        pending_frames: usize,
+        stream: &CudaStream,
+    ) -> Result<(), NativeBuildError> {
         self.fresh_frames = 0;
+        self.skip_frames = pending_frames;
         self.state.zero_async(stream)
     }
 
@@ -77,8 +86,11 @@ impl DevicePitchMatcher {
         total_frames: usize,
         stream: &CudaStream,
     ) -> Result<(), NativeBuildError> {
+        let skipped = advance_frames.min(self.skip_frames);
+        self.skip_frames -= skipped;
+        let fresh_advance = advance_frames - skipped;
         let min_frame = if self.fresh_frames < usize::MAX {
-            self.fresh_frames = self.fresh_frames.saturating_add(advance_frames);
+            self.fresh_frames = self.fresh_frames.saturating_add(fresh_advance);
             if self.fresh_frames >= total_frames {
                 self.fresh_frames = usize::MAX;
                 0
@@ -113,8 +125,8 @@ impl DevicePitchMatcher {
             let policy_changed = self.last.1 != policy;
             self.last = (manual, policy);
             if policy_changed {
-                self.fresh_frames = usize::MAX;
-                self.last_min_frame = 0;
+                // Unlock pitch matching while preserving any active
+                // post-recalibration fresh-frame exclusion boundary.
                 self.state.zero_async(stream)?;
             }
             self.upload_controls(stream)?;
@@ -370,8 +382,9 @@ mod tests {
         }
 
         // Recalibrate (excluding pre-request 140 Hz speech still in the rolling
-        // window): a silent batch must NOT relock to the old 140 Hz speech!
-        matcher.recalibrate(&stream).unwrap();
+        // window): a silent batch — even after changing auto_pitch target_hz —
+        // must NOT relock to the old 140 Hz speech!
+        matcher.recalibrate(0, &stream).unwrap();
         for f in 0..256 {
             wave[f * 160..(f + 1) * 160].copy_from_slice(&sine(140.0, 0.08));
             raw[f] = 140.0;
@@ -384,6 +397,18 @@ mod tests {
         raw_buf.upload_f32(&raw).unwrap();
         matcher
             .advance_calibration_window(25, frames, &stream)
+            .unwrap();
+        // Changing auto-pitch target while recalibration is pending must preserve
+        // the fresh-frame exclusion boundary.
+        matcher
+            .set(
+                0.,
+                AutoPitchConfig {
+                    enabled: true,
+                    target_hz: 260.0,
+                },
+                &stream,
+            )
             .unwrap();
         matcher
             .enqueue_with_waveform(
@@ -399,9 +424,12 @@ mod tests {
         matcher.scaled.download_f32(&mut actual).unwrap();
         assert!(
             (actual[100] - 140.0).abs() < 1e-3,
-            "recalibrate must not relock on pre-request speech (got {})",
+            "recalibrate + policy tweak must not relock on pre-request speech (got {})",
             actual[100]
         );
+        matcher
+            .set(0., AutoPitchConfig::default(), &stream)
+            .unwrap();
 
         // Now deliver 50 fresh frames of 280 Hz speech across two 25-frame advances.
         for f in 206..frames {

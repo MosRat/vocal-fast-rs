@@ -36,8 +36,10 @@ fn reconcile_model_retrieval(
 
 #[test]
 fn directml_engine_capability_overrides_indexless_outer_artifact() {
-    let mut config = RuntimeConfig::default();
-    config.backend = RuntimeBackend::DirectMl;
+    let mut config = RuntimeConfig {
+        backend: RuntimeBackend::DirectMl,
+        ..RuntimeConfig::default()
+    };
     config.conversion.index_ratio = 0.5;
     struct IndexedSynth;
     impl InferenceEngine for IndexedSynth {

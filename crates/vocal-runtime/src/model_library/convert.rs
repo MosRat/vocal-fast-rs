@@ -338,7 +338,7 @@ pub(super) fn acoustic_sources(
     {
         use crate::offline_bundle::AcousticOrigin::EmbeddedInBundle;
         hubert.get_or_insert_with(|| EmbeddedInBundle(bundle.clone()));
-        rmvpe.get_or_insert_with(|| EmbeddedInBundle(bundle));
+        rmvpe.get_or_insert(EmbeddedInBundle(bundle));
     }
     let (Some(hubert), Some(rmvpe)) = (hubert, rmvpe) else {
         if request.hubert_source.is_some() || request.rmvpe_source.is_some() {

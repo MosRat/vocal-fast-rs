@@ -796,14 +796,14 @@ fn publish_shared(
         let publish_result = (|| -> LibraryResult<()> {
             // Prefer hard-linking to avoid duplicating ~740 MB on the same volume,
             // falling back to copy + write-handle sync across volumes.
-            if fs::hard_link(&downloaded, &temp).is_err() {
-                fs::copy(&downloaded, &temp)?;
+            if fs::hard_link(downloaded, &temp).is_err() {
+                fs::copy(downloaded, &temp)?;
                 fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
             }
             // Validate acoustic schema, kind, and RVC version BEFORE publishing
             // over `shared/{kind}.vfrm` so a bad artifact never poisons the cache.
             if let Err(error) = validate_standalone_acoustic(&temp, kind, hubert_version) {
-                let _ = fs::remove_file(&downloaded);
+                let _ = fs::remove_file(downloaded);
                 return Err(error);
             }
             check_cancel(cancel)?;

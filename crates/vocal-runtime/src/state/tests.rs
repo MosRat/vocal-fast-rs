@@ -691,10 +691,12 @@ fn unload_and_backend_switch_clear_inherited_tensorrt_artifacts_while_preserving
     // 3. A freshly constructed RuntimeContext with pre-populated TensorRT
     // artifacts and no prior loaded model (the FFI/CLI startup pattern) keeps
     // its prepared artifacts intact when loading its target voice.
-    let mut fresh_cfg = RuntimeConfig::default();
-    fresh_cfg.backend = RuntimeBackend::Passthrough;
+    let mut fresh_cfg = RuntimeConfig {
+        backend: RuntimeBackend::Passthrough,
+        tensorrt_artifacts_path: Some("plans/fresh-b/pipeline.json".into()),
+        ..RuntimeConfig::default()
+    };
     fresh_cfg.tensorrt.artifacts_path = Some("plans/fresh-b/pipeline.json".into());
-    fresh_cfg.tensorrt_artifacts_path = Some("plans/fresh-b/pipeline.json".into());
     let fresh = RuntimeContext::new(fresh_cfg).unwrap();
     let loaded_fresh = fresh
         .load_model(voice_b.to_string_lossy().into_owned())

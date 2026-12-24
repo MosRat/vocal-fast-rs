@@ -359,14 +359,34 @@ impl RuntimeContext {
     }
 
     /// Update conversion parameters (`pitch_semitones`, `auto_pitch`,
-    /// `index_ratio`, `protect`, `rms_mix_rate`) while a session is running or
-    /// idle without rebuilding or reclaiming the active worker engine.
+    /// `index_ratio`, `protect`, `rms_mix_rate`, `response_threshold_db`)
+    /// while a session is running or idle without rebuilding or reclaiming the
+    /// active worker engine.
     pub fn update_live_conversion(
         &self,
         conversion: vocal_types::ConversionConfig,
         expected_revision: u64,
     ) -> RuntimeResult<RuntimeSnapshot> {
         self.request(move |state| state.update_live_conversion(conversion, expected_revision))
+    }
+
+    /// Unlock only the idle engine's automatic pitch-matching state without
+    /// discarding acoustic history or SOLA state. When an audio worker owns the
+    /// engine, callers should also signal `SessionControls::request_pitch_recalibration`.
+    pub fn recalibrate_pitch(&self) -> RuntimeResult<()> {
+        self.request(|state| {
+            if let Some(engine) = state.engine.as_mut() {
+                engine.recalibrate_pitch()?;
+                Ok(())
+            } else if state.worker_status.is_some() {
+                Ok(())
+            } else {
+                Err(RuntimeError::State {
+                    state: format!("{:?}", state.lifecycle),
+                    action: "recalibrate_pitch".into(),
+                })
+            }
+        })
     }
 
     /// Update display metadata while preserving the resident engine and tensor ownership.

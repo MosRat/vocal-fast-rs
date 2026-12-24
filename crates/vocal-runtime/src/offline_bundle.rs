@@ -18,6 +18,7 @@ pub(crate) enum AcousticOrigin {
     EmbeddedInBundle(PathBuf),
 }
 
+#[cfg(feature = "model-import")]
 impl AcousticOrigin {
     pub(crate) fn path(&self) -> &Path {
         match self {

@@ -19,6 +19,7 @@ pub struct CpuEngine {
     chunk_scratch: Vec<f32>,
     converted_scratch: Vec<f32>,
     joined_scratch: Vec<f32>,
+    output_resampler: crate::streaming_resampler::ModelOutputResampler,
     rms_scratch: crate::streaming_output::RmsMixScratch,
     joiner: StreamingOutputJoiner,
     speaker: usize,
@@ -172,6 +173,7 @@ impl CpuEngine {
             chunk_scratch: Vec::with_capacity(chunk_capacity),
             converted_scratch: Vec::new(),
             joined_scratch: Vec::new(),
+            output_resampler: crate::streaming_resampler::ModelOutputResampler::default(),
             rms_scratch: crate::streaming_output::RmsMixScratch::default(),
             adapter: StreamingBackendAdapter::default(),
             status: EngineStatus {
@@ -237,15 +239,19 @@ impl CpuEngine {
                 }
             }
             if self.warmup > 0 {
+                self.pipeline.recycle_audio(result.audio);
                 self.warmup -= 1;
                 self.buffers.append_silence(source_chunk);
             } else {
-                crate::pipeline::resample_linear_into(
+                let decoded_len = result.audio.len();
+                let resample_result = self.output_resampler.resample_into(
                     &result.audio,
                     self.pipeline.sample_rate,
                     format.sample_rate,
                     &mut self.converted_scratch,
                 );
+                self.pipeline.recycle_audio(result.audio);
+                resample_result?;
                 if self.converted_scratch.len() < self.joiner.required_samples(source_chunk) {
                     return Err(EngineError::InvalidState(
                         "CPU decoder output is shorter than streaming tail".into(),
@@ -253,7 +259,7 @@ impl CpuEngine {
                 }
                 crate::streaming_output::apply_realtime_dynamics_with_scratch(
                     wave,
-                    result.audio.len(),
+                    decoded_len,
                     self.pipeline.sample_rate,
                     self.chunk_scratch.len(),
                     &mut self.converted_scratch,
@@ -269,7 +275,6 @@ impl CpuEngine {
                 );
                 self.buffers.append_output(&self.joined_scratch);
             }
-            self.pipeline.recycle_audio(result.audio);
         }
         self.buffers
             .take_output_interleaved(input_frames, format.channels, output)?;

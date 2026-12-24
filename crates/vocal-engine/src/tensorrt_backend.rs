@@ -121,6 +121,7 @@ pub struct TensorRtEngine {
     chunk_scratch: Vec<f32>,
     converted_scratch: Vec<f32>,
     joined_scratch: Vec<f32>,
+    output_resampler: crate::streaming_resampler::ModelOutputResampler,
     rms_scratch: RmsMixScratch,
     adapter: StreamingBackendAdapter,
 }
@@ -285,6 +286,7 @@ impl TensorRtEngine {
             chunk_scratch: Vec::with_capacity(realtime_config.chunk_samples_16k),
             converted_scratch: Vec::new(),
             joined_scratch: Vec::new(),
+            output_resampler: crate::streaming_resampler::ModelOutputResampler::default(),
             rms_scratch: RmsMixScratch::default(),
             dump_directory: std::env::var_os("VOCAL_TRT_DUMP_STREAM_BLOCKS").map(Into::into),
             adapter: StreamingBackendAdapter::default(),
@@ -459,13 +461,14 @@ impl TensorRtEngine {
                 .process(window, self.speaker_id)
                 .map_err(|error| backend_error("TensorRT inference", error))?;
             self.last_timings = Some(result.timings);
-            crate::pipeline::resample_linear_into(
+            let resample_result = self.output_resampler.resample_into(
                 &result.audio,
                 self.model_sample_rate,
                 format.sample_rate,
                 &mut self.converted_scratch,
             );
             self.pipeline.recycle_audio(result.audio);
+            resample_result?;
             tail_into(&self.converted_scratch, frames, &mut self.joined_scratch);
             apply_realtime_dynamics_with_scratch(
                 window,
@@ -540,15 +543,19 @@ impl TensorRtEngine {
         };
         // Missing startup history is already represented by left-padded
         // silence. Publishing the valid tail preserves the first utterance.
-        crate::pipeline::resample_linear_into(
+        let resample_result = self.output_resampler.resample_into(
             &model_audio,
             self.model_sample_rate,
             format.sample_rate,
             &mut self.converted_scratch,
         );
+        let model_audio_len = model_audio.len();
+        drop(model_audio);
+        self.pipeline.recycle_audio(output.audio);
+        resample_result?;
         apply_realtime_dynamics_with_scratch(
             window,
-            model_audio.len(),
+            model_audio_len,
             self.model_sample_rate,
             internal.len(),
             &mut self.converted_scratch,
@@ -557,7 +564,6 @@ impl TensorRtEngine {
             config.response_threshold_db,
             &mut self.rms_scratch,
         );
-        self.pipeline.recycle_audio(output.audio);
         if let Some(directory) = &self.dump_directory {
             let path = directory.join(format!("block-{sequence:04}.f32"));
             let bytes = self

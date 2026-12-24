@@ -51,6 +51,7 @@ pub struct DirectMlEngine {
     chunk_scratch: Vec<f32>,
     converted_scratch: Vec<f32>,
     joined_scratch: Vec<f32>,
+    output_resampler: crate::streaming_resampler::ModelOutputResampler,
     rms_scratch: RmsMixScratch,
     joiner: StreamingOutputJoiner,
     warmup_remaining: usize,
@@ -133,6 +134,7 @@ impl DirectMlEngine {
             chunk_scratch: Vec::with_capacity(chunk_capacity),
             converted_scratch: Vec::new(),
             joined_scratch: Vec::new(),
+            output_resampler: crate::streaming_resampler::ModelOutputResampler::default(),
             rms_scratch: RmsMixScratch::default(),
             joiner,
             warmup_remaining,
@@ -199,12 +201,15 @@ impl DirectMlEngine {
             self.buffers.append_silence(frames);
             return Ok(());
         }
-        crate::pipeline::resample_linear_into(
+        let decoded_len = result.audio.len();
+        let resample_result = self.output_resampler.resample_into(
             &result.audio,
             self.pipeline.sample_rate,
             format.sample_rate,
             &mut self.converted_scratch,
         );
+        self.pipeline.recycle_audio(result.audio);
+        resample_result?;
         let needed = self.joiner.required_samples(frames);
         if self.converted_scratch.len() < needed {
             return Err(EngineError::BackendUnavailable(format!(
@@ -214,7 +219,7 @@ impl DirectMlEngine {
         }
         apply_realtime_dynamics_with_scratch(
             wave,
-            result.audio.len(),
+            decoded_len,
             self.pipeline.sample_rate,
             internal.len(),
             &mut self.converted_scratch,
@@ -225,7 +230,6 @@ impl DirectMlEngine {
         );
         self.joiner
             .process_into(&self.converted_scratch, frames, &mut self.joined_scratch);
-        self.pipeline.recycle_audio(result.audio);
         self.buffers.append_output(&self.joined_scratch);
         Ok(())
     }

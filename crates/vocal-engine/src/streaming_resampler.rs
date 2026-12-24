@@ -1,8 +1,46 @@
-//! Stateful anti-aliased input conversion; phase and history span callbacks.
-use vocal_audio::StreamingFormatConverter;
+//! Audio rate conversion helpers for neural engine boundaries:
+//! - [`ModelInputResampler`]: stateful anti-aliased conversion to 16 kHz.
+//! - [`ModelOutputResampler`]: stateless zero-delay polyphase sinc conversion
+//!   for overlapping decoder revisions before SOLA crossfading.
+use vocal_audio::{BlockSincResampler, StreamingFormatConverter};
 use vocal_types::AudioFormat;
 
 use crate::EngineError;
+
+#[derive(Default)]
+pub(crate) struct ModelOutputResampler {
+    resampler: Option<BlockSincResampler>,
+}
+
+impl ModelOutputResampler {
+    pub(crate) fn resample_into(
+        &mut self,
+        input: &[f32],
+        input_rate: u32,
+        output_rate: u32,
+        output: &mut Vec<f32>,
+    ) -> Result<(), EngineError> {
+        if input.is_empty() || input_rate == output_rate {
+            output.clear();
+            output.extend_from_slice(input);
+            return Ok(());
+        }
+        let needs_rebuild = self
+            .resampler
+            .as_ref()
+            .is_none_or(|r| r.input_rate() != input_rate || r.output_rate() != output_rate);
+        if needs_rebuild {
+            let built = BlockSincResampler::new(input_rate, output_rate)
+                .map_err(|error| EngineError::InvalidInput(error.to_string()))?;
+            self.resampler = Some(built);
+        }
+        self.resampler
+            .as_mut()
+            .expect("output resampler initialized")
+            .process_into(input, output);
+        Ok(())
+    }
+}
 
 pub(crate) struct ModelInputResampler {
     converter: StreamingFormatConverter,
@@ -82,5 +120,27 @@ mod tests {
         let rms =
             (whole[100..].iter().map(|s| s * s).sum::<f32>() / (whole.len() - 100) as f32).sqrt();
         assert!(rms < 0.001, "aliased 12 kHz energy: {rms}");
+    }
+
+    #[test]
+    fn output_resampler_matches_pipeline_length_and_reuses_buffers() {
+        let mut resampler = ModelOutputResampler::default();
+        let input = vec![0.25_f32; 12_400]; // 310 ms @ 40 kHz
+        let mut out = Vec::new();
+        resampler
+            .resample_into(&input, 40_000, 48_000, &mut out)
+            .unwrap();
+        assert_eq!(
+            out.len(),
+            crate::pipeline::resampled_len(input.len(), 40_000, 48_000)
+        );
+        let cap_before = out.capacity();
+        let ptr_before = out.as_ptr();
+        resampler
+            .resample_into(&input, 40_000, 48_000, &mut out)
+            .unwrap();
+        assert_eq!(out.capacity(), cap_before);
+        assert_eq!(out.as_ptr(), ptr_before);
+        assert!(out.iter().all(|&s| (s - 0.25).abs() < 1e-5));
     }
 }

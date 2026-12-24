@@ -19,6 +19,7 @@ mod error;
 mod memory;
 #[cfg(feature = "model-import")]
 pub mod model_library;
+mod offline_bundle;
 pub mod paths;
 pub mod pipeline_prep;
 mod state;
@@ -34,6 +35,10 @@ pub use config::{
     classify_config_change,
 };
 pub use error::{RuntimeError, RuntimeResult};
+pub use offline_bundle::{
+    prepare_offline_bundle, resolve_local_shared_acoustics,
+    resolve_local_shared_acoustics_for_version,
+};
 pub use paths::{DataPaths, VOCAL_DATA_DIR_ENV};
 pub use pipeline_prep::{
     PipelinePrepEvent, PipelinePrepStage, PrepareTensorRtOptions, PreparedTensorRt,

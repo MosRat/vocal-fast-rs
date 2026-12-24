@@ -268,6 +268,7 @@ fn stale_backend_selection_leaves_model_and_configuration_untouched() {
         backend: RuntimeBackend::RvcCpu,
         automatic: false,
         artifacts_path: None,
+        preserve_artifacts_path: false,
         directml_sources_path: None,
         directml_device_id: None,
     };
@@ -598,5 +599,152 @@ fn model_catalog_scans_metadata_without_loading_payload_and_prefers_cache() {
         2,
         "imported records stay visible, staging stays hidden"
     );
+    // Two distinct VFRM files in the same folder with the same model ID must both be kept.
+    vocal_model::write_cache(root.join("fixture-alt.vfrm"), &cache).unwrap();
+    let with_variant = context
+        .scan_model_directory(root.to_string_lossy().into_owned())
+        .unwrap();
+    assert_eq!(with_variant.entries.len(), 3);
     std::fs::remove_dir_all(root).expect("remove model root");
+}
+
+#[test]
+fn unload_and_backend_switch_clear_inherited_tensorrt_artifacts_while_preserving_fresh_configs() {
+    let dir = std::env::temp_dir().join(format!(
+        "vocal-trt-unload-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write_voice = |name: &str, id: &str| {
+        let path = dir.join(name);
+        let manifest = serde_json::json!({
+            "id": id,
+            "display_name": id,
+            "architecture": "rvc-v2",
+            "version": "1",
+            "sample_rate": 40000,
+            "model_file": "model.pth",
+            "index_file": null,
+            "source": "test",
+            "notes": null
+        });
+        let cache = vocal_model::ModelPackage {
+            manifest: serde_json::from_value(manifest).unwrap(),
+            metadata: serde_json::json!({}),
+            tensors: vec![vocal_model::Tensor::byte_tensor("rvc.pth", vec![1, 2, 3])],
+        };
+        vocal_model::write_cache(&path, &cache).unwrap();
+        path
+    };
+    let voice_a = write_voice("voice-a.vfrm", "voice-a");
+    let voice_b = write_voice("voice-b.vfrm", "voice-b");
+
+    // 1. Unload clears inherited TensorRT artifacts.
+    let runtime = RuntimeContext::new(RuntimeConfig::default()).expect("context");
+    runtime.load_model_descriptor(descriptor()).unwrap();
+    runtime
+        .request({
+            let voice_a_path = voice_a.display().to_string();
+            move |state| {
+                state.config.backend = RuntimeBackend::TensorRtRtx;
+                state.config.model_path = Some(voice_a_path.clone());
+                state.loaded_model_path = Some(voice_a_path);
+                state.config.tensorrt.artifacts_path = Some("plans/voice-a/pipeline.json".into());
+                state.config.tensorrt_artifacts_path = Some("plans/voice-a/pipeline.json".into());
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let unloaded = runtime.unload_model().unwrap();
+    assert!(unloaded.model.is_none());
+    assert!(unloaded.config.model_path.is_none());
+    assert!(unloaded.config.tensorrt.artifacts_path.is_none());
+    assert!(unloaded.config.tensorrt_artifacts_path.is_none());
+
+    // 2. Loading voice B on Passthrough/CPU after voice A on TensorRT clears
+    // voice A's TensorRT artifacts so switching back to TensorRT cannot
+    // silently reuse voice A's Synth plan.
+    runtime
+        .request({
+            let voice_a_path = voice_a.display().to_string();
+            move |state| {
+                state.config.backend = RuntimeBackend::Passthrough;
+                state.config.model_path = Some(voice_a_path.clone());
+                state.loaded_model_path = Some(voice_a_path);
+                state.config.tensorrt.artifacts_path = Some("plans/voice-a/pipeline.json".into());
+                state.config.tensorrt_artifacts_path = Some("plans/voice-a/pipeline.json".into());
+                Ok(())
+            }
+        })
+        .unwrap();
+    let loaded_b = runtime
+        .load_model(voice_b.to_string_lossy().into_owned())
+        .unwrap();
+    assert!(loaded_b.config.tensorrt.artifacts_path.is_none());
+    assert!(loaded_b.config.tensorrt_artifacts_path.is_none());
+
+    // 3. A freshly constructed RuntimeContext with pre-populated TensorRT
+    // artifacts and no prior loaded model (the FFI/CLI startup pattern) keeps
+    // its prepared artifacts intact when loading its target voice.
+    let mut fresh_cfg = RuntimeConfig::default();
+    fresh_cfg.backend = RuntimeBackend::Passthrough;
+    fresh_cfg.tensorrt.artifacts_path = Some("plans/fresh-b/pipeline.json".into());
+    fresh_cfg.tensorrt_artifacts_path = Some("plans/fresh-b/pipeline.json".into());
+    let fresh = RuntimeContext::new(fresh_cfg).unwrap();
+    let loaded_fresh = fresh
+        .load_model(voice_b.to_string_lossy().into_owned())
+        .unwrap();
+    assert_eq!(
+        loaded_fresh.config.tensorrt.artifacts_path.as_deref(),
+        Some("plans/fresh-b/pipeline.json")
+    );
+
+    // 4. Autosaving a custom manifest while on voice B, then switching to voice
+    // A WITHOUT explicitly preserving artifacts for A clears voice B's custom
+    // manifest instead of reusing it across voices.
+    let mut custom_for_b = loaded_fresh.config.clone();
+    custom_for_b.tensorrt.artifacts_path = Some("plans/custom-b/pipeline.json".into());
+    custom_for_b.tensorrt_artifacts_path = Some("plans/custom-b/pipeline.json".into());
+    let updated_b = fresh
+        .update_config(custom_for_b, loaded_fresh.config_revision)
+        .unwrap();
+    let switched_to_a = fresh
+        .load_model(voice_a.to_string_lossy().into_owned())
+        .unwrap();
+    assert!(switched_to_a.config.tensorrt.artifacts_path.is_none());
+
+    // 5. Explicitly confirming a custom manifest for the newly selected voice
+    // via `preserve_artifacts_path: true` preserves it across the voice switch.
+    let mut custom_for_b_again = switched_to_a.config.clone();
+    custom_for_b_again.tensorrt.artifacts_path = Some("plans/custom-b/pipeline.json".into());
+    custom_for_b_again.tensorrt_artifacts_path = Some("plans/custom-b/pipeline.json".into());
+    let autosaved = fresh
+        .update_config(custom_for_b_again, switched_to_a.config_revision)
+        .unwrap();
+    let loaded_b_override = fresh
+        .load_model_with_backend(
+            voice_b.to_string_lossy().into_owned(),
+            crate::ModelBackendSelection {
+                expected_revision: autosaved.config_revision,
+                backend: RuntimeBackend::Passthrough,
+                automatic: false,
+                artifacts_path: Some("plans/custom-b/pipeline.json".into()),
+                preserve_artifacts_path: true,
+                directml_sources_path: None,
+                directml_device_id: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        loaded_b_override.config.tensorrt.artifacts_path.as_deref(),
+        Some("plans/custom-b/pipeline.json")
+    );
+    let _ = updated_b;
+
+    let _ = std::fs::remove_dir_all(dir);
 }

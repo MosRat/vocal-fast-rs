@@ -30,6 +30,10 @@ impl InferenceEngine for ProbeEngine {
         Ok(())
     }
 
+    fn supports_retrieval_ratio(&self) -> bool {
+        false
+    }
+
     fn prepare_reload_config(
         &mut self,
         config: EngineReloadConfig,
@@ -82,6 +86,7 @@ fn probe_runtime() -> (RuntimeContext, Arc<AtomicUsize>) {
             state.config.backend = RuntimeBackend::TensorRtRtx;
             state.config.tensorrt.artifacts_path = Some("pipeline".into());
             state.engine_config = Some(state.config.clone());
+            state.engine_supports_retrieval = false;
             state.engine = Some(Box::new(ProbeEngine {
                 applied: probe,
                 status: EngineStatus {
@@ -444,4 +449,56 @@ fn prepared_build_at_same_manifest_path_commits_internal_reload() {
     );
     assert_eq!(applied.load(Ordering::SeqCst), 3);
     assert_eq!(reloaded.lifecycle, LifecycleState::Ready);
+}
+
+#[test]
+fn live_conversion_rejects_nonzero_index_ratio_when_active_engine_has_no_index() {
+    let (runtime, _) = probe_runtime();
+    runtime
+        .request(|state| {
+            state.config.backend = RuntimeBackend::Passthrough;
+            state.engine_config = Some(state.config.clone());
+            Ok(())
+        })
+        .unwrap();
+    let base = runtime.snapshot().unwrap();
+    assert!(!base.engine.as_ref().unwrap().supports_retrieval);
+
+    // Rejected while idle before persisting or incrementing revision.
+    let mut invalid = base.config.conversion;
+    invalid.index_ratio = 0.4;
+    assert!(
+        runtime
+            .update_live_conversion(invalid, base.config_revision)
+            .is_err()
+    );
+    assert_eq!(
+        runtime.snapshot().unwrap().config_revision,
+        base.config_revision
+    );
+
+    // Rejected while worker owns the engine without touching revision or controls.
+    runtime.start_processing().unwrap();
+    let (generation, engine) = runtime.take_engine_for_worker().unwrap();
+    runtime.activate_worker(generation).unwrap();
+    assert!(
+        runtime
+            .update_live_conversion(invalid, base.config_revision)
+            .is_err()
+    );
+    let unchanged = runtime.snapshot().unwrap();
+    assert_eq!(unchanged.config_revision, base.config_revision);
+    assert_eq!(unchanged.config.conversion.index_ratio, 0.0);
+
+    // Valid pitch change with index_ratio = 0 still works live.
+    let mut valid = base.config.conversion;
+    valid.pitch_semitones = 3.0;
+    let updated = runtime
+        .update_live_conversion(valid, base.config_revision)
+        .unwrap();
+    assert_eq!(updated.config_revision, base.config_revision + 1);
+    assert_eq!(updated.config.conversion.pitch_semitones, 3.0);
+
+    runtime.stop_processing().unwrap();
+    runtime.complete_worker(generation, engine, None).unwrap();
 }

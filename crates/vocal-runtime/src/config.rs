@@ -86,6 +86,8 @@ pub struct ModelBackendSelection {
     pub automatic: bool,
     pub artifacts_path: Option<String>,
     #[serde(default)]
+    pub preserve_artifacts_path: bool,
+    #[serde(default)]
     pub directml_sources_path: Option<String>,
     #[serde(default)]
     pub directml_device_id: Option<String>,

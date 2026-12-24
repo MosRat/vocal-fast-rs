@@ -102,7 +102,7 @@ fn url(provider: ModelProvider, segments: &[&str]) -> reqwest::Url {
     u
 }
 fn json(client: &reqwest::blocking::Client, url: reqwest::Url) -> LibraryResult<Value> {
-    let response = client.get(url).send()?;
+    let response = client.get(url).timeout(Duration::from_secs(30)).send()?;
     let status = response.status();
     if !status.is_success() {
         if response.url().host_str() == Some("hf-mirror.com") {
@@ -244,7 +244,7 @@ fn public_collection_catalog(
         .unwrap_or_else(|| "master".into());
     repository.revision = Some(revision.clone());
     let url = download_url(&repository, "catalog.json")?;
-    let response = client.get(url).send()?;
+    let response = client.get(url).timeout(Duration::from_secs(30)).send()?;
     if !response.status().is_success() {
         return Err(LibraryError::new(
             "catalog",

@@ -311,7 +311,17 @@ where
     let model_id = safe_component(&inspection.manifest.id);
     let dir_name = format!("{}-{fingerprint}", safe_component(&trt_gui.profile));
     let parent = cache_root.join(model_id);
-    let output_dir = parent.join(&dir_name);
+    fs::create_dir_all(&cache_root).map_err(|error| io_at(&cache_root, error))?;
+    fs::create_dir_all(&parent).map_err(|error| io_at(&parent, error))?;
+    let canonical_root =
+        fs::canonicalize(&cache_root).map_err(|error| io_at(&cache_root, error))?;
+    let canonical_parent = fs::canonicalize(&parent).map_err(|error| io_at(&parent, error))?;
+    if !canonical_parent.starts_with(&canonical_root) || canonical_parent == canonical_root {
+        return Err(RuntimeError::Config(
+            "model cache directory escaped the configured TensorRT cache root".into(),
+        ));
+    }
+    let output_dir = canonical_parent.join(&dir_name);
     let manifest_path = output_dir.join("pipeline.json");
 
     on_progress(PipelinePrepEvent::stage(
@@ -337,10 +347,10 @@ where
         });
     }
 
-    let lock_path = parent.join(format!(".build-{dir_name}.lock"));
+    let lock_path = canonical_parent.join(format!(".build-{dir_name}.lock"));
     let plan_cache = cache_root.join("plans");
     let reused_all = build_or_reuse_locked(
-        &parent,
+        &canonical_parent,
         &lock_path,
         &output_dir,
         cancelled,
@@ -723,13 +733,27 @@ fn publish_staged_dir(parent: &Path, temp_dir: &Path, output_dir: &Path) -> Runt
 }
 
 #[cfg(any(test, feature = "tensorrt-rtx"))]
+fn is_managed_stale_dir_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".stale-") else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[cfg(any(test, feature = "tensorrt-rtx"))]
 fn sweep_stale_dirs(parent: &Path) {
     let Ok(entries) = fs::read_dir(parent) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name.to_str().is_some_and(|s| s.starts_with(".stale-")) && entry.path().is_dir() {
+        if name.to_str().is_some_and(is_managed_stale_dir_name) && entry.path().is_dir() {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
@@ -761,7 +785,7 @@ fn parse_precision(value: &str) -> RuntimeResult<vocal_tensorrt::PrecisionMode> 
 
 #[cfg(any(test, feature = "tensorrt-rtx"))]
 fn safe_component(value: &str) -> String {
-    let value: String = value
+    let sanitized: String = value
         .chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
@@ -771,10 +795,53 @@ fn safe_component(value: &str) -> String {
             }
         })
         .collect();
-    if value.is_empty() {
-        "model".into()
+    let trimmed = sanitized.trim_end_matches(['.', ' ']);
+    let upper_stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        upper_stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.bytes().all(|b| b == b'.')
+        || reserved
+    {
+        let digest = Sha256::digest(value.as_bytes());
+        let mut hex = String::with_capacity(22);
+        hex.push_str("model-");
+        for byte in &digest[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
     } else {
-        value
+        trimmed.to_owned()
     }
 }
 
@@ -1085,9 +1152,33 @@ mod tests {
         assert_eq!(fp1.len(), 16);
         assert_eq!(fp1, fp2);
         assert_eq!(safe_component("a/b:c"), "a_b_c");
+        assert_eq!(safe_component("default-v2"), "default-v2");
+        for unsafe_id in ["", ".", "..", "...", "CON", "nul.txt", "voice. ", "COM1"] {
+            let safe = safe_component(unsafe_id);
+            assert!(
+                safe.starts_with("model-") || (!safe.ends_with('.') && safe != "." && safe != ".."),
+                "unsafe component {unsafe_id:?} produced {safe:?}"
+            );
+            assert!(!matches!(safe.as_str(), "." | ".." | ""));
+        }
+        assert!(is_managed_stale_dir_name(".stale-123-45"));
+        assert!(!is_managed_stale_dir_name(".stale-user-dir"));
+        assert!(!is_managed_stale_dir_name(".stale-123"));
         #[cfg(windows)]
         assert!(loaded_module_metadata("kernel32.dll").is_some());
         #[cfg(not(windows))]
         let _ = loaded_module_metadata("nonexistent_module.so");
+    }
+
+    #[test]
+    fn sweep_stale_dirs_only_removes_managed_stale_directories() {
+        let dir = TestDir::new("stale-sweep");
+        let managed = dir.path().join(".stale-1234-7");
+        let unrelated = dir.path().join(".stale-keep");
+        fs::create_dir_all(&managed).unwrap();
+        fs::create_dir_all(&unrelated).unwrap();
+        sweep_stale_dirs(dir.path());
+        assert!(!managed.exists());
+        assert!(unrelated.exists());
     }
 }

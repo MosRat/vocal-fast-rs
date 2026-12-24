@@ -7,7 +7,8 @@ mod provider;
 
 pub use dependencies::{
     AcousticDependencyStatus, DependencyManager, DependencyPhase, ModelDependencyRequest,
-    ModelDependencyStatus, SHARED_REPOSITORY, inspect_dependencies,
+    ModelDependencyStatus, SHARED_REPOSITORY, inspect_dependencies, prepare_offline_bundle,
+    resolve_local_shared_acoustics,
 };
 pub use jobs::ModelLibrary;
 pub use provider::{
@@ -199,8 +200,7 @@ pub(crate) fn client() -> LibraryResult<reqwest::blocking::Client> {
             .connect_timeout(std::time::Duration::from_secs(15))
             // Keep TCP alive and avoid a short total request timeout so 378 MB
             // shared acoustic downloads never abort mid-transfer on moderate
-            // connections; short API metadata requests set per-request timeouts
-            // if needed.
+            // connections; short API metadata requests set per-request timeouts.
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .timeout(None)
             .redirect(reqwest::redirect::Policy::custom(|attempt| {

@@ -7,10 +7,19 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
-    time::Instant,
+    sync::{
+        atomic::AtomicBool,
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 const MAX_DOWNLOAD: u64 = 4 * 1024 * 1024 * 1024;
+const REQUEST_MAX_TIMEOUT: Duration = Duration::from_secs(600);
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_CONSECUTIVE_FAILURES: usize = 3;
+const MAX_TOTAL_ATTEMPTS: usize = 64;
 
 pub(crate) fn download(
     client: &reqwest::blocking::Client,
@@ -79,28 +88,32 @@ fn download_at(
         )
     })?;
     if output.exists() {
-        if verify(&output, entry, cancel, None).is_ok() {
+        if verify(&output, entry, entry.size_bytes, cancel, None).is_ok() {
             progress(fs::metadata(&output)?.len(), entry.size_bytes);
             return Ok(output);
         }
         check_cancel(cancel)?;
-        fs::remove_file(&output)?;
+        remove_if_exists(&output)?;
     }
     let mut last_error = None;
-    for _ in 0..4 {
+    let mut reset_416 = false;
+    let mut declared_total = entry.size_bytes;
+    let mut consecutive_failures = 0usize;
+    let mut total_attempts = 0usize;
+    while consecutive_failures < MAX_CONSECUTIVE_FAILURES && total_attempts < MAX_TOTAL_ATTEMPTS {
+        total_attempts += 1;
         check_cancel(cancel)?;
         let offset = fs::metadata(&part).map_or(0, |m| m.len());
-        if entry.size_bytes == Some(offset) && offset != 0 {
+        if declared_total == Some(offset) && offset != 0 {
             break;
         }
-        if offset > MAX_DOWNLOAD {
-            fs::remove_file(&part)?;
+        if offset > MAX_DOWNLOAD || declared_total.is_some_and(|expected| offset > expected) {
+            remove_if_exists(&part)?;
             continue;
         }
         let free = fs2::available_space(cache)?;
         if free
-            < entry
-                .size_bytes
+            < declared_total
                 .unwrap_or(256 * 1024 * 1024)
                 .saturating_sub(offset)
                 + 64 * 1024 * 1024
@@ -110,19 +123,48 @@ fn download_at(
                 "Not enough free disk space for this download",
             ));
         }
-        let mut request = client.get(url.clone());
-        if offset > 0 {
-            request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
-        }
-        let mut response = match request.send() {
-            Ok(r) => r,
-            Err(e) => {
-                last_error = Some(LibraryError::from(e));
+
+        let (rx, reader_handle) = spawn_stream_reader(client.clone(), url.clone(), offset);
+        let header = match recv_with_cancel(&rx, cancel, STALL_TIMEOUT) {
+            Ok(StreamEvent::Header(header)) => header,
+            Ok(StreamEvent::Error(error)) => {
+                let _ = reader_handle.join();
+                last_error = Some(error);
+                consecutive_failures += 1;
+                continue;
+            }
+            Ok(_) => {
+                let _ = reader_handle.join();
+                last_error = Some(LibraryError::new(
+                    "network",
+                    "Download stream ended before sending response headers",
+                ));
+                consecutive_failures += 1;
+                continue;
+            }
+            Err(error) if error.code == "cancelled" => {
+                drop(rx);
+                return Err(error);
+            }
+            Err(error) => {
+                drop(rx);
+                last_error = Some(error);
+                consecutive_failures += 1;
                 continue;
             }
         };
-        let status = response.status();
+
+        let status = header.status;
+        if status.as_u16() == 416 && offset > 0 && !reset_416 {
+            drop(rx);
+            let _ = reader_handle.join();
+            reset_416 = true;
+            remove_if_exists(&part)?;
+            continue;
+        }
         if !status.is_success() {
+            drop(rx);
+            let _ = reader_handle.join();
             return Err(LibraryError::new(
                 if matches!(status.as_u16(), 401 | 403) {
                     "accessDenied"
@@ -133,24 +175,33 @@ fn download_at(
             ));
         }
         let resumed = status.as_u16() == 206;
-        if resumed {
-            let range = response
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or_default();
-            if !range.starts_with(&format!("bytes {offset}-")) {
+        let expected_response_len = if resumed {
+            let range = header.content_range.as_deref().unwrap_or_default();
+            let Some(parsed) = parse_content_range(range, offset, declared_total) else {
+                drop(rx);
                 return Err(LibraryError::new(
                     "download",
                     "Server returned an inconsistent resume range",
                 ));
+            };
+            if let Some(total_len) = parsed.total {
+                declared_total = Some(total_len);
+            } else if declared_total.is_none()
+                && let Some(content_len) = header.content_length
+            {
+                declared_total = content_len.checked_add(offset);
             }
-        }
+            Some(parsed.end - parsed.start + 1)
+        } else {
+            if declared_total.is_none() {
+                declared_total = header.content_length;
+            }
+            header.content_length
+        };
         let start = if resumed { offset } else { 0 };
-        let total = entry
-            .size_bytes
-            .or_else(|| response.content_length().and_then(|n| n.checked_add(start)));
-        if total.is_some_and(|n| n > MAX_DOWNLOAD) {
+        let total = declared_total;
+        if total.is_some_and(|n| n == 0 || n > MAX_DOWNLOAD) {
+            drop(rx);
             return Err(LibraryError::new("size", "Remote file exceeds 4 GiB"));
         }
         let mut output_file = OpenOptions::new()
@@ -160,71 +211,282 @@ fn download_at(
             .truncate(!resumed)
             .open(&part)?;
         let mut downloaded = start;
-        let mut chunk = vec![0_u8; 128 * 1024];
+        let mut bytes_this_attempt = 0_u64;
         // Hash on the fly for fresh (non-resumed) transfers so we skip re-reading
         // ~378 MB back from disk during SHA-256 verification.
         let mut stream_hasher = (!resumed).then(Sha256::new);
         let mut last_progress = Instant::now();
         let mut failed = false;
+        let mut timed_out = false;
         progress(downloaded, total);
         loop {
-            check_cancel(cancel)?;
-            let n = match response.read(&mut chunk) {
-                Ok(n) => n,
-                Err(e) => {
-                    last_error = Some(LibraryError::new("network", e.to_string()));
+            match recv_with_cancel(&rx, cancel, STALL_TIMEOUT) {
+                Ok(StreamEvent::Chunk(bytes)) => {
+                    let n = bytes.len() as u64;
+                    bytes_this_attempt += n;
+                    downloaded += n;
+                    if downloaded > MAX_DOWNLOAD || total.is_some_and(|t| downloaded > t) {
+                        drop(output_file);
+                        drop(rx);
+                        let _ = remove_if_exists(&part);
+                        return Err(LibraryError::new(
+                            "size",
+                            "Download exceeded its declared size",
+                        ));
+                    }
+                    if let Some(hasher) = &mut stream_hasher {
+                        hasher.update(&bytes);
+                    }
+                    output_file.write_all(&bytes)?;
+                    if last_progress.elapsed().as_millis() >= 200 {
+                        progress(downloaded, total);
+                        last_progress = Instant::now();
+                    }
+                }
+                Ok(StreamEvent::Eof) => break,
+                Ok(StreamEvent::Error(error)) => {
+                    last_error = Some(error);
                     failed = true;
                     break;
                 }
-            };
-            if n == 0 {
-                break;
-            }
-            downloaded += n as u64;
-            if downloaded > MAX_DOWNLOAD || total.is_some_and(|t| downloaded > t) {
-                drop(output_file);
-                let _ = fs::remove_file(&part);
-                return Err(LibraryError::new(
-                    "size",
-                    "Download exceeded its declared size",
-                ));
-            }
-            if let Some(hasher) = &mut stream_hasher {
-                hasher.update(&chunk[..n]);
-            }
-            output_file.write_all(&chunk[..n])?;
-            if last_progress.elapsed().as_millis() >= 200 {
-                progress(downloaded, total);
-                last_progress = Instant::now();
+                Ok(StreamEvent::Header(_)) => {
+                    last_error = Some(LibraryError::new("network", "Unexpected duplicate header"));
+                    failed = true;
+                    break;
+                }
+                Err(error) if error.code == "cancelled" => {
+                    output_file.sync_all()?;
+                    drop(output_file);
+                    drop(rx);
+                    return Err(error);
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    failed = true;
+                    timed_out = true;
+                    break;
+                }
             }
         }
         output_file.sync_all()?;
         drop(output_file);
+        drop(rx);
+        if !timed_out {
+            let _ = reader_handle.join();
+        }
         progress(downloaded, total);
+        if !failed && expected_response_len.is_some_and(|expected| bytes_this_attempt != expected) {
+            last_error = Some(LibraryError::new(
+                "network",
+                "Download ended before delivering the declared response range",
+            ));
+            failed = true;
+        }
+        if !failed && total.is_some_and(|t| downloaded < t) {
+            // The server returned a valid partial sub-range (e.g. bytes 3-5/10);
+            // continue resuming until all declared bytes arrive.
+            if bytes_this_attempt > 0 {
+                consecutive_failures = 0;
+                continue;
+            }
+            last_error = Some(LibraryError::new(
+                "network",
+                "Server returned an empty partial range before completing the file",
+            ));
+            consecutive_failures += 1;
+            continue;
+        }
         if !failed {
             let precomputed = stream_hasher.map(|h| format!("{:x}", h.finalize()));
-            verify(&part, entry, cancel, precomputed.as_deref())?;
+            if let Err(error) = verify(&part, entry, total, cancel, precomputed.as_deref()) {
+                if error.code != "cancelled" {
+                    let _ = remove_if_exists(&part);
+                }
+                return Err(error);
+            }
             fs::rename(&part, &output)?;
             return Ok(output);
         }
+        if bytes_this_attempt > 0 {
+            consecutive_failures = 0;
+        } else {
+            consecutive_failures += 1;
+        }
+    }
+    let current_len = fs::metadata(&part).map_or(0, |m| m.len());
+    if declared_total.is_some_and(|t| current_len != t) {
+        return Err(last_error.unwrap_or_else(|| {
+            LibraryError::new(
+                "network",
+                "Download did not complete before reaching retry limits",
+            )
+        }));
     }
     if let Some(error) = last_error {
         return Err(error);
     }
-    verify(&part, entry, cancel, None)?;
+    if let Err(error) = verify(&part, entry, declared_total, cancel, None) {
+        if error.code != "cancelled" {
+            let _ = remove_if_exists(&part);
+        }
+        return Err(error);
+    }
     fs::rename(&part, &output)?;
     Ok(output)
+}
+
+struct ResponseHeader {
+    status: reqwest::StatusCode,
+    content_range: Option<String>,
+    content_length: Option<u64>,
+}
+
+enum StreamEvent {
+    Header(ResponseHeader),
+    Chunk(Vec<u8>),
+    Eof,
+    Error(LibraryError),
+}
+
+fn spawn_stream_reader(
+    client: reqwest::blocking::Client,
+    url: reqwest::Url,
+    offset: u64,
+) -> (mpsc::Receiver<StreamEvent>, thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::sync_channel::<StreamEvent>(4);
+    let handle = thread::spawn(move || {
+        let mut request = client.get(url).timeout(REQUEST_MAX_TIMEOUT);
+        if offset > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
+        let mut response = match request.send() {
+            Ok(response) => response,
+            Err(error) => {
+                let _ = tx.send(StreamEvent::Error(LibraryError::from(error)));
+                return;
+            }
+        };
+        let header = ResponseHeader {
+            status: response.status(),
+            content_range: response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned),
+            content_length: response.content_length(),
+        };
+        if tx.send(StreamEvent::Header(header)).is_err() {
+            return;
+        }
+        let mut buf = vec![0_u8; 128 * 1024];
+        loop {
+            match response.read(&mut buf) {
+                Ok(0) => {
+                    let _ = tx.send(StreamEvent::Eof);
+                    break;
+                }
+                Ok(n) => {
+                    if tx.send(StreamEvent::Chunk(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(StreamEvent::Error(LibraryError::new(
+                        "network",
+                        error.to_string(),
+                    )));
+                    break;
+                }
+            }
+        }
+    });
+    (rx, handle)
+}
+
+fn recv_with_cancel(
+    rx: &mpsc::Receiver<StreamEvent>,
+    cancel: &AtomicBool,
+    stall_timeout: Duration,
+) -> LibraryResult<StreamEvent> {
+    let started = Instant::now();
+    loop {
+        check_cancel(cancel)?;
+        let remaining = stall_timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(LibraryError::new(
+                "network",
+                "Download stalled waiting for data from the server",
+            ));
+        }
+        let wait = remaining.min(CANCEL_POLL_INTERVAL);
+        match rx.recv_timeout(wait) {
+            Ok(event) => return Ok(event),
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Ok(StreamEvent::Eof),
+        }
+    }
+}
+
+fn remove_if_exists(path: &Path) -> LibraryResult<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+struct ParsedContentRange {
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+}
+
+fn parse_content_range(
+    header: &str,
+    expected_start: u64,
+    expected_total: Option<u64>,
+) -> Option<ParsedContentRange> {
+    let rest = header.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let (start, end) = (start.parse::<u64>().ok()?, end.parse::<u64>().ok()?);
+    if start != expected_start || end < start {
+        return None;
+    }
+    if total == "*" {
+        return Some(ParsedContentRange {
+            start,
+            end,
+            total: None,
+        });
+    }
+    let total_len = total.parse::<u64>().ok()?;
+    if total_len == 0 || total_len > MAX_DOWNLOAD || end >= total_len {
+        return None;
+    }
+    if expected_total.is_some_and(|expected| expected != total_len) {
+        return None;
+    }
+    Some(ParsedContentRange {
+        start,
+        end,
+        total: Some(total_len),
+    })
 }
 
 fn verify(
     path: &Path,
     entry: &RemoteFile,
+    expected_size: Option<u64>,
     cancel: &AtomicBool,
     precomputed_sha256: Option<&str>,
 ) -> LibraryResult<()> {
     let size = fs::metadata(path)?.len();
-    if size == 0 || size > MAX_DOWNLOAD || entry.size_bytes.is_some_and(|n| n != size) {
-        let _ = fs::remove_file(path);
+    if size == 0
+        || size > MAX_DOWNLOAD
+        || entry.size_bytes.is_some_and(|n| n != size)
+        || expected_size.is_some_and(|n| n != size)
+    {
         return Err(LibraryError::new(
             "size",
             "Downloaded size does not match repository metadata",
@@ -251,7 +513,6 @@ fn verify(
         .as_ref()
         .is_some_and(|expected| expected != &actual)
     {
-        fs::remove_file(path)?;
         return Err(LibraryError::new(
             "checksum",
             "Downloaded SHA-256 does not match the repository",
@@ -460,5 +721,152 @@ mod tests {
         );
         t.join().unwrap();
         assert_eq!(fs::read(part).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn corrupted_final_cache_recovers_and_redownloads() {
+        let f = Fixture::new();
+        let identity =
+            serde_json::to_vec(&(repo(), &entry().path, entry().size_bytes, &entry().sha256))
+                .unwrap();
+        let key = format!("{:x}", Sha256::digest(identity));
+        let output = f.0.join(format!("{key}.pth"));
+        fs::write(&output, b"xxxxxx").unwrap();
+        let (url, _, t) = server(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef",
+        ]);
+        let path = download_at(
+            &test_client(),
+            &repo(),
+            &entry(),
+            &f.0,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            url,
+        )
+        .unwrap();
+        t.join().unwrap();
+        assert_eq!(path, output);
+        assert_eq!(fs::read(&path).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn oversized_part_and_416_reset_and_recover() {
+        let f = Fixture::new();
+        let identity =
+            serde_json::to_vec(&(repo(), &entry().path, entry().size_bytes, &entry().sha256))
+                .unwrap();
+        let key = format!("{:x}", Sha256::digest(identity));
+        let part = f.0.join(format!("{key}.part"));
+        fs::write(&part, b"oversized-payload").unwrap();
+        let (url, _, t) = server(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef",
+        ]);
+        let path = download_at(
+            &test_client(),
+            &repo(),
+            &entry(),
+            &f.0,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            url,
+        )
+        .unwrap();
+        t.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"abcdef");
+
+        fs::remove_file(&path).unwrap();
+        fs::write(&part, b"ab").unwrap();
+        let (url2, _, t2) = server(vec![
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabcdef",
+        ]);
+        let path2 = download_at(
+            &test_client(),
+            &repo(),
+            &entry(),
+            &f.0,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            url2,
+        )
+        .unwrap();
+        t2.join().unwrap();
+        assert_eq!(fs::read(&path2).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn partial_content_range_subrange_continues_and_never_publishes_incomplete_file() {
+        let f = Fixture::new();
+        let entry = RemoteFile {
+            path: "subrange.pth".into(),
+            size_bytes: None,
+            sha256: None,
+            revision: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            kind: "checkpoint".into(),
+        };
+        let identity =
+            serde_json::to_vec(&(repo(), &entry.path, entry.size_bytes, &entry.sha256)).unwrap();
+        let key = format!("{:x}", Sha256::digest(identity));
+        let part = f.0.join(format!("{key}.part"));
+        fs::write(&part, b"012").unwrap();
+
+        let (url, _, t) = server(vec![
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/10\r\nContent-Length: 3\r\nConnection: close\r\n\r\n345",
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-9/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\n6789",
+        ]);
+        let path = download_at(
+            &test_client(),
+            &repo(),
+            &entry,
+            &f.0,
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            url,
+        )
+        .unwrap();
+        t.join().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"0123456789");
+    }
+
+    #[test]
+    fn stalled_server_observes_cancellation_promptly() {
+        let f = Fixture::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release = Arc::new(AtomicBool::new(false));
+        let server_release = Arc::clone(&release);
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                while !server_release.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            trigger.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = download_at(
+            &test_client(),
+            &repo(),
+            &entry(),
+            &f.0,
+            &cancel,
+            &mut |_, _| {},
+            reqwest::Url::parse(&format!("http://{addr}/model.pth")).unwrap(),
+        )
+        .unwrap_err();
+        release.store(true, std::sync::atomic::Ordering::Release);
+        let _ = server_thread.join();
+        assert_eq!(err.code, "cancelled");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancellation took too long on stalled connection: {:?}",
+            started.elapsed()
+        );
     }
 }

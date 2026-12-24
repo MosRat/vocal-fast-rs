@@ -36,6 +36,9 @@ pub(super) fn scan_model_directory_impl(root_input: String) -> RuntimeResult<Mod
         max_metadata_bytes: MAX_SCAN_METADATA_BYTES,
         ..ModelLoadConfig::default()
     };
+    let default_library_root =
+        fs::canonicalize(crate::DataPaths::resolve().model_library_dir()).ok();
+    let is_default_library = default_library_root.as_deref() == Some(root.as_path());
     let mut directories = vec![(root.clone(), 0_usize)];
     let mut visited = HashSet::new();
     let mut entries = Vec::new();
@@ -84,7 +87,15 @@ pub(super) fn scan_model_directory_impl(root_input: String) -> RuntimeResult<Mod
             };
             let path = item.path();
             // Import/cache/editor staging is never a published library artifact.
-            if item.file_name().to_string_lossy().starts_with('.') {
+            let file_name = item.file_name();
+            let file_name_lossy = file_name.to_string_lossy();
+            if file_name_lossy.starts_with('.') {
+                continue;
+            }
+            if is_default_library
+                && depth == 0
+                && matches!(file_name_lossy.as_ref(), "bound" | "catalog-cache")
+            {
                 continue;
             }
             let metadata = match item.metadata() {
@@ -211,8 +222,21 @@ pub(super) fn scan_model_directory_impl(root_input: String) -> RuntimeResult<Mod
             .then_with(|| artifact_priority(left.kind).cmp(&artifact_priority(right.kind)))
             .then_with(|| left.path.cmp(&right.path))
     });
-    let mut identities = HashSet::new();
-    entries.retain(|entry| identities.insert(catalog_identity(entry)));
+    let mut vfrm_identities = HashSet::new();
+    for entry in &entries {
+        if entry.kind == ModelArtifactKind::Vfrm {
+            vfrm_identities.insert(catalog_identity(entry));
+        }
+    }
+    let mut seen_paths = HashSet::new();
+    entries.retain(|entry| {
+        if entry.kind == ModelArtifactKind::Manifest
+            && vfrm_identities.contains(&catalog_identity(entry))
+        {
+            return false;
+        }
+        seen_paths.insert(entry.path.clone())
+    });
     Ok(ModelCatalog {
         root: root.display().to_string(),
         entries,

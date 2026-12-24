@@ -117,6 +117,7 @@ pub struct RuntimeEngineStatus {
     pub processed_chunks: u64,
     pub failures: u64,
     pub last_error: Option<String>,
+    pub supports_retrieval: bool,
 }
 
 impl From<EngineStatus> for RuntimeEngineStatus {
@@ -126,6 +127,7 @@ impl From<EngineStatus> for RuntimeEngineStatus {
             processed_chunks: status.processed_chunks,
             failures: status.failures,
             last_error: status.last_error,
+            supports_retrieval: true,
         }
     }
 }
@@ -173,6 +175,8 @@ struct RuntimeInner {
     /// Configuration actually applied to the resident engine. Saved plan/model
     /// selections may be pending and must not become the reload baseline.
     engine_config: Option<RuntimeConfig>,
+    /// Whether the active or worker-leased engine supports nonzero `index_ratio`.
+    engine_supports_retrieval: bool,
     worker_status: Option<EngineStatus>,
     worker_generation: u64,
     worker_active: bool,
@@ -242,6 +246,7 @@ impl RuntimeContext {
             model_is_canonical_rvc: false,
             engine: None,
             engine_config: None,
+            engine_supports_retrieval: true,
             worker_status: None,
             worker_generation: 0,
             worker_active: false,
@@ -402,6 +407,34 @@ impl RuntimeContext {
         expected_revision: u64,
     ) -> RuntimeResult<RuntimeSnapshot> {
         self.request(move |state| state.update_config_inner(config, expected_revision, true))
+    }
+
+    /// Commit a prepared TensorRT pipeline atomically: reloads the idle engine
+    /// in place when `path` is already the loaded model, or loads `path` with
+    /// `config` in the same actor turn otherwise.
+    pub fn apply_or_load_prepared_tensorrt_pipeline(
+        &self,
+        path: impl Into<String>,
+        config: RuntimeConfig,
+        expected_revision: u64,
+    ) -> RuntimeResult<RuntimeSnapshot> {
+        let path = path.into();
+        self.request(move |state| {
+            if state.model.is_some() && state.loaded_model_path.as_deref() == Some(path.as_str()) {
+                state.update_config_inner(config, expected_revision, true)
+            } else {
+                state.check_revision(expected_revision)?;
+                if state.worker_status.is_some() {
+                    return Err(RuntimeError::State {
+                        state: "model_worker_owns_engine".into(),
+                        action: "load_model".into(),
+                    });
+                }
+                config.validate()?;
+                crate::detect_processing_backends().ensure_available(config.backend)?;
+                state.load_model_config(path, config)
+            }
+        })
     }
 
     pub fn load_model(&self, path: impl Into<String>) -> RuntimeResult<RuntimeSnapshot> {
@@ -603,6 +636,16 @@ impl RuntimeInner {
         conversion
             .validate()
             .map_err(|error| RuntimeError::Config(error.to_string()))?;
+        if let Some(engine) = self.engine.as_ref() {
+            engine.validate_config(conversion)?;
+        } else if self.worker_status.is_some()
+            && conversion.index_ratio > 0.0
+            && !self.engine_supports_retrieval
+        {
+            return Err(RuntimeError::Config(
+                "loaded model has no retrieval index; index_ratio must be 0".into(),
+            ));
+        }
         let mut next = self.config.clone();
         next.conversion = conversion;
         if let Some(store) = &self.config_store {
@@ -743,10 +786,16 @@ impl RuntimeInner {
         self.config_revision = self.config_revision.saturating_add(1);
         self.last_config_update = change;
         if replacement.is_some() {
+            self.engine_supports_retrieval = replacement
+                .as_ref()
+                .is_none_or(|engine| engine.supports_retrieval_ratio());
             self.engine = replacement;
             self.lifecycle = LifecycleState::Ready;
             self.last_error = None;
-        } else if change == ConfigUpdateKind::ReloadTensorRtPipeline && self.engine.is_some() {
+        } else if change == ConfigUpdateKind::ReloadTensorRtPipeline
+            && let Some(engine) = self.engine.as_ref()
+        {
+            self.engine_supports_retrieval = engine.supports_retrieval_ratio();
             self.lifecycle = LifecycleState::Ready;
             self.last_error = None;
         } else if pending_plans
@@ -759,6 +808,7 @@ impl RuntimeInner {
             // under the newly selected backend's name.
             self.engine = None;
             self.engine_config = None;
+            self.engine_supports_retrieval = true;
             self.lifecycle = LifecycleState::Created;
         }
         Ok(self.snapshot())
@@ -776,6 +826,8 @@ impl RuntimeInner {
             });
         }
         let mut config = self.config.clone();
+        let previous_artifacts = self.config.tensorrt_artifacts().map(str::to_owned);
+        let mut preserve_artifacts = false;
         if let Some(selection) = selection {
             self.check_revision(selection.expected_revision)?;
             let catalog = crate::detect_processing_backends();
@@ -786,6 +838,8 @@ impl RuntimeInner {
             };
             catalog.ensure_available(config.backend)?;
             config.backend_auto = selection.automatic;
+            preserve_artifacts =
+                selection.preserve_artifacts_path || selection.artifacts_path != previous_artifacts;
             config.tensorrt.artifacts_path = selection.artifacts_path.clone();
             config.tensorrt_artifacts_path = selection.artifacts_path;
             if config.backend == RuntimeBackend::DirectMl {
@@ -793,6 +847,24 @@ impl RuntimeInner {
                 config.directml_device_id = selection.directml_device_id;
             }
             config.validate()?;
+        }
+        // Switching to a different voice model (on any backend, including CPU
+        // or DirectML, and regardless of whether the prior voice used auto-built
+        // or custom TensorRT plans) unconditionally clears the prior voice's
+        // artifacts unless the caller explicitly supplied or confirmed them in
+        // `selection`. Fresh runtimes with no prior model (e.g. FFI/CLI) keep
+        // their prepared `artifacts_path`.
+        if !preserve_artifacts
+            && let Some(prev) = self
+                .loaded_model_path
+                .as_deref()
+                .or(self.config.model_path.as_deref())
+            && resolve_model_path(Path::new(&path))
+                .ok()
+                .is_some_and(|resolved| resolved.display().to_string() != prev)
+        {
+            config.tensorrt.artifacts_path = None;
+            config.tensorrt_artifacts_path = None;
         }
         self.load_model_config(path, config)
     }
@@ -833,12 +905,15 @@ impl RuntimeInner {
         }
         let mut config = self.config.clone();
         config.model_path = None;
+        config.tensorrt.artifacts_path = None;
+        config.tensorrt_artifacts_path = None;
         if let Some(store) = &self.config_store {
             store.save(&config)?;
         }
         self.collect_memory = true;
         self.engine = None;
         self.engine_config = None;
+        self.engine_supports_retrieval = true;
         self.worker_status = None;
         self.worker_active = false;
         self.worker_generation = self.worker_generation.wrapping_add(1);
@@ -916,6 +991,7 @@ impl RuntimeInner {
             self.descriptor = Some(descriptor);
             self.loaded_model_path = None;
             self.model_is_canonical_rvc = false;
+            self.engine_supports_retrieval = engine.supports_retrieval_ratio();
             self.engine = Some(engine);
             self.engine_config = Some(self.config.clone());
             self.worker_status = None;
@@ -1030,6 +1106,7 @@ impl RuntimeInner {
                     return Err(error);
                 }
             };
+            self.engine_supports_retrieval = engine.supports_retrieval_ratio();
             self.engine = Some(engine);
             self.engine_config = Some(self.config.clone());
         }
@@ -1091,7 +1168,7 @@ impl RuntimeInner {
                 "model path does not exist: {path}"
             )));
         }
-        let (manifest, is_canonical_rvc) = if input
+        let (manifest, is_canonical_rvc, has_retrieval) = if input
             .extension()
             .and_then(|value| value.to_str())
             .is_some_and(|value| {
@@ -1106,7 +1183,8 @@ impl RuntimeInner {
             // Validate only the VFRM directory header rather than loading
             // hundreds of MiB of Synth weights and raw FAISS bytes into RAM.
             let is_canonical_rvc = vocal_model::read_rvc_synth_header(&input).is_ok();
-            (inspection.manifest, is_canonical_rvc)
+            let has_retrieval = inspection.components.retrieval.present;
+            (inspection.manifest, is_canonical_rvc, has_retrieval)
         } else {
             let mut loader = ModelLoader::new(Default::default())?;
             let manifest = loader.load_manifest(&input)?;
@@ -1114,10 +1192,35 @@ impl RuntimeInner {
             let package = loader.load_rvc_directory(root, manifest.clone())?;
             let is_canonical_rvc = package.metadata["canonical_schema"].as_str()
                 == Some(vocal_model::RVC_TENSOR_SCHEMA);
-            (manifest, is_canonical_rvc)
+            let has_retrieval = package.tensor("aux.retrieval.faiss").is_some();
+            (manifest, is_canonical_rvc, has_retrieval)
         };
         let descriptor = manifest.descriptor();
         config.model_path = Some(input.display().to_string());
+        let dml_retrieval_disabled = config.backend == RuntimeBackend::DirectMl
+            && config
+                .directml_sources_path
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|value| {
+                    !value
+                        .get("enable_retrieval")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                });
+        if config.conversion.index_ratio > 0.0
+            && config.backend != RuntimeBackend::Passthrough
+            && (!has_retrieval || dml_retrieval_disabled)
+        {
+            tracing::warn!(
+                previous_ratio = config.conversion.index_ratio,
+                model_id = %manifest.id,
+                "resetting index_ratio to 0 because target model has no active retrieval index"
+            );
+            config.conversion.index_ratio = 0.0;
+        }
         let pending_plans =
             config.backend == RuntimeBackend::TensorRtRtx && config.tensorrt_artifacts().is_none();
         self.collect_memory = true;
@@ -1141,6 +1244,9 @@ impl RuntimeInner {
         self.descriptor = Some(descriptor);
         self.loaded_model_path = Some(input.display().to_string());
         self.model_is_canonical_rvc = is_canonical_rvc;
+        self.engine_supports_retrieval = engine
+            .as_ref()
+            .is_none_or(|engine| engine.supports_retrieval_ratio());
         self.engine = engine;
         self.engine_config = self.engine.as_ref().map(|_| self.config.clone());
         self.worker_status = None;
@@ -1210,6 +1316,7 @@ impl RuntimeInner {
         self.metrics = engine.metrics();
         self.worker_status = None;
         self.worker_active = false;
+        self.engine_supports_retrieval = engine.supports_retrieval_ratio();
         self.engine = Some(engine);
         if let Some((code, message)) = failure {
             self.lifecycle = LifecycleState::Failed;
@@ -1267,6 +1374,7 @@ impl RuntimeInner {
                 .map(|status| {
                     let mut status: RuntimeEngineStatus = status.into();
                     status.state = self.lifecycle;
+                    status.supports_retrieval = self.engine_supports_retrieval;
                     status
                 }),
             last_error: self.last_error.clone(),

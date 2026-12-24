@@ -19,6 +19,7 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::Instant,
 };
+use vocal_model::{AcousticKind, ModelArtifactInspection, RvcVersion};
 
 pub const SHARED_REPOSITORY: &str = "MosRat/vfrm-models";
 const HUBERT_FILE: &str = "shared/hubert.vfrm";
@@ -100,6 +101,16 @@ pub struct ModelDependencyRequest {
     pub hubert_source: Option<PathBuf>,
     #[serde(default)]
     pub rmvpe_source: Option<PathBuf>,
+    #[serde(default)]
+    pub metadata_only: bool,
+}
+
+use crate::offline_bundle::AcousticOrigin;
+
+struct ResolvedPlan {
+    voice_version: RvcVersion,
+    hubert: Option<AcousticOrigin>,
+    rmvpe: Option<AcousticOrigin>,
 }
 
 #[derive(Clone)]
@@ -143,13 +154,13 @@ impl DependencyManager {
             .clone()
     }
 
+    /// Passive inspection returns status to the caller without broadcasting a
+    /// global `jobId = 0` event that could race with another window or model.
     pub fn inspect(
         &self,
         request: &ModelDependencyRequest,
     ) -> LibraryResult<ModelDependencyStatus> {
-        let status = inspect_dependencies(request)?;
-        self.publish(status.clone());
-        Ok(status)
+        inspect_dependencies(request)
     }
 
     pub fn start(&self, request: ModelDependencyRequest) -> LibraryResult<ModelDependencyStatus> {
@@ -159,17 +170,13 @@ impl DependencyManager {
                 "A model dependency operation is already running",
             ));
         }
-        let initial = inspect_dependencies(&request)?;
+        let mut inspect_req = request.clone();
+        inspect_req.metadata_only = false;
+        let initial = inspect_dependencies(&inspect_req)?;
         if initial.phase == DependencyPhase::Ready {
-            self.publish(initial.clone());
             return Ok(initial);
         }
-        let has_local_sources = request.hubert_source.is_some() && request.rmvpe_source.is_some();
-        if initial.phase == DependencyPhase::NeedsConsent
-            && !request.allow_download
-            && !has_local_sources
-        {
-            self.publish(initial.clone());
+        if initial.phase == DependencyPhase::NeedsConsent && !request.allow_download {
             return Ok(initial);
         }
         let (status, cancel) = {
@@ -310,6 +317,43 @@ impl DependencyManager {
     }
 }
 
+/// Discover standalone canonical HuBERT and RMVPE files across local `shared/`
+/// folders (near the voice, inside the configured model library, and in the
+/// writable cache root).
+pub fn resolve_local_shared_acoustics(
+    model_path: Option<&Path>,
+    library_directory: Option<&Path>,
+    cache_directory: Option<&Path>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    crate::offline_bundle::resolve_local_shared_acoustics(
+        model_path,
+        library_directory,
+        cache_directory,
+    )
+}
+
+/// Offline-only resolution and local binding for hosts such as OBS/FFI.
+/// Never touches the network; reuses a complete bundle, a cached bound bundle,
+/// or binds from verified local `shared/` weights when present.
+pub fn prepare_offline_bundle(
+    model_path: &Path,
+    library_directory: Option<&Path>,
+    cache_directory: Option<&Path>,
+) -> LibraryResult<PathBuf> {
+    let request = ModelDependencyRequest {
+        model_path: model_path.to_path_buf(),
+        library_directory: library_directory.map(Path::to_path_buf),
+        cache_directory: cache_directory.map(Path::to_path_buf),
+        allow_download: false,
+        hubert_source: None,
+        rmvpe_source: None,
+        metadata_only: false,
+    };
+    let cancel = AtomicBool::new(false);
+    let (resolved, _, _) = execute(&request, &cancel, &mut |_, _, _, _, _, _| Ok(()))?;
+    Ok(resolved)
+}
+
 pub fn inspect_dependencies(
     request: &ModelDependencyRequest,
 ) -> LibraryResult<ModelDependencyStatus> {
@@ -321,18 +365,39 @@ pub fn inspect_dependencies(
             "Selected artifact has no Synth weights",
         ));
     }
-    let root = request
+    let cache_root = request
         .cache_directory
         .clone()
         .unwrap_or_else(default_library_directory);
-    let shared = shared_status(&root);
-    let complete = inspection.components.automatic_tensor_rt;
-    let bound = complete
-        .then(|| model.clone())
-        .or_else(|| bound_model_path(&model, &shared, &root).filter(|path| valid_complete(path)));
+    if inspection.components.automatic_tensor_rt
+        && request.hubert_source.is_none()
+        && request.rmvpe_source.is_none()
+    {
+        return Ok(ModelDependencyStatus {
+            phase: DependencyPhase::Ready,
+            message: "Model dependencies are ready".into(),
+            model_path: Some(model.clone()),
+            resolved_model_path: Some(model.clone()),
+            hubert: embedded_status(&model, &inspection.components.hubert, AcousticKind::Hubert),
+            rmvpe: embedded_status(&model, &inspection.components.rmvpe, AcousticKind::Rmvpe),
+            complete: true,
+            ..Default::default()
+        });
+    }
+    ensure_canonical_synth(&model)?;
+    let plan = resolve_local_plan(&model, &inspection, request, &cache_root)?;
+    let hubert_status = origin_status(AcousticKind::Hubert, plan.hubert.as_ref(), &model);
+    let rmvpe_status = origin_status(AcousticKind::Rmvpe, plan.rmvpe.as_ref(), &model);
+    let bound = match (&plan.hubert, &plan.rmvpe) {
+        (Some(h), Some(r)) => {
+            bound_model_path_for_origins(&model, h, r, &cache_root, request.metadata_only)
+                .filter(|path| valid_complete(path))
+        }
+        _ => None,
+    };
     let phase = if bound.is_some() {
         DependencyPhase::Ready
-    } else if shared.0.present && shared.1.present {
+    } else if plan.hubert.is_some() && plan.rmvpe.is_some() {
         DependencyPhase::Binding
     } else {
         DependencyPhase::NeedsConsent
@@ -340,17 +405,17 @@ pub fn inspect_dependencies(
     let ready = bound.is_some();
     Ok(ModelDependencyStatus {
         phase,
-        message: if bound.is_some() {
+        message: if ready {
             "Model dependencies are ready".into()
-        } else if shared.0.present && shared.1.present {
+        } else if plan.hubert.is_some() && plan.rmvpe.is_some() {
             "Shared acoustic models are available; bind them to this voice".into()
         } else {
             "HuBERT and RMVPE are required for this voice model".into()
         },
         model_path: Some(model),
         resolved_model_path: bound,
-        hubert: shared.0,
-        rmvpe: shared.1,
+        hubert: hubert_status,
+        rmvpe: rmvpe_status,
         complete: ready,
         ..Default::default()
     })
@@ -372,40 +437,43 @@ fn execute(
 ) -> LibraryResult<(PathBuf, AcousticDependencyStatus, AcousticDependencyStatus)> {
     let model = vocal_model::resolve_model_path(&request.model_path)?;
     let inspection = vocal_model::inspect_model_artifact(&model)?;
-    if inspection.components.automatic_tensor_rt {
-        let shared = shared_status(
-            &request
-                .cache_directory
-                .clone()
-                .unwrap_or_else(default_library_directory),
-        );
-        return Ok((model, shared.0, shared.1));
+    if !inspection.components.synth.present {
+        return Err(LibraryError::new(
+            "invalidModel",
+            "Selected artifact has no Synth weights",
+        ));
     }
-    check_cancel(cancel)?;
     let root = request
         .cache_directory
         .clone()
         .unwrap_or_else(default_library_directory);
+    if inspection.components.automatic_tensor_rt
+        && request.hubert_source.is_none()
+        && request.rmvpe_source.is_none()
+    {
+        return Ok((
+            model.clone(),
+            embedded_status(&model, &inspection.components.hubert, AcousticKind::Hubert),
+            embedded_status(&model, &inspection.components.rmvpe, AcousticKind::Rmvpe),
+        ));
+    }
+    ensure_canonical_synth(&model)?;
+    check_cancel(cancel)?;
+    let mut plan = resolve_local_plan(&model, &inspection, request, &root)?;
     let shared_root = root.join("shared");
-    fs::create_dir_all(&shared_root)?;
-    let mut h = request
-        .hubert_source
-        .clone()
-        .map(validate_hubert)
-        .transpose()?
-        .or_else(|| local_shared(&shared_root, "hubert"));
-    let mut r = request
-        .rmvpe_source
-        .clone()
-        .map(validate_rmvpe)
-        .transpose()?
-        .or_else(|| local_shared(&shared_root, "rmvpe"));
-    if h.is_none() || r.is_none() {
+    if plan.hubert.is_none() || plan.rmvpe.is_none() {
+        if !request.allow_download {
+            return Err(LibraryError::new(
+                "consentRequired",
+                "Shared HuBERT and RMVPE weights are missing locally; download was not authorized",
+            ));
+        }
+        fs::create_dir_all(&shared_root)?;
         progress(
             DependencyPhase::Listing,
             "Resolving the public shared model registry".into(),
-            dependency_status("hubert", h.clone(), None),
-            dependency_status("rmvpe", r.clone(), None),
+            origin_status(AcousticKind::Hubert, plan.hubert.as_ref(), &model),
+            origin_status(AcousticKind::Rmvpe, plan.rmvpe.as_ref(), &model),
             0,
             None,
         )?;
@@ -432,37 +500,45 @@ fn execute(
                     )
                 })
         };
-        if h.is_none() {
+        if plan.hubert.is_none() {
             let entry = find(HUBERT_FILE)?;
             let path = download_shared(
                 &entry,
                 &catalog.repository,
                 &shared_root,
+                AcousticKind::Hubert,
+                Some(plan.voice_version),
                 cancel,
                 progress,
-                h.clone(),
-                r.clone(),
+                origin_status(AcousticKind::Hubert, plan.hubert.as_ref(), &model),
+                origin_status(AcousticKind::Rmvpe, plan.rmvpe.as_ref(), &model),
             )?;
-            h = Some(path);
+            plan.hubert = Some(AcousticOrigin::Standalone(path));
         }
-        if r.is_none() {
+        if plan.rmvpe.is_none() {
             let entry = find(RMVPE_FILE)?;
             let path = download_shared(
                 &entry,
                 &catalog.repository,
                 &shared_root,
+                AcousticKind::Rmvpe,
+                None,
                 cancel,
                 progress,
-                h.clone(),
-                r.clone(),
+                origin_status(AcousticKind::Hubert, plan.hubert.as_ref(), &model),
+                origin_status(AcousticKind::Rmvpe, plan.rmvpe.as_ref(), &model),
             )?;
-            r = Some(path);
+            plan.rmvpe = Some(AcousticOrigin::Standalone(path));
         }
     }
-    let h = h.ok_or_else(|| LibraryError::new("acoustic", "HuBERT source is unavailable"))?;
-    let r = r.ok_or_else(|| LibraryError::new("acoustic", "RMVPE source is unavailable"))?;
-    let hs = dependency_status("hubert", Some(h.clone()), None);
-    let rs = dependency_status("rmvpe", Some(r.clone()), None);
+    let h_origin = plan
+        .hubert
+        .ok_or_else(|| LibraryError::new("acoustic", "HuBERT source is unavailable"))?;
+    let r_origin = plan
+        .rmvpe
+        .ok_or_else(|| LibraryError::new("acoustic", "RMVPE source is unavailable"))?;
+    let hs = origin_status(AcousticKind::Hubert, Some(&h_origin), &model);
+    let rs = origin_status(AcousticKind::Rmvpe, Some(&r_origin), &model);
     progress(
         DependencyPhase::Binding,
         "Binding shared acoustic models to the voice".into(),
@@ -472,18 +548,29 @@ fn execute(
         None,
     )?;
     check_cancel(cancel)?;
-    fs::create_dir_all(root.join("bound"))?;
-    let output = bound_model_path(&model, &(hs.clone(), rs.clone()), &root)
+    let bound_dir = root.join("bound");
+    fs::create_dir_all(&bound_dir)?;
+    let output = bound_model_path_for_origins(&model, &h_origin, &r_origin, &root, false)
         .ok_or_else(|| LibraryError::new("cache", "Could not create a stable bound model path"))?;
     if !valid_complete(&output) {
+        let acoustic_cache = root.join(".acoustic-cache");
+        let h_file = materialize_origin(
+            &h_origin,
+            AcousticKind::Hubert,
+            Some(plan.voice_version),
+            &acoustic_cache,
+        )?;
+        let r_file = materialize_origin(&r_origin, AcousticKind::Rmvpe, None, &acoustic_cache)?;
+        check_cancel(cancel)?;
         static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let temp = output.with_extension(format!(
-            "tmp-{}-{}.vfrm",
+        let temp = bound_dir.join(format!(
+            ".bound-tmp-{}-{}.vfrm",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let write_result = (|| -> LibraryResult<()> {
-            vocal_model::bundle_rvc_cache(&model, &h, &r, &temp)?;
+            vocal_model::bundle_rvc_cache(&model, &h_file, &r_file, &temp)?;
+            check_cancel(cancel)?;
             fs::rename(&temp, &output)?;
             Ok(())
         })();
@@ -495,18 +582,159 @@ fn execute(
     Ok((output, hs, rs))
 }
 
+fn ensure_canonical_synth(model: &Path) -> LibraryResult<()> {
+    let is_vfrm = model
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vfr") || ext.eq_ignore_ascii_case("vfrm"));
+    if !is_vfrm || vocal_model::read_rvc_synth_header(model).is_err() {
+        return Err(LibraryError::new(
+            "needsConversion",
+            "Convert this manifest or raw checkpoint to a canonical VFRM in Models before binding shared acoustic weights",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_local_plan(
+    model: &Path,
+    inspection: &ModelArtifactInspection,
+    request: &ModelDependencyRequest,
+    cache_root: &Path,
+) -> LibraryResult<ResolvedPlan> {
+    let voice_version = inspection.manifest.rvc_version()?;
+    let shared_dirs = candidate_shared_dirs(
+        Some(model),
+        request.library_directory.as_deref(),
+        cache_root,
+    );
+    let hubert = resolve_single_component(
+        AcousticKind::Hubert,
+        request.hubert_source.as_deref(),
+        model,
+        inspection.components.hubert.present,
+        Some(voice_version),
+        &shared_dirs,
+    )?;
+    let rmvpe = resolve_single_component(
+        AcousticKind::Rmvpe,
+        request.rmvpe_source.as_deref(),
+        model,
+        inspection.components.rmvpe.present,
+        None,
+        &shared_dirs,
+    )?;
+    Ok(ResolvedPlan {
+        voice_version,
+        hubert,
+        rmvpe,
+    })
+}
+
+fn resolve_single_component(
+    kind: AcousticKind,
+    explicit: Option<&Path>,
+    model: &Path,
+    embedded_in_voice: bool,
+    hubert_version: Option<RvcVersion>,
+    shared_dirs: &[PathBuf],
+) -> LibraryResult<Option<AcousticOrigin>> {
+    if let Some(path) = explicit {
+        return Ok(Some(validate_explicit_source(path, kind, hubert_version)?));
+    }
+    if embedded_in_voice {
+        return Ok(Some(AcousticOrigin::EmbeddedInBundle(model.to_path_buf())));
+    }
+    if let Some(found) = find_in_shared_dirs(shared_dirs, kind, hubert_version) {
+        return Ok(Some(AcousticOrigin::Standalone(found)));
+    }
+    Ok(None)
+}
+
+fn validate_explicit_source(
+    path: &Path,
+    kind: AcousticKind,
+    hubert_version: Option<RvcVersion>,
+) -> LibraryResult<AcousticOrigin> {
+    let resolved = vocal_model::resolve_model_path(path)?;
+    if validate_standalone_acoustic(&resolved, kind, hubert_version).is_ok() {
+        return Ok(AcousticOrigin::Standalone(resolved));
+    }
+    let inspection = vocal_model::inspect_model_artifact(&resolved)?;
+    let has_component = match kind {
+        AcousticKind::Hubert => inspection.components.hubert.present,
+        AcousticKind::Rmvpe => inspection.components.rmvpe.present,
+    };
+    if has_component && inspection.components.synth.present {
+        if kind == AcousticKind::Hubert && hubert_version == Some(RvcVersion::V1) {
+            // Confirm embedded HuBERT supports v1 when the bundle itself is v2.
+            let bundle_version = inspection.manifest.rvc_version()?;
+            if bundle_version != RvcVersion::V1 {
+                let probe_cache = std::env::temp_dir().join("vocal-fast-acoustic-probe");
+                if let Ok(extracted) =
+                    vocal_model::materialize_acoustic_component(&resolved, kind, &probe_cache)
+                {
+                    let version_ok = validate_standalone_acoustic(&extracted, kind, hubert_version);
+                    let _ = fs::remove_file(&extracted);
+                    version_ok?;
+                }
+            }
+        }
+        return Ok(AcousticOrigin::EmbeddedInBundle(resolved));
+    }
+    // Re-run standalone validation to return a specific version/kind error.
+    validate_standalone_acoustic(&resolved, kind, hubert_version)?;
+    Ok(AcousticOrigin::Standalone(resolved))
+}
+
+fn candidate_shared_dirs(
+    model: Option<&Path>,
+    library_directory: Option<&Path>,
+    cache_root: &Path,
+) -> Vec<PathBuf> {
+    crate::offline_bundle::candidate_shared_dirs(model, library_directory, cache_root)
+}
+
+fn find_in_shared_dirs(
+    dirs: &[PathBuf],
+    kind: AcousticKind,
+    hubert_version: Option<RvcVersion>,
+) -> Option<PathBuf> {
+    crate::offline_bundle::find_in_shared_dirs(dirs, kind, hubert_version)
+}
+
+fn materialize_origin(
+    origin: &AcousticOrigin,
+    kind: AcousticKind,
+    hubert_version: Option<RvcVersion>,
+    cache_root: &Path,
+) -> LibraryResult<PathBuf> {
+    match origin {
+        AcousticOrigin::Standalone(path) => {
+            validate_standalone_acoustic(path, kind, hubert_version)?;
+            Ok(path.clone())
+        }
+        AcousticOrigin::EmbeddedInBundle(bundle) => {
+            let extracted = vocal_model::materialize_acoustic_component(bundle, kind, cache_root)?;
+            validate_standalone_acoustic(&extracted, kind, hubert_version)?;
+            Ok(extracted)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn download_shared(
     entry: &RemoteFile,
     repository: &RemoteRepository,
     shared_root: &Path,
+    kind: AcousticKind,
+    hubert_version: Option<RvcVersion>,
     cancel: &AtomicBool,
     progress: Progress<'_>,
-    h: Option<PathBuf>,
-    r: Option<PathBuf>,
+    h_status: AcousticDependencyStatus,
+    r_status: AcousticDependencyStatus,
 ) -> LibraryResult<PathBuf> {
     let cache = shared_root.join(".downloads");
-    let h_status = dependency_status("hubert", h, None);
-    let r_status = dependency_status("rmvpe", r, None);
     let downloaded = download(
         &client()?,
         repository,
@@ -524,22 +752,14 @@ fn download_shared(
             );
         },
     )?;
-    let kind = if entry.path == HUBERT_FILE {
-        "hubert"
-    } else {
-        "rmvpe"
-    };
-    let output = shared_root.join(format!("{kind}.vfrm"));
-    let existing_valid = if kind == "hubert" {
-        validate_hubert(output.clone()).is_ok()
-    } else {
-        validate_rmvpe(output.clone()).is_ok()
-    };
+    let kind_name = kind.as_str();
+    let output = shared_root.join(format!("{kind_name}.vfrm"));
+    let existing_valid = validate_standalone_acoustic(&output, kind, hubert_version).is_ok();
     if !existing_valid {
         static NEXT_SHARED_TEMP: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
-        let temp = output.with_extension(format!(
-            "tmp-{}-{}.vfrm",
+        let temp = shared_root.join(format!(
+            ".{kind_name}.tmp-{}-{}.vfrm",
             std::process::id(),
             NEXT_SHARED_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
@@ -550,6 +770,13 @@ fn download_shared(
                 fs::copy(&downloaded, &temp)?;
                 fs::OpenOptions::new().write(true).open(&temp)?.sync_all()?;
             }
+            // Validate acoustic schema, kind, and RVC version BEFORE publishing
+            // over `shared/{kind}.vfrm` so a bad artifact never poisons the cache.
+            if let Err(error) = validate_standalone_acoustic(&temp, kind, hubert_version) {
+                let _ = fs::remove_file(&downloaded);
+                return Err(error);
+            }
+            check_cancel(cancel)?;
             fs::rename(&temp, &output)?;
             Ok(())
         })();
@@ -558,36 +785,74 @@ fn download_shared(
         }
         publish_result?;
     }
-    if kind == "hubert" {
-        validate_hubert(output.clone())?;
-    } else {
-        validate_rmvpe(output.clone())?;
-    }
+    validate_standalone_acoustic(&output, kind, hubert_version)?;
     Ok(output)
 }
 
+#[cfg(test)]
 fn shared_status(root: &Path) -> (AcousticDependencyStatus, AcousticDependencyStatus) {
     let dir = root.join("shared");
+    let dirs = if dir.is_dir() { vec![dir] } else { Vec::new() };
     (
-        dependency_status("hubert", local_shared(&dir, "hubert"), Some(HUBERT_SIZE)),
-        dependency_status("rmvpe", local_shared(&dir, "rmvpe"), Some(RMVPE_SIZE)),
+        dependency_status(
+            "hubert",
+            find_in_shared_dirs(&dirs, AcousticKind::Hubert, None),
+            Some(HUBERT_SIZE),
+            None,
+        ),
+        dependency_status(
+            "rmvpe",
+            find_in_shared_dirs(&dirs, AcousticKind::Rmvpe, None),
+            Some(RMVPE_SIZE),
+            None,
+        ),
     )
 }
 
-fn local_shared(root: &Path, kind: &str) -> Option<PathBuf> {
-    let path = root.join(format!("{kind}.vfrm"));
-    let valid = if kind == "hubert" {
-        validate_hubert(path.clone()).is_ok()
-    } else {
-        validate_rmvpe(path.clone()).is_ok()
-    };
-    valid.then_some(path)
+fn origin_status(
+    kind: AcousticKind,
+    origin: Option<&AcousticOrigin>,
+    voice: &Path,
+) -> AcousticDependencyStatus {
+    let expected = Some(match kind {
+        AcousticKind::Hubert => HUBERT_SIZE,
+        AcousticKind::Rmvpe => RMVPE_SIZE,
+    });
+    match origin {
+        Some(origin) => dependency_status(
+            kind.as_str(),
+            Some(origin.path().to_path_buf()),
+            expected,
+            Some(origin.source_label(voice)),
+        ),
+        None => dependency_status(kind.as_str(), None, expected, None),
+    }
+}
+
+fn embedded_status(
+    model: &Path,
+    component: &vocal_model::ModelComponent,
+    kind: AcousticKind,
+) -> AcousticDependencyStatus {
+    let expected = Some(match kind {
+        AcousticKind::Hubert => HUBERT_SIZE,
+        AcousticKind::Rmvpe => RMVPE_SIZE,
+    });
+    AcousticDependencyStatus {
+        kind: kind.as_str().into(),
+        present: component.present,
+        path: Some(model.to_path_buf()),
+        size_bytes: component.size_bytes,
+        expected_size_bytes: expected,
+        source: Some("embedded".into()),
+    }
 }
 
 fn dependency_status(
     kind: &str,
     path: Option<PathBuf>,
     expected: Option<u64>,
+    source_override: Option<String>,
 ) -> AcousticDependencyStatus {
     let size = path
         .as_ref()
@@ -599,49 +864,66 @@ fn dependency_status(
         path,
         size_bytes: size,
         expected_size_bytes: expected,
-        source: Some(SHARED_REPOSITORY.into()),
+        source: source_override.or_else(|| Some(SHARED_REPOSITORY.into())),
     }
 }
 
-fn validate_hubert(path: PathBuf) -> LibraryResult<PathBuf> {
-    let inspection = vocal_model::inspect_model_artifact(&path)?;
-    if !inspection.components.hubert.present {
-        return Err(LibraryError::new(
-            "acoustic",
-            "Selected file is not a HuBERT VFRM",
-        ));
-    }
-    Ok(path)
+fn validate_standalone_acoustic(
+    path: &Path,
+    kind: AcousticKind,
+    hubert_version: Option<RvcVersion>,
+) -> LibraryResult<()> {
+    crate::offline_bundle::validate_standalone_acoustic_file(path, kind, hubert_version)
+        .map_err(|message| LibraryError::new("acoustic", message))
 }
 
-fn validate_rmvpe(path: PathBuf) -> LibraryResult<PathBuf> {
-    let inspection = vocal_model::inspect_model_artifact(&path)?;
-    if !inspection.components.rmvpe.present {
-        return Err(LibraryError::new(
-            "acoustic",
-            "Selected file is not an RMVPE VFRM",
-        ));
-    }
-    Ok(path)
-}
-
-fn bound_model_path(
+fn bound_model_path_for_origins(
     model: &Path,
-    shared: &(AcousticDependencyStatus, AcousticDependencyStatus),
+    hubert: &AcousticOrigin,
+    rmvpe: &AcousticOrigin,
     root: &Path,
+    metadata_only: bool,
 ) -> Option<PathBuf> {
     let bound = root.join("bound");
     if !bound.is_dir() {
         return None;
     }
-    let h = shared.0.path.as_ref()?;
-    let r = shared.1.path.as_ref()?;
     let mut hash = Sha256::new();
-    hash.update(file_hash_cached(model, &bound).ok()?);
-    hash.update(file_hash_cached(h, &bound).ok()?);
-    hash.update(file_hash_cached(r, &bound).ok()?);
+    hash.update(file_hash_cached(model, &bound, metadata_only).ok()?);
+    hash_origin(
+        &mut hash,
+        AcousticKind::Hubert,
+        hubert,
+        &bound,
+        metadata_only,
+    )?;
+    hash_origin(&mut hash, AcousticKind::Rmvpe, rmvpe, &bound, metadata_only)?;
     let digest = hash.finalize();
     Some(bound.join(format!("{:x}.vfrm", digest)))
+}
+
+fn hash_origin(
+    hash: &mut Sha256,
+    kind: AcousticKind,
+    origin: &AcousticOrigin,
+    bound: &Path,
+    metadata_only: bool,
+) -> Option<()> {
+    crate::offline_bundle::hash_acoustic_origin(hash, kind, origin, |path| {
+        file_hash_cached(path, bound, metadata_only)
+    })
+    .ok()
+}
+
+#[cfg(test)]
+fn bound_model_path(
+    model: &Path,
+    shared: &(AcousticDependencyStatus, AcousticDependencyStatus),
+    root: &Path,
+) -> Option<PathBuf> {
+    let h = AcousticOrigin::Standalone(shared.0.path.clone()?);
+    let r = AcousticOrigin::Standalone(shared.1.path.clone()?);
+    bound_model_path_for_origins(model, &h, &r, root, false)
 }
 
 fn valid_complete(path: &Path) -> bool {
@@ -703,7 +985,7 @@ fn store_digest(path: &Path, key: [u8; 32], digest: [u8; 32]) {
     }
 }
 
-fn file_hash_cached(path: &Path, bound: &Path) -> LibraryResult<[u8; 32]> {
+fn file_hash_cached(path: &Path, bound: &Path, metadata_only: bool) -> LibraryResult<[u8; 32]> {
     let canonical = fs::canonicalize(path)?;
     let key = hash_key(&canonical, &fs::metadata(&canonical)?);
     let sidecar = bound.join(format!(
@@ -714,6 +996,12 @@ fn file_hash_cached(path: &Path, bound: &Path) -> LibraryResult<[u8; 32]> {
         && let Some(digest) = read_digest(&sidecar, key)
     {
         return Ok(digest);
+    }
+    if metadata_only {
+        return Err(LibraryError::new(
+            "cache",
+            "Cached digest unavailable in metadata-only mode",
+        ));
     }
     let mut input = File::open(&canonical)?;
     let mut hash = Sha256::new();
@@ -741,6 +1029,116 @@ fn file_hash_cached(path: &Path, bound: &Path) -> LibraryResult<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vocal_model::{
+        ACOUSTIC_TENSOR_SCHEMA, ModelPackage, RVC_TENSOR_SCHEMA, RvcModelManifest, RvcSynthConfig,
+        Tensor, TensorDType, write_cache,
+    };
+
+    fn tiny_synth_package(id: &str) -> ModelPackage {
+        let synth = RvcSynthConfig {
+            feature_width: 768,
+            uses_f0: true,
+            sample_rate: 32_000,
+            hidden_channels: 2,
+            latent_channels: 2,
+            filter_channels: 2,
+            attention_heads: 1,
+            encoder_layers: 1,
+            encoder_kernel: 1,
+            relative_window: 1,
+            relative_heads: 1,
+            norm_epsilon: 1e-5,
+            speakers: 1,
+            speaker_channels: 1,
+            decoder_channels: 2,
+            resblock_type: 2,
+            resblock_kernels: vec![1],
+            resblock_dilations: vec![vec![1, 1]],
+            upsample_rates: vec![2],
+            upsample_kernels: vec![2],
+            flow_blocks: 1,
+            flow_layers: 1,
+            flow_kernel: 1,
+            flow_dilations: vec![1],
+        };
+        let shapes = synth.tensor_shapes().unwrap();
+        let tensors = shapes
+            .into_iter()
+            .map(|(name, shape)| {
+                let count = shape.iter().product::<u64>() as usize;
+                Tensor {
+                    name,
+                    dtype: TensorDType::F32,
+                    shape,
+                    data: vec![0u8; count * 4],
+                }
+            })
+            .collect();
+        ModelPackage {
+            manifest: RvcModelManifest {
+                id: id.into(),
+                display_name: id.into(),
+                architecture: "rvc-v2".into(),
+                version: "v2".into(),
+                sample_rate: 32_000,
+                model_file: "model.pth".into(),
+                index_file: None,
+                source: "test".into(),
+                notes: None,
+            },
+            metadata: serde_json::json!({
+                "canonical_schema": RVC_TENSOR_SCHEMA,
+                "rvc_config": synth,
+            }),
+            tensors,
+        }
+    }
+
+    fn tiny_acoustic_package(kind: AcousticKind, seed: u8) -> ModelPackage {
+        let kind_str = kind.as_str();
+        let name = format!("{kind_str}.weight");
+        ModelPackage {
+            manifest: RvcModelManifest {
+                id: format!("shared-{kind_str}"),
+                display_name: kind_str.into(),
+                architecture: format!("rvc-{kind_str}"),
+                version: "v2".into(),
+                sample_rate: 16_000,
+                model_file: format!("{kind_str}.vfrm"),
+                index_file: None,
+                source: "test".into(),
+                notes: None,
+            },
+            metadata: serde_json::json!({
+                "canonical_schema": ACOUSTIC_TENSOR_SCHEMA,
+                "kind": kind_str,
+                "graph_schema": "test",
+                "node_count": 1,
+                "inputs": [{"name": "waveform", "shape": [1, 160], "dtype": 1}],
+                "outputs": [{"name": "out", "shape": [1, 2], "dtype": 1}],
+                "tensor_map": [{"canonical": name, "source": "weight"}],
+            }),
+            tensors: vec![Tensor {
+                name,
+                dtype: TensorDType::F32,
+                shape: vec![2],
+                data: vec![seed; 8],
+            }],
+        }
+    }
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn missing_shared_cache_requires_both_verified_artifacts() {
@@ -760,12 +1158,163 @@ mod tests {
     }
 
     #[test]
+    fn custom_library_shared_acoustics_resolve_and_bind_offline() {
+        let root = temp_dir("vocal-custom-lib-deps");
+        let library = root.join("archive");
+        let cache = root.join("cache");
+        let voices = library.join("distribution-large").join("voices");
+        let shared = library.join("shared");
+        fs::create_dir_all(&voices).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+
+        let voice = voices.join("starrail.vfrm");
+        write_cache(&voice, &tiny_synth_package("starrail")).unwrap();
+        write_cache(
+            shared.join("hubert.vfrm"),
+            &tiny_acoustic_package(AcousticKind::Hubert, 1),
+        )
+        .unwrap();
+        write_cache(
+            shared.join("rmvpe.vfrm"),
+            &tiny_acoustic_package(AcousticKind::Rmvpe, 2),
+        )
+        .unwrap();
+
+        let request = ModelDependencyRequest {
+            model_path: voice.clone(),
+            library_directory: Some(library.clone()),
+            cache_directory: Some(cache.clone()),
+            allow_download: false,
+            hubert_source: None,
+            rmvpe_source: None,
+            metadata_only: false,
+        };
+        let inspected = inspect_dependencies(&request).unwrap();
+        assert_eq!(inspected.phase, DependencyPhase::Binding);
+        assert!(inspected.hubert.present);
+        assert!(inspected.rmvpe.present);
+
+        let bound = prepare_offline_bundle(&voice, Some(&library), Some(&cache)).unwrap();
+        assert!(valid_complete(&bound));
+        assert!(bound.starts_with(cache.join("bound")));
+
+        let after = inspect_dependencies(&request).unwrap();
+        assert_eq!(after.phase, DependencyPhase::Ready);
+        assert_eq!(after.resolved_model_path.as_deref(), Some(bound.as_path()));
+
+        // Replacing HuBERT with a distinct explicit file must produce a distinct
+        // bound cache entry instead of reusing the prior binding.
+        let alt_hubert = root.join("alt-hubert.vfrm");
+        write_cache(&alt_hubert, &tiny_acoustic_package(AcousticKind::Hubert, 9)).unwrap();
+        let override_req = ModelDependencyRequest {
+            hubert_source: Some(alt_hubert),
+            ..request.clone()
+        };
+        let override_inspected = inspect_dependencies(&override_req).unwrap();
+        assert_eq!(override_inspected.phase, DependencyPhase::Binding);
+        assert_ne!(
+            override_inspected.resolved_model_path.as_deref(),
+            Some(bound.as_path())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_complete_bundle_source_and_allow_download_false_guard() {
+        let root = temp_dir("vocal-explicit-bundle-deps");
+        let cache = root.join("cache");
+        let voice = root.join("voice.vfrm");
+        let h_path = root.join("h.vfrm");
+        let r_path = root.join("r.vfrm");
+        let complete_bundle = root.join("complete.vfrm");
+
+        write_cache(&voice, &tiny_synth_package("voice")).unwrap();
+        write_cache(&h_path, &tiny_acoustic_package(AcousticKind::Hubert, 3)).unwrap();
+        write_cache(&r_path, &tiny_acoustic_package(AcousticKind::Rmvpe, 4)).unwrap();
+        vocal_model::bundle_rvc_cache(&voice, &h_path, &r_path, &complete_bundle).unwrap();
+
+        // Missing acoustics with allow_download = false must fail in execute
+        // without making any network requests.
+        let missing_req = ModelDependencyRequest {
+            model_path: voice.clone(),
+            library_directory: None,
+            cache_directory: Some(cache.clone()),
+            allow_download: false,
+            hubert_source: None,
+            rmvpe_source: None,
+            metadata_only: false,
+        };
+        let err = execute(
+            &missing_req,
+            &AtomicBool::new(false),
+            &mut |_, _, _, _, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "consentRequired");
+
+        // Providing a complete voice bundle as an explicit HuBERT/RMVPE source
+        // extracts the embedded components and binds cleanly offline.
+        let bundle_src_req = ModelDependencyRequest {
+            hubert_source: Some(complete_bundle.clone()),
+            rmvpe_source: Some(complete_bundle.clone()),
+            ..missing_req
+        };
+        let inspected = inspect_dependencies(&bundle_src_req).unwrap();
+        assert_eq!(inspected.phase, DependencyPhase::Binding);
+        let (bound, _, _) = execute(
+            &bundle_src_req,
+            &AtomicBool::new(false),
+            &mut |_, _, _, _, _, _| Ok(()),
+        )
+        .unwrap();
+        assert!(valid_complete(&bound));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_canonical_manifest_is_rejected_before_dependency_consent() {
+        let root = temp_dir("vocal-manifest-deps");
+        let manifest = root.join("manifest.json");
+        fs::write(root.join("model.pth"), [0u8; 8]).unwrap();
+        fs::write(
+            &manifest,
+            serde_json::to_vec(&serde_json::json!({
+                "id": "raw",
+                "display_name": "Raw",
+                "architecture": "rvc-v2",
+                "version": "v2",
+                "sample_rate": 40000,
+                "model_file": "model.pth",
+                "index_file": null,
+                "source": "test",
+                "notes": null
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let req = ModelDependencyRequest {
+            model_path: manifest,
+            library_directory: Some(root.clone()),
+            cache_directory: Some(root.join("cache")),
+            allow_download: false,
+            hubert_source: None,
+            rmvpe_source: None,
+            metadata_only: false,
+        };
+        let err = inspect_dependencies(&req).unwrap_err();
+        assert_eq!(err.code, "needsConversion");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn dependency_hash_survives_reopen_and_rejects_corruption_and_replacement() {
         let dir = std::env::temp_dir().join(format!("vocal-digest-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("voice");
         fs::write(&path, b"abc").unwrap();
-        let first = file_hash_cached(&path, &dir).unwrap();
+        let first = file_hash_cached(&path, &dir, false).unwrap();
         let sidecar = fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -778,11 +1327,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_digest(&sidecar, key), Some(first));
+        assert_eq!(file_hash_cached(&path, &dir, true).unwrap(), first);
         fs::write(&sidecar, [0; 96]).unwrap();
         assert_eq!(read_digest(&sidecar, key), None);
-        assert_eq!(file_hash_cached(&path, &dir).unwrap(), first);
+        assert!(file_hash_cached(&path, &dir, true).is_err());
+        assert_eq!(file_hash_cached(&path, &dir, false).unwrap(), first);
         fs::write(&path, b"changed").unwrap();
-        assert_ne!(file_hash_cached(&path, &dir).unwrap(), first);
+        assert_ne!(file_hash_cached(&path, &dir, false).unwrap(), first);
         assert_eq!(read_digest(&sidecar, key), None);
         fs::remove_file(path).unwrap();
         fs::remove_file(sidecar).unwrap();

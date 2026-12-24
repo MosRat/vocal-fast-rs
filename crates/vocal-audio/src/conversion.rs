@@ -45,6 +45,227 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     a.max(1)
 }
 
+struct PolyphaseSincTable {
+    kernel: Vec<f32>,
+    taps: usize,
+    phases: usize,
+    exact_phases: bool,
+    step_num: u64,
+    step_whole: usize,
+    step_frac: u64,
+    step_den: u64,
+}
+
+fn validate_sample_rate(rate: u32) -> Result<(), AudioError> {
+    if !(8_000..=384_000).contains(&rate) {
+        return Err(AudioError::InvalidConfig(
+            "resampling supports 8–384 kHz sample rates".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn build_polyphase_sinc_table(
+    input_rate: u32,
+    output_rate: u32,
+) -> Result<PolyphaseSincTable, AudioError> {
+    let taps = TAPS * input_rate.div_ceil(output_rate).max(1) as usize;
+    let g = gcd_u64(u64::from(input_rate), u64::from(output_rate));
+    let step_num = u64::from(input_rate) / g;
+    let step_den = u64::from(output_rate) / g;
+    let step_whole = (step_num / step_den) as usize;
+    let step_frac = step_num % step_den;
+    let exact_phases = step_den <= PHASES as u64;
+    let phases = if exact_phases {
+        step_den as usize
+    } else {
+        PHASES
+    };
+
+    let mut kernel = Vec::new();
+    if input_rate != output_rate {
+        kernel = allocate_samples(phases * taps)?;
+        let cutoff = (f64::from(output_rate) / f64::from(input_rate)).min(1.0) * 0.94;
+        let half_taps = (taps / 2) as f64;
+        let center_offset = (taps / 2 - 1) as f64;
+        for phase in 0..phases {
+            let fraction = phase as f64 / phases as f64;
+            let row = &mut kernel[phase * taps..(phase + 1) * taps];
+            let mut sum = 0.0;
+            for (tap, value) in row.iter_mut().enumerate() {
+                let x = tap as f64 - center_offset - fraction;
+                let sinc = if x.abs() < 1e-12 {
+                    cutoff
+                } else {
+                    (PI * cutoff * x).sin() / (PI * x)
+                };
+                let window = 0.42
+                    + 0.5 * (PI * x / half_taps).cos()
+                    + 0.08 * (2.0 * PI * x / half_taps).cos();
+                *value = (sinc * window) as f32;
+                sum += f64::from(*value);
+            }
+            let inv_sum = (1.0 / sum) as f32;
+            for value in row {
+                *value *= inv_sum;
+            }
+        }
+    }
+    Ok(PolyphaseSincTable {
+        kernel,
+        taps,
+        phases,
+        exact_phases,
+        step_num,
+        step_whole,
+        step_frac,
+        step_den,
+    })
+}
+
+fn reflect_index(index: isize, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let period = (2 * (len - 1)) as isize;
+    let mut r = index.rem_euclid(period);
+    if r >= len as isize {
+        r = period - r;
+    }
+    r as usize
+}
+
+/// Stateless, zero-phase-shift polyphase Blackman-windowed sinc block resampler
+/// for overlapping decoder revisions (e.g. RVC 32/40/48 kHz tails resampled to
+/// host 44.1/48 kHz before SOLA crossfading).
+///
+/// Unlike [`StreamingFormatConverter`], this does not carry causal filter state
+/// across calls, uses symmetric reflection at block edges, and matches exact
+/// rounded output length with zero group-delay offset. Equal-rate conversion
+/// bypasses the FIR kernel and copies directly.
+pub struct BlockSincResampler {
+    input_rate: u32,
+    output_rate: u32,
+    table: PolyphaseSincTable,
+    padded: Vec<f32>,
+}
+
+impl BlockSincResampler {
+    pub fn new(input_rate: u32, output_rate: u32) -> Result<Self, AudioError> {
+        validate_sample_rate(input_rate)?;
+        validate_sample_rate(output_rate)?;
+        let table = build_polyphase_sinc_table(input_rate, output_rate)?;
+        Ok(Self {
+            input_rate,
+            output_rate,
+            table,
+            padded: Vec::new(),
+        })
+    }
+
+    pub fn input_rate(&self) -> u32 {
+        self.input_rate
+    }
+
+    pub fn output_rate(&self) -> u32 {
+        self.output_rate
+    }
+
+    pub fn resampled_len(input_len: usize, input_rate: u32, output_rate: u32) -> usize {
+        if input_len == 0 || input_rate == 0 {
+            return 0;
+        }
+        if input_rate == output_rate {
+            return input_len;
+        }
+        ((u128::from(input_len as u64) * u128::from(output_rate) + u128::from(input_rate / 2))
+            / u128::from(input_rate)) as usize
+    }
+
+    /// Resample mono `input` into `output`, reusing internal reflection scratch
+    /// and caller storage so steady-state streaming performs zero allocations.
+    pub fn process_into(&mut self, input: &[f32], output: &mut Vec<f32>) {
+        output.clear();
+        if input.is_empty() || self.table.kernel.is_empty() {
+            output.extend_from_slice(input);
+            return;
+        }
+        let output_len = Self::resampled_len(input.len(), self.input_rate, self.output_rate);
+        if output_len == 0 {
+            return;
+        }
+        let taps = self.table.taps;
+        let left_pad = taps / 2 - 1;
+        let max_pos_num = (output_len - 1) as u128 * u128::from(self.table.step_num);
+        let max_whole = (max_pos_num / u128::from(self.table.step_den)) as usize
+            + usize::from(!self.table.exact_phases);
+        let min_padded_len = max_whole + taps;
+        let right_pad = min_padded_len.saturating_sub(left_pad + input.len());
+
+        self.padded.clear();
+        self.padded.reserve(left_pad + input.len() + right_pad);
+        for p in 0..left_pad {
+            let idx = reflect_index(p as isize - left_pad as isize, input.len());
+            self.padded.push(input[idx]);
+        }
+        self.padded.extend_from_slice(input);
+        for q in 0..right_pad {
+            let idx = reflect_index(input.len() as isize + q as isize, input.len());
+            self.padded.push(input[idx]);
+        }
+
+        output.reserve(output_len);
+        let padded = self.padded.as_slice();
+        let kernel = self.table.kernel.as_slice();
+        let mut whole = 0usize;
+        let mut frac_rem = 0u64;
+        for _ in 0..output_len {
+            let (m_eval, phase) = if self.table.exact_phases {
+                (whole, frac_rem as usize)
+            } else {
+                let rounded = (frac_rem * self.table.phases as u64 + self.table.step_den / 2)
+                    / self.table.step_den;
+                if rounded >= self.table.phases as u64 {
+                    (whole + 1, 0)
+                } else {
+                    (whole, rounded as usize)
+                }
+            };
+            let slice = &padded[m_eval..m_eval + taps];
+            let weights = &kernel[phase * taps..(phase + 1) * taps];
+            let mut s0 = 0.0_f32;
+            let mut s1 = 0.0_f32;
+            let mut s2 = 0.0_f32;
+            let mut s3 = 0.0_f32;
+            for (&[x0, x1, x2, x3], &[w0, w1, w2, w3]) in slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(weights.as_chunks::<4>().0)
+            {
+                s0 += x0 * w0;
+                s1 += x1 * w1;
+                s2 += x2 * w2;
+                s3 += x3 * w3;
+            }
+            output.push((s0 + s1) + (s2 + s3));
+
+            whole += self.table.step_whole;
+            frac_rem += self.table.step_frac;
+            if frac_rem >= self.table.step_den {
+                frac_rem -= self.table.step_den;
+                whole += 1;
+            }
+        }
+    }
+
+    pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.process_into(input, &mut out);
+        out
+    }
+}
+
 impl StreamingFormatConverter {
     pub fn new(
         input: AudioFormat,
@@ -74,66 +295,24 @@ impl StreamingFormatConverter {
         } else {
             1
         };
-        let taps = TAPS * input.sample_rate.div_ceil(output.sample_rate).max(1) as usize;
-        let mut history = allocate_samples((max_input_frames + taps) * history_channels)?;
-        history.truncate(taps * history_channels);
+        let table = build_polyphase_sinc_table(input.sample_rate, output.sample_rate)?;
+        let mut history = allocate_samples((max_input_frames + table.taps) * history_channels)?;
+        history.truncate(table.taps * history_channels);
 
-        let g = gcd_u64(u64::from(input.sample_rate), u64::from(output.sample_rate));
-        let step_num = u64::from(input.sample_rate) / g;
-        let step_den = u64::from(output.sample_rate) / g;
-        let step_whole = (step_num / step_den) as usize;
-        let step_frac = step_num % step_den;
-        let exact_phases = step_den <= PHASES as u64;
-        let phases = if exact_phases {
-            step_den as usize
-        } else {
-            PHASES
-        };
-
-        let mut kernel = Vec::new();
-        if input.sample_rate != output.sample_rate {
-            kernel = allocate_samples(phases * taps)?;
-            let cutoff =
-                (f64::from(output.sample_rate) / f64::from(input.sample_rate)).min(1.0) * 0.94;
-            let half_taps = (taps / 2) as f64;
-            let center_offset = (taps / 2 - 1) as f64;
-            for phase in 0..phases {
-                let fraction = phase as f64 / phases as f64;
-                let row = &mut kernel[phase * taps..(phase + 1) * taps];
-                let mut sum = 0.0;
-                for (tap, value) in row.iter_mut().enumerate() {
-                    let x = tap as f64 - center_offset - fraction;
-                    let sinc = if x.abs() < 1e-12 {
-                        cutoff
-                    } else {
-                        (PI * cutoff * x).sin() / (PI * x)
-                    };
-                    let window = 0.42
-                        + 0.5 * (PI * x / half_taps).cos()
-                        + 0.08 * (2.0 * PI * x / half_taps).cos();
-                    *value = (sinc * window) as f32;
-                    sum += f64::from(*value);
-                }
-                let inv_sum = (1.0 / sum) as f32;
-                for value in row {
-                    *value *= inv_sum;
-                }
-            }
-        }
         Ok(Self {
             input,
             output,
             max_input_frames,
             history_channels,
             history,
-            kernel,
-            taps,
-            phases,
-            exact_phases,
-            step_whole,
-            step_frac,
-            step_den,
-            frame_cursor: taps,
+            kernel: table.kernel,
+            taps: table.taps,
+            phases: table.phases,
+            exact_phases: table.exact_phases,
+            step_whole: table.step_whole,
+            step_frac: table.step_frac,
+            step_den: table.step_den,
+            frame_cursor: table.taps,
             frac_rem: 0,
         })
     }
@@ -984,5 +1163,106 @@ mod tests {
             Err(AudioError::Timeout)
         ));
         assert_eq!(worker.stats().input.queued_blocks, 1);
+    }
+
+    #[test]
+    fn block_sinc_resampler_preserves_dc_exact_lengths_and_equal_rate_bypass() {
+        for (in_rate, out_rate) in [
+            (40_000, 48_000),
+            (40_000, 44_100),
+            (32_000, 48_000),
+            (32_000, 44_100),
+            (48_000, 44_100),
+            (48_000, 48_000),
+            (40_000, 44_101), // exercises non-exact quantized phase fallback
+        ] {
+            let mut resampler = BlockSincResampler::new(in_rate, out_rate).unwrap();
+            let input = vec![0.75_f32; 4_000];
+            let out = resampler.process(&input);
+            let expected = BlockSincResampler::resampled_len(input.len(), in_rate, out_rate);
+            assert_eq!(out.len(), expected, "{in_rate}->{out_rate}");
+            let max_err = out
+                .iter()
+                .map(|&s| (s - 0.75).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err < 1e-5,
+                "{in_rate}->{out_rate} DC error too high: {max_err}"
+            );
+            if in_rate == out_rate {
+                assert_eq!(out, input);
+            }
+        }
+        // Tiny/edge lengths (including 1 sample, empty, and 0-output decimation) match `resampled_len`.
+        let mut r = BlockSincResampler::new(40_000, 48_000).unwrap();
+        assert!(r.process(&[]).is_empty());
+        let single = r.process(&[0.5]);
+        assert_eq!(single.len(), 1);
+        assert!((single[0] - 0.5).abs() < 1e-5);
+        let mut dec = BlockSincResampler::new(48_000, 16_000).unwrap();
+        assert_eq!(BlockSincResampler::resampled_len(1, 48_000, 16_000), 0);
+        assert!(dec.process(&[0.5]).is_empty());
+        // Downsampling anti-aliasing: 12 kHz at 48 kHz must be rejected when downsampling to 16 kHz.
+        let high_tone: Vec<f32> = (0..4_800)
+            .map(|i| (2.0 * PI * 12_000.0 * i as f64 / 48_000.0).sin() as f32)
+            .collect();
+        let decimated = dec.process(&high_tone);
+        assert_eq!(decimated.len(), 1_600);
+        let rms = (decimated[100..1_500].iter().map(|s| s * s).sum::<f32>() / 1_400.0).sqrt();
+        assert!(
+            rms < 0.001,
+            "aliased 12 kHz energy on 48->16 kHz decimation: {rms}"
+        );
+    }
+
+    #[test]
+    fn block_sinc_resampler_has_zero_group_delay_and_suppresses_upsampling_images() {
+        // Impulse alignment: impulse at 200 @ 40 kHz (5.0 ms) must peak at 240 @ 48 kHz (5.0 ms).
+        let mut impulse = vec![0.0_f32; 1_000];
+        impulse[200] = 1.0;
+        let mut resampler = BlockSincResampler::new(40_000, 48_000).unwrap();
+        let response = resampler.process(&impulse);
+        let peak_idx = response
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0;
+        assert_eq!(
+            peak_idx, 240,
+            "centered sinc resampler must introduce zero group delay"
+        );
+
+        // Spectral imaging test: 10 kHz tone at 40 kHz upsampled to 48 kHz.
+        // Linear interpolation leaves a strong ~18 kHz mirror image (48 - (40 - 10) = 18 kHz);
+        // 64-tap Blackman-windowed sinc must attenuate it by > 60 dB while keeping 10 kHz unity.
+        let in_samples: Vec<f32> = (0..4_000)
+            .map(|i| (2.0 * PI * 10_000.0 * i as f64 / 40_000.0).sin() as f32)
+            .collect();
+        let upsampled = resampler.process(&in_samples);
+        assert_eq!(upsampled.len(), 4_800);
+        // Measure interior [200..4600] away from edge reflection.
+        let measure_tone_amp = |signal: &[f32], freq_hz: f64, sr: f64| -> f64 {
+            let mut re = 0.0_f64;
+            let mut im = 0.0_f64;
+            let n = signal.len() as f64;
+            for (idx, &s) in signal.iter().enumerate() {
+                let phase = 2.0 * PI * freq_hz * idx as f64 / sr;
+                re += f64::from(s) * phase.cos();
+                im += f64::from(s) * phase.sin();
+            }
+            2.0 * (re * re + im * im).sqrt() / n
+        };
+        let interior = &upsampled[200..4_600];
+        let fundamental = measure_tone_amp(interior, 10_000.0, 48_000.0);
+        let image_18k = measure_tone_amp(interior, 18_000.0, 48_000.0);
+        assert!(
+            (fundamental - 1.0).abs() < 0.01,
+            "10 kHz passband fundamental should stay near unity: {fundamental}"
+        );
+        assert!(
+            image_18k < 0.001,
+            "18 kHz upsampling image should be suppressed > 60 dB: {image_18k}"
+        );
     }
 }

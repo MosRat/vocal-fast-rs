@@ -13,7 +13,11 @@ pub use config::{
     recommended_cpu_threads,
 };
 pub use error::TypesError;
-pub use pitch_matching::{PitchMatcher, estimate_pitch_offset, pitch_calibration_frames};
+pub use pitch_matching::{
+    PITCH_CALIBRATION_FRAME_SAMPLES, PITCH_CALIBRATION_MAX_ZCR, PITCH_CALIBRATION_MIN_RMS,
+    PitchMatcher, compute_pitch_calibration_mask_into, estimate_pitch_offset,
+    estimate_pitch_offset_masked, pitch_calibration_frame_eligible, pitch_calibration_frames,
+};
 pub use state::{LifecycleState, ProcessingStatus};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

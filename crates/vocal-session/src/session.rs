@@ -483,6 +483,7 @@ impl ProcessingSession {
                     if ready.take().unwrap().send(Ok(())).is_err() {
                         return;
                     }
+                    let mut seen_recalibration = worker_controls.pitch_recalibration_generation();
                     while !worker_stop.load(Ordering::Acquire) {
                         let conversion = worker_controls.get();
                         let step = adapter.process_batch_into(
@@ -491,9 +492,14 @@ impl ProcessingSession {
                             |format, input, discontinuity, output| {
                                 let step_started = Instant::now();
                                 let engine = lease.engine_mut();
+                                let recal_gen = worker_controls.pitch_recalibration_generation();
                                 if let Err(error) = (|| {
                                     if discontinuity {
                                         engine.reset_stream()?;
+                                        seen_recalibration = recal_gen;
+                                    } else if recal_gen != seen_recalibration {
+                                        engine.recalibrate_pitch()?;
+                                        seen_recalibration = recal_gen;
                                     }
                                     engine.process_samples_into(
                                         format, input, sequence, conversion, output,

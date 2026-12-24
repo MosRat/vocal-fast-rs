@@ -15,6 +15,7 @@ struct ControlsInner {
     /// of atomic stores and never take a lock.
     seq: AtomicU64,
     revision: AtomicU64,
+    recalibrate_pitch_generation: AtomicU64,
     writer_lock: Mutex<()>,
     pitch_semitones: AtomicU32,
     auto_pitch_enabled: AtomicBool,
@@ -61,6 +62,7 @@ impl SessionControls {
             inner: Arc::new(ControlsInner {
                 seq: AtomicU64::new(0),
                 revision: AtomicU64::new(0),
+                recalibrate_pitch_generation: AtomicU64::new(0),
                 writer_lock: Mutex::new(()),
                 pitch_semitones: AtomicU32::new(config.pitch_semitones.to_bits()),
                 auto_pitch_enabled: AtomicBool::new(config.auto_pitch.enabled),
@@ -174,6 +176,21 @@ impl SessionControls {
     pub fn revision(&self) -> u64 {
         self.inner.revision.load(Ordering::Acquire)
     }
+
+    /// Lock-free request for the worker to unlock automatic pitch matching
+    /// before the next inference batch without resetting acoustic or SOLA state.
+    pub fn request_pitch_recalibration(&self) -> u64 {
+        self.inner
+            .recalibrate_pitch_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    pub fn pitch_recalibration_generation(&self) -> u64 {
+        self.inner
+            .recalibrate_pitch_generation
+            .load(Ordering::Acquire)
+    }
 }
 
 #[cfg(test)]
@@ -217,5 +234,8 @@ mod tests {
 
         controls.set_bypass(true);
         assert!(controls.is_bypassed());
+        assert_eq!(controls.pitch_recalibration_generation(), 0);
+        assert_eq!(controls.request_pitch_recalibration(), 1);
+        assert_eq!(controls.pitch_recalibration_generation(), 1);
     }
 }

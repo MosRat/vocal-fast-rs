@@ -21,22 +21,34 @@ enum FaultMode {
 struct MockEngine {
     batch_frames: usize,
     resets: Arc<AtomicUsize>,
+    recalibrations: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
     fault: FaultMode,
 }
 
 impl MockEngine {
     fn new(batch_frames: usize, fault: FaultMode) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let (engine, resets, _recal, calls) = Self::new_with_recal(batch_frames, fault);
+        (engine, resets, calls)
+    }
+
+    fn new_with_recal(
+        batch_frames: usize,
+        fault: FaultMode,
+    ) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let resets = Arc::new(AtomicUsize::new(0));
+        let recalibrations = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
         (
             Self {
                 batch_frames,
                 resets: Arc::clone(&resets),
+                recalibrations: Arc::clone(&recalibrations),
                 calls: Arc::clone(&calls),
                 fault,
             },
             resets,
+            recalibrations,
             calls,
         )
     }
@@ -49,6 +61,11 @@ impl InferenceEngine for MockEngine {
 
     fn reset_stream(&mut self) -> Result<(), EngineError> {
         self.resets.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn recalibrate_pitch(&mut self) -> Result<(), EngineError> {
+        self.recalibrations.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -266,6 +283,54 @@ fn live_controls_update_and_bypass_resume_without_restarting_session() {
         thread::sleep(Duration::from_millis(3));
     }
     assert!(resumed, "expected session to recover cleanly after bypass");
+
+    session.stop();
+}
+
+#[test]
+fn live_pitch_recalibration_runs_at_batch_boundary_without_resetting_stream() {
+    let host_format = AudioFormat::MONO_48K;
+    let (engine, resets, recalibrations, _) = MockEngine::new_with_recal(960, FaultMode::None);
+    let controls = SessionControls::default();
+    let spec = SessionSpec::host_callback(host_format, host_format, host_format);
+    let (mut session, mut port) = ProcessingSession::start_with_host_port_for_engine(
+        Box::new(engine),
+        spec,
+        controls.clone(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    let mut buf = vec![0.4_f32; 480];
+    for _ in 0..20 {
+        buf.fill(0.4);
+        port.process_interleaved(&mut buf).unwrap();
+        thread::sleep(Duration::from_millis(2));
+    }
+    let resets_before = resets.load(Ordering::Acquire);
+    assert_eq!(recalibrations.load(Ordering::Acquire), 0);
+
+    controls.request_pitch_recalibration();
+    let mut saw_recalibration = false;
+    for _ in 0..80 {
+        buf.fill(0.4);
+        port.process_interleaved(&mut buf).unwrap();
+        if recalibrations.load(Ordering::Acquire) == 1 {
+            saw_recalibration = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
+    assert!(
+        saw_recalibration,
+        "expected worker to invoke recalibrate_pitch"
+    );
+    assert_eq!(
+        resets.load(Ordering::Acquire),
+        resets_before,
+        "pitch recalibration must not invoke full reset_stream"
+    );
 
     session.stop();
 }

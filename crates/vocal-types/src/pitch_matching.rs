@@ -75,10 +75,10 @@ pub fn compute_pitch_calibration_mask_into(
     }
 }
 
-/// Applio's median of the linearly interpolated F0 contour. The workspace is
+/// Median of eligible voiced F0 observations. The workspace is
 /// retained by its owner; selection is linear time and does not sort all F0.
 pub fn estimate_pitch_offset(raw: &[f32], target_hz: f32, scratch: &mut Vec<f32>) -> Option<f32> {
-    estimate_pitch_offset_inner(raw, None, target_hz, scratch)
+    estimate_pitch_offset_inner(raw, None, target_hz, 2, scratch)
 }
 
 /// Variant of [`estimate_pitch_offset`] that ignores frames where `eligible[i] <= 0.0`
@@ -89,13 +89,14 @@ pub fn estimate_pitch_offset_masked(
     target_hz: f32,
     scratch: &mut Vec<f32>,
 ) -> Option<f32> {
-    estimate_pitch_offset_inner(raw, Some(eligible), target_hz, scratch)
+    estimate_pitch_offset_inner(raw, Some(eligible), target_hz, 2, scratch)
 }
 
 fn estimate_pitch_offset_inner(
     raw: &[f32],
     eligible: Option<&[f32]>,
     target_hz: f32,
+    minimum: usize,
     scratch: &mut Vec<f32>,
 ) -> Option<f32> {
     if !target_hz.is_finite() || target_hz <= 0.0 {
@@ -106,22 +107,19 @@ fn estimate_pitch_offset_inner(
         let mask_ok = eligible.is_none_or(|m| m.get(i).copied().unwrap_or(0.0) > 0.0);
         mask_ok && x.is_finite() && x > 0.0
     };
-    let first = (0..raw.len()).find(|&i| valid(i))?;
-    let second = (first + 1..raw.len()).find(|&i| valid(i))?;
     scratch.clear();
-    scratch.resize(raw.len(), raw[first]);
-    let mut left = first;
-    for right in (second..raw.len()).filter(|&i| valid(i)) {
-        let step = (raw[right] - raw[left]) / (right - left) as f32;
-        for (i, value) in scratch[left..right].iter_mut().enumerate() {
-            *value = raw[left] + step * i as f32;
+    for i in 0..raw.len() {
+        if valid(i) {
+            scratch.push(raw[i]);
         }
-        left = right;
     }
-    scratch[left..].fill(raw[left]);
+    let voiced = scratch.len();
+    if voiced < minimum.max(2) {
+        return None;
+    }
     let mid = scratch.len() / 2;
     let (lower, value, _) = scratch.select_nth_unstable_by(mid, f32::total_cmp);
-    let median = if raw.len().is_multiple_of(2) {
+    let median = if voiced.is_multiple_of(2) {
         (*value
             + lower
                 .iter()
@@ -191,25 +189,18 @@ impl PitchMatcher {
             return manual;
         }
         if !streaming || self.offset.is_none() {
-            if !streaming {
-                self.offset = None;
-            }
-            let voiced = (0..raw.len())
-                .filter(|&i| {
-                    let x = raw[i];
-                    let mask_ok = eligible.is_none_or(|m| m.get(i).copied().unwrap_or(0.0) > 0.0);
-                    mask_ok && x.is_finite() && x > 0.0
-                })
-                .count();
             let minimum = if streaming {
                 pitch_calibration_frames(raw.len())
             } else {
                 2
             };
-            if voiced >= minimum {
-                self.offset =
-                    estimate_pitch_offset_inner(raw, eligible, config.target_hz, &mut self.scratch);
-            }
+            self.offset = estimate_pitch_offset_inner(
+                raw,
+                eligible,
+                config.target_hz,
+                minimum,
+                &mut self.scratch,
+            );
         }
         manual + self.offset.unwrap_or(0.0)
     }
@@ -219,7 +210,26 @@ impl PitchMatcher {
 mod tests {
     use super::*;
     #[test]
-    fn interpolation_and_median_match_reference_and_do_not_change_raw() {
+    fn masked_prefix_cannot_outvote_fifty_fresh_frames() {
+        let mut matcher = PitchMatcher::default();
+        let mut raw = [220.; 281];
+        raw[231] = 110.;
+        let mut mask = [1.; 281];
+        mask[..231].fill(0.);
+        matcher.resolve_masked(
+            &raw,
+            &mask,
+            AutoPitchConfig {
+                enabled: true,
+                target_hz: 220.,
+            },
+            0.,
+            true,
+        );
+        assert_eq!(matcher.offset(), Some(0.));
+    }
+    #[test]
+    fn voiced_median_matches_reference_and_does_not_change_raw() {
         let mut scratch = vec![];
         let raw = [0., 100., 0., 0., 200., 0.];
         assert_eq!(estimate_pitch_offset(&raw, 300., &mut scratch), Some(12.));

@@ -148,6 +148,9 @@ pub struct VfCoreApi {
 
 pub type VfCoreGetApiFn = unsafe extern "C" fn(abi_major: u32, out_api: *mut VfCoreApi) -> VfStatus;
 
-/// Optional ABI 1.2 symbol for lock-free JSON live conversion control updates.
+/// Optional ABI 1.2 symbol for control-thread JSON live conversion updates.
 pub type VfSessionSetControlsJsonFn =
     unsafe extern "C" fn(session: *mut VfSession, controls_json_utf8: *const c_char) -> VfStatus;
+
+/// Optional ABI 1.2 symbol to unlock automatic pitch matching for recalibration.
+pub type VfSessionRecalibratePitchFn = unsafe extern "C" fn(session: *mut VfSession) -> VfStatus;

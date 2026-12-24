@@ -618,6 +618,28 @@ unsafe fn build_properties(data: *mut c_void) -> *mut c_void {
             1200.0,
             1.0,
         );
+        let recalibrate_prop = obs_properties_add_button2(
+            props,
+            c"recalibrate_pitch".as_ptr(),
+            module_text(c"VocalFast.RecalibratePitch", c"Recalibrate Pitch"),
+            Some(on_recalibrate_pitch_clicked),
+            callback_token_ptr,
+        );
+        obs_property_set_long_description(
+            recalibrate_prop,
+            module_text(
+                c"VocalFast.RecalibratePitchTip",
+                c"Clears the locked automatic pitch match so the next ~0.5 s of normal speech recalibrates without interrupting audio.",
+            ),
+        );
+        let recalibrate_supported = if let Some(view) = lookup_live_view(callback_token_ptr) {
+            view.core.session_recalibrate_pitch.is_some()
+        } else {
+            acquire_core().map_or(true, |loaded| loaded.session_recalibrate_pitch.is_some())
+        };
+        if !recalibrate_supported {
+            obs_property_set_visible(recalibrate_prop, false);
+        }
         obs_properties_add_float_slider(
             props,
             c"index_ratio".as_ptr(),
@@ -723,6 +745,32 @@ unsafe extern "C" fn on_refresh_status_clicked(
     .unwrap_or(false)
 }
 
+unsafe extern "C" fn on_recalibrate_pitch_clicked(
+    props: *mut c_void,
+    _property: *mut c_void,
+    data: *mut c_void,
+) -> bool {
+    std::panic::catch_unwind(|| unsafe {
+        if let Some(view) = lookup_live_view(data)
+            && let Some(recalibrate) = view.core.session_recalibrate_pitch
+        {
+            let guard = view.session.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session_addr) = *guard {
+                let rc = recalibrate(session_addr as *mut VfSession);
+                if rc != VfStatus::Ok {
+                    obs_log(
+                        LOG_WARNING,
+                        &format!("pitch recalibration request rejected (status={rc:?})"),
+                    );
+                }
+            }
+        }
+        update_status_banner_property(props, data);
+        true
+    })
+    .unwrap_or(false)
+}
+
 unsafe extern "C" fn on_property_modified(
     priv_data: *mut c_void,
     props: *mut c_void,
@@ -741,6 +789,15 @@ unsafe extern "C" fn on_property_modified(
             let target_prop = obs_properties_get(props, c"auto_pitch_target_hz".as_ptr());
             if !target_prop.is_null() {
                 obs_property_set_visible(target_prop, auto_pitch);
+            }
+            let recal_prop = obs_properties_get(props, c"recalibrate_pitch".as_ptr());
+            if !recal_prop.is_null() {
+                let recal_supported = if let Some(view) = lookup_live_view(priv_data) {
+                    view.core.session_recalibrate_pitch.is_some()
+                } else {
+                    acquire_core().map_or(true, |loaded| loaded.session_recalibrate_pitch.is_some())
+                };
+                obs_property_set_visible(recal_prop, auto_pitch && recal_supported);
             }
             let pitch_prop = obs_properties_get(props, c"pitch_semitones".as_ptr());
             if !pitch_prop.is_null() {

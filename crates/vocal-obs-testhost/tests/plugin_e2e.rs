@@ -196,13 +196,14 @@ fn obs_plugin_loads_external_core_and_streams_planar_audio_end_to_end() {
         let filter = (info.create.unwrap())(settings, dummy_source);
         assert!(!filter.is_null());
 
-        // Inspect OBS properties UI creation (including refresh button, compute margin, and silence gate).
+        // Inspect OBS properties UI creation (including refresh button, compute margin, silence gate, and recalibrate button).
         let props = (info.get_properties.unwrap())(filter);
-        assert!(properties_count(props) >= 15);
+        assert!(properties_count(props) >= 16);
         let gate_label = CStr::from_ptr(prop_desc(props, c"response_threshold_db".as_ptr()))
             .to_str()
             .unwrap();
         assert!(gate_label.contains("Silence Gate"));
+        assert!(trigger_button(props, c"recalibrate_pitch".as_ptr()));
         settings_set_double(settings, c"response_threshold_db".as_ptr(), -40.0);
         (info.update.unwrap())(filter, settings);
         settings_set_double(settings, c"response_threshold_db".as_ptr(), -60.0);
@@ -325,6 +326,10 @@ fn obs_plugin_loads_external_core_and_streams_planar_audio_end_to_end() {
         let props_outliving = (info.get_properties.unwrap())(filter2);
         (info.destroy.unwrap())(filter2);
         assert!(trigger_button(props_outliving, c"refresh_status".as_ptr()));
+        assert!(trigger_button(
+            props_outliving,
+            c"recalibrate_pitch".as_ptr()
+        ));
         assert!(trigger_modified(
             props_outliving,
             c"auto_pitch_enabled".as_ptr(),

@@ -487,17 +487,30 @@ impl ProcessingSession {
                     while !worker_stop.load(Ordering::Acquire) {
                         let recal_gen = worker_controls.pitch_recalibration_generation();
                         if recal_gen != seen_recalibration {
-                            // Exclude all already-queued capture blocks plus one
-                            // block for any partially assembled host callback
-                            // packet and enough blocks to flush any input
-                            // resampler FIR history before unlocking pitch.
-                            let pre_request_blocks = worker
-                                .input
-                                .queued_blocks()
-                                .saturating_add(1)
-                                .saturating_add(adapter.input_resampler_flush_blocks());
-                            adapter.mark_input_boundary_blocks(pre_request_blocks);
+                            // Exclude every capture block already claimed by the
+                            // producer (committed ring blocks, partial staged
+                            // assembler blocks, and any in-flight multi-block
+                            // capture callback) plus any input resampler FIR
+                            // flush blocks before unlocking pitch matching.
+                            let claimed = worker.input.claimed_sequence();
+                            let boundary_sequence = if claimed == 0 {
+                                0
+                            } else {
+                                claimed
+                                    .saturating_add(adapter.input_resampler_flush_blocks() as u64)
+                            };
+                            adapter.mark_input_boundary_sequence(boundary_sequence);
                             seen_recalibration = recal_gen;
+                        }
+                        if adapter.input_boundary_drained() {
+                            adapter.clear_input_boundary();
+                            if let Err(error) = lease.engine_mut().recalibrate_pitch() {
+                                worker_telemetry.failures.fetch_add(1, Ordering::Relaxed);
+                                failure = Some((error.code().into(), error.to_string()));
+                                report_message = Some(error.to_string());
+                                worker_stop.store(true, Ordering::Release);
+                                break;
+                            }
                         }
                         let conversion = worker_controls.get();
                         let step = adapter.process_batch_into(

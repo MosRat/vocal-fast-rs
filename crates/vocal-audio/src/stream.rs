@@ -291,11 +291,26 @@ impl BlockAssembler {
         producer: &mut AudioProducer,
         timestamp: AudioTimestamp,
     ) -> Result<usize, AudioError> {
+        self.push_at_with_hook(input, producer, timestamp, |_| {})
+    }
+
+    pub(crate) fn push_at_with_hook(
+        &mut self,
+        input: &[f32],
+        producer: &mut AudioProducer,
+        timestamp: AudioTimestamp,
+        mut on_block: impl FnMut(usize),
+    ) -> Result<usize, AudioError> {
         if !input
             .len()
             .is_multiple_of(self.config.format.channels as usize)
         {
             return Err(AudioError::PartialFrame);
+        }
+        let total_samples = self.filled.saturating_add(input.len());
+        if total_samples > 0 {
+            let total_blocks = total_samples.div_ceil(self.staging.len()) as u64;
+            producer.claim_sequence_horizon(total_blocks);
         }
         let mut offset = 0;
         let mut pushed = 0;
@@ -308,7 +323,10 @@ impl BlockAssembler {
             if self.filled == 0 && input.len() - offset >= self.staging.len() {
                 let end = offset + self.staging.len();
                 match producer.try_push_at(&input[offset..end], block_timestamp) {
-                    Ok(_) => pushed += 1,
+                    Ok(_) => {
+                        pushed += 1;
+                        on_block(pushed);
+                    }
                     Err(AudioError::QueueFull) => {
                         self.dropped_blocks = self.dropped_blocks.saturating_add(1);
                         overflow = true;
@@ -328,7 +346,10 @@ impl BlockAssembler {
             offset += take;
             if self.filled == self.staging.len() {
                 match producer.try_push_at(&self.staging, self.staging_timestamp) {
-                    Ok(_) => pushed += 1,
+                    Ok(_) => {
+                        pushed += 1;
+                        on_block(pushed);
+                    }
                     Err(AudioError::QueueFull) => {
                         self.dropped_blocks = self.dropped_blocks.saturating_add(1);
                         overflow = true;

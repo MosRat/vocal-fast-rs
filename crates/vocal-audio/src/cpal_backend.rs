@@ -244,6 +244,13 @@ fn build_duplex_formats_inner(
         input_default.sample_format(),
         move |data: &[f32], info, callback_frames, offset_frames| {
             if offset_frames == 0 {
+                let total_samples = assembler.buffered_samples().saturating_add(
+                    callback_frames.saturating_mul(usize::from(config.format.channels)),
+                );
+                if total_samples > 0 {
+                    let total_blocks = total_samples.div_ceil(config.block_samples()) as u64;
+                    input_producer.claim_sequence_horizon(total_blocks);
+                }
                 record_callback_tick(
                     input_latency.as_deref(),
                     &mut input_last_callback,

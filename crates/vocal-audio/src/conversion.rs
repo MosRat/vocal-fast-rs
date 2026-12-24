@@ -505,8 +505,9 @@ pub struct DuplexWorkerAdapter {
     discontinuity: bool,
     epoch: u64,
     last_sequence: Option<u64>,
+    last_observed_sequence: Option<u64>,
     input_boundary_armed: bool,
-    stale_input_blocks: usize,
+    stale_until_sequence: u64,
     stale_batch_samples: usize,
 }
 
@@ -603,8 +604,9 @@ impl DuplexWorkerAdapter {
             discontinuity: false,
             epoch: 0,
             last_sequence: None,
+            last_observed_sequence: None,
             input_boundary_armed: false,
-            stale_input_blocks: 0,
+            stale_until_sequence: 0,
             stale_batch_samples: 0,
         })
     }
@@ -618,24 +620,41 @@ impl DuplexWorkerAdapter {
     }
 
     /// Arm a drain barrier covering everything currently buffered in
-    /// `input_batch` plus the next `queued_capture_blocks` capture blocks
-    /// popped from `worker.input`. Once [`Self::input_boundary_drained`]
-    /// returns true, all pre-boundary capture samples have been delivered.
-    pub fn mark_input_boundary_blocks(&mut self, queued_capture_blocks: usize) {
+    /// `input_batch` plus every capture block with `sequence < boundary_sequence`
+    /// (typically `worker.input.claimed_sequence()` plus any input resampler
+    /// flush blocks). Once [`Self::input_boundary_drained`] returns true, all
+    /// pre-boundary capture samples have been delivered.
+    pub fn mark_input_boundary_sequence(&mut self, boundary_sequence: u64) {
         self.input_boundary_armed = true;
-        self.stale_input_blocks = queued_capture_blocks;
+        self.stale_until_sequence = boundary_sequence;
         self.stale_batch_samples = self.input_batch.len();
     }
 
-    /// True once every pre-boundary capture block and buffered batch sample
-    /// marked by [`Self::mark_input_boundary_blocks`] has been processed.
+    fn note_observed_sequence(&mut self, sequence: u64) {
+        self.last_observed_sequence = Some(
+            self.last_observed_sequence
+                .map_or(sequence, |prev| prev.max(sequence)),
+        );
+    }
+
+    fn input_blocks_drained(&self) -> bool {
+        if self.stale_until_sequence == 0 {
+            return true;
+        }
+        self.last_observed_sequence
+            .is_some_and(|seq| seq.saturating_add(1) >= self.stale_until_sequence)
+    }
+
+    /// True once every pre-boundary capture block (`sequence < stale_until_sequence`)
+    /// and buffered batch sample marked by [`Self::mark_input_boundary_sequence`]
+    /// has been processed.
     pub fn input_boundary_drained(&self) -> bool {
-        self.input_boundary_armed && self.stale_input_blocks == 0 && self.stale_batch_samples == 0
+        self.input_boundary_armed && self.input_blocks_drained() && self.stale_batch_samples == 0
     }
 
     pub fn clear_input_boundary(&mut self) {
         self.input_boundary_armed = false;
-        self.stale_input_blocks = 0;
+        self.stale_until_sequence = 0;
         self.stale_batch_samples = 0;
     }
 
@@ -804,13 +823,13 @@ impl DuplexWorkerAdapter {
             worker.input.discard_stale();
         }
         let input = worker.input.try_acquire()?;
+        let sequence = input.sequence();
         let epoch = input.capture_epoch();
         self.sync_epoch(epoch);
         if input.epoch != epoch {
-            self.stale_input_blocks = self.stale_input_blocks.saturating_sub(1);
+            self.note_observed_sequence(sequence);
             return Ok(0);
         }
-        let sequence = input.sequence();
         let timestamp = input
             .timestamp()
             .earlier_by(std::time::Duration::from_micros(
@@ -823,11 +842,11 @@ impl DuplexWorkerAdapter {
             self.reset_history();
         }
         self.last_sequence = Some(sequence);
+        self.note_observed_sequence(sequence);
         let before = self.input_batch.len();
         self.input_converter
             .process_append(input.samples(), &mut self.input_batch)?;
-        if self.stale_input_blocks > 0 {
-            self.stale_input_blocks -= 1;
+        if self.input_boundary_armed && sequence < self.stale_until_sequence {
             self.stale_batch_samples = self.input_batch.len();
         }
         let input_frames = input.samples().len() / usize::from(self.capture.format.channels);
@@ -1319,6 +1338,134 @@ mod tests {
         assert!(
             image_18k < 0.001,
             "18 kHz upsampling image should be suppressed > 60 dB: {image_18k}"
+        );
+    }
+
+    #[test]
+    fn in_flight_multi_block_capture_callback_cannot_cross_recalibration_barrier() {
+        use super::super::{BlockAssembler, StreamIo, StreamQueueConfig};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        // Exact reproduction of an in-flight 52-block voiced capture callback
+        // preempted after publishing its 1st block while the worker holds 23
+        // blocks in a 25-block batch and arms a recalibration barrier.
+        let stream = StreamConfig {
+            format: AudioFormat::MONO_48K,
+            block_frames: 480,
+            queue_blocks: 64,
+        };
+        let (mut device, mut worker) =
+            StreamIo::new_with_queue_config(stream, StreamQueueConfig::new(64, 64))
+                .unwrap()
+                .split();
+        let mut adapter = DuplexWorkerAdapter::with_batch_frames(
+            &worker,
+            AudioFormat::MONO_48K,
+            AudioFormat::MONO_48K,
+            25 * 480,
+        )
+        .unwrap();
+        let schedule = WorkerSchedule {
+            input_policy: WorkerInputPolicy::Fifo,
+            timeout: Some(std::time::Duration::from_millis(50)),
+        };
+
+        // Step 1: Queue 23 blocks (sequences 0..22) and pull them into adapter.input_batch.
+        let mut assembler = BlockAssembler::new(stream).unwrap();
+        let prefix = vec![0.5_f32; 23 * 480];
+        assert_eq!(assembler.push(&prefix, &mut device.input).unwrap(), 23);
+        let mut batches_processed = 0usize;
+        for _ in 0..23 {
+            adapter
+                .process_batch_into(&mut worker, schedule, |_fmt, input, _gap, out| {
+                    batches_processed += 1;
+                    out.extend_from_slice(input);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            batches_processed, 0,
+            "23 blocks must stay buffered inside batch 1"
+        );
+
+        // Step 2: Launch a single 52-block voiced callback that pauses right
+        // after publishing its 1st block (sequence 23) before publishing 24..74.
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let producer_gate = Arc::clone(&gate);
+        let producer_thread = std::thread::spawn(move || {
+            let voiced_callback = vec![0.5_f32; 52 * 480];
+            let pushed = assembler
+                .push_at_with_hook(
+                    &voiced_callback,
+                    &mut device.input,
+                    AudioTimestamp::ZERO,
+                    |count| {
+                        if count == 1 {
+                            let (lock, cv) = &*producer_gate;
+                            let mut state = lock.lock().unwrap();
+                            state.0 = true; // signal paused after block 1
+                            cv.notify_all();
+                            while !state.1 {
+                                state = cv.wait(state).unwrap();
+                            }
+                        }
+                    },
+                )
+                .unwrap();
+            assert_eq!(pushed, 52);
+            // Step 4b: Supply only silence afterward.
+            let silence = vec![0.0_f32; 10 * 480];
+            assert_eq!(assembler.push(&silence, &mut device.input).unwrap(), 10);
+            device
+        });
+
+        // Wait until block 1 of the 52-block callback is published and producer is paused.
+        {
+            let (lock, cv) = &*gate;
+            let mut state = lock.lock().unwrap();
+            while !state.0 {
+                state = cv.wait(state).unwrap();
+            }
+        }
+
+        // Step 3: Arm the recalibration barrier while the producer is paused mid-callback.
+        let claimed = worker.input.claimed_sequence();
+        assert_eq!(
+            claimed, 75,
+            "claimed_sequence must already cover all 52 blocks of the in-flight callback (23 + 52)"
+        );
+        adapter.mark_input_boundary_sequence(claimed);
+        assert!(!adapter.input_boundary_drained());
+
+        // Step 4a: Resume producer so blocks 24..74 + silence 75..84 are published.
+        {
+            let (lock, cv) = &*gate;
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cv.notify_all();
+        }
+        let mut device = producer_thread.join().unwrap();
+
+        // Step 5: Drain all 3 voiced batches (75 blocks = 3 * 25). The barrier
+        // MUST stay armed after batch 1 and batch 2, and drain ONLY after batch 3!
+        let mut drained_at_batch = None;
+        for _ in 0..200 {
+            while device.output.try_acquire().is_ok() {}
+            let _ = adapter.process_batch_into(&mut worker, schedule, |_fmt, input, _gap, out| {
+                batches_processed += 1;
+                out.extend_from_slice(input);
+                Ok(())
+            });
+            if adapter.input_boundary_drained() {
+                drained_at_batch = Some(batches_processed);
+                break;
+            }
+        }
+        assert_eq!(
+            drained_at_batch,
+            Some(3),
+            "recalibration barrier must wait for all 3 batches (23 prefix + 52 in-flight callback blocks = 75)"
         );
     }
 }

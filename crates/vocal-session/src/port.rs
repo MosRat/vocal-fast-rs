@@ -257,6 +257,14 @@ impl HostPort {
             self.record_queue_stats();
             return Ok(report);
         }
+        let total_samples = self
+            .assembler
+            .buffered_samples()
+            .saturating_add(frames.saturating_mul(channels));
+        if total_samples > 0 {
+            let total_blocks = total_samples.div_ceil(self.stream.block_samples()) as u64;
+            self.device.input.claim_sequence_horizon(total_blocks);
+        }
         let mut offset = 0;
         while offset < frames {
             let chunk_frames = (frames - offset).min(self.max_chunk_frames);

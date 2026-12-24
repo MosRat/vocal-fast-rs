@@ -46,6 +46,7 @@ struct RingInner {
     write: CachePadded<AtomicUsize>,
     read: CachePadded<AtomicUsize>,
     next_sequence: AtomicU64,
+    claimed_sequence: CachePadded<AtomicU64>,
     pushed: CachePadded<AtomicU64>,
     popped: CachePadded<AtomicU64>,
     dropped_full: CachePadded<AtomicU64>,
@@ -97,6 +98,7 @@ impl RingInner {
             write: CachePadded(AtomicUsize::new(0)),
             read: CachePadded(AtomicUsize::new(0)),
             next_sequence: AtomicU64::new(0),
+            claimed_sequence: CachePadded(AtomicU64::new(0)),
             pushed: CachePadded(AtomicU64::new(0)),
             popped: CachePadded(AtomicU64::new(0)),
             dropped_full: CachePadded(AtomicU64::new(0)),
@@ -166,6 +168,9 @@ impl RingInner {
         self.pushed.0.fetch_add(1, Ordering::Relaxed);
         let next = self.advance(write);
         self.update_high_water(next);
+        self.claimed_sequence
+            .0
+            .fetch_max(sequence.wrapping_add(1), Ordering::Release);
         self.write.0.store(next, Ordering::Release);
         self.wake.notify();
         Ok(sequence)
@@ -369,6 +374,12 @@ impl AudioRing {
         let write = self.inner.write.0.load(Ordering::Relaxed);
         let read = self.inner.read.0.load(Ordering::Relaxed);
         let next_sequence = self.inner.next_sequence.load(Ordering::Relaxed);
+        let claimed_sequence = self
+            .inner
+            .claimed_sequence
+            .0
+            .load(Ordering::Acquire)
+            .max(next_sequence);
         let primed = self.inner.prefill_blocks == 0;
         (
             AudioProducer {
@@ -377,6 +388,7 @@ impl AudioRing {
                 write,
                 cached_read: read,
                 next_sequence,
+                claimed_sequence,
                 epoch: Arc::clone(&epoch),
                 is_render: capture.is_some(),
             },
@@ -400,15 +412,34 @@ pub struct AudioProducer {
     write: usize,
     cached_read: usize,
     next_sequence: u64,
+    claimed_sequence: u64,
     epoch: Arc<AtomicU64>,
     is_render: bool,
 }
 
 impl AudioProducer {
+    fn publish_claimed_sequence(&mut self, target: u64) {
+        if target > self.claimed_sequence {
+            self.claimed_sequence = target;
+            self.inner
+                .claimed_sequence
+                .0
+                .store(target, Ordering::Release);
+        }
+    }
+
+    /// Publish an exclusive sequence horizon covering `blocks` upcoming
+    /// blocks from an in-flight capture packet before they are pushed one by
+    /// one into the ring. Single-producer wait-free store.
+    pub fn claim_sequence_horizon(&mut self, blocks: u64) {
+        self.publish_claimed_sequence(self.next_sequence.saturating_add(blocks));
+    }
+
     /// Mark lost capture time before publishing the next successful block.
     /// Aborting a reservation or waiting for output space is not audio loss.
     pub fn mark_discontinuity(&mut self) {
         self.next_sequence = self.next_sequence.wrapping_add(1);
+        self.publish_claimed_sequence(self.next_sequence);
         if !self.is_render {
             self.epoch.fetch_add(1, Ordering::Release);
         }
@@ -440,6 +471,7 @@ impl AudioProducer {
         timestamp: AudioTimestamp,
     ) -> Result<AudioWriteLease<'_>, AudioError> {
         let (index, sequence) = self.reserve()?;
+        self.claim_sequence_horizon(1);
         Ok(AudioWriteLease {
             epoch: self.epoch.load(Ordering::Acquire),
             producer: self,
@@ -464,6 +496,7 @@ impl AudioProducer {
                 actual: samples.len(),
             });
         }
+        self.claim_sequence_horizon(1);
         let (index, sequence) = match self.reserve() {
             Ok(reserved) => reserved,
             Err(AudioError::QueueFull) => {
@@ -629,10 +662,13 @@ impl AudioWriteLease<'_> {
                 inner.high_water.0.store(depth, Ordering::Relaxed);
             }
         }
+        let next_sequence = sequence.wrapping_add(1);
+        self.producer.publish_claimed_sequence(next_sequence);
+        let inner = &self.producer.inner;
         inner.write.0.store(next, Ordering::Release);
         inner.wake.notify();
         self.producer.write = next;
-        self.producer.next_sequence = sequence.wrapping_add(1);
+        self.producer.next_sequence = next_sequence;
         sequence
     }
 }
@@ -712,6 +748,13 @@ impl AudioConsumer {
     pub fn queued_blocks(&self) -> usize {
         let write = self.inner.write.0.load(Ordering::Acquire);
         self.inner.distance(write, self.read)
+    }
+
+    /// Exclusive upper bound of capture block sequences already claimed by the
+    /// producer (including committed blocks, partially staged assembler blocks,
+    /// and any in-flight multi-block capture callback currently mid-publish).
+    pub fn claimed_sequence(&self) -> u64 {
+        self.inner.claimed_sequence.0.load(Ordering::Acquire)
     }
 
     /// Wait for input to become available without taking a mutex in the

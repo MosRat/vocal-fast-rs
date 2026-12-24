@@ -54,6 +54,7 @@ pub struct DirectMlPipeline {
     calibration_mask_workspace: Vec<f32>,
     calibration_fresh_samples: usize,
     calibration_skip_samples: usize,
+    advance_noted: bool,
     last_auto_pitch: Option<vocal_types::AutoPitchConfig>,
     pending_pitch_reset: bool,
     input_order: Vec<usize>,
@@ -139,6 +140,7 @@ impl PreparedPipeline {
             calibration_mask_workspace: vec![1.0; self.frames],
             calibration_fresh_samples: usize::MAX,
             calibration_skip_samples: 0,
+            advance_noted: false,
             last_auto_pitch: None,
             pending_pitch_reset: false,
             input_order,
@@ -413,6 +415,7 @@ impl DirectMlPipeline {
         self.seed = 0x1234_5678_9abc_def0;
         self.pending_pitch_reset = false;
         self.calibration_fresh_samples = usize::MAX;
+        self.advance_noted = false;
         self.calibration_skip_samples = 0;
         Ok(())
     }
@@ -428,6 +431,7 @@ impl DirectMlPipeline {
     pub fn reset_pitch_matching_with_pending_samples(&mut self, pending_samples_16k: usize) {
         self.pending_pitch_reset = true;
         self.calibration_fresh_samples = 0;
+        self.advance_noted = false;
         self.calibration_skip_samples = pending_samples_16k;
     }
 
@@ -435,6 +439,7 @@ impl DirectMlPipeline {
     /// window for the upcoming streaming inference so recalibration admits only
     /// frames composed 100% of post-request samples.
     pub fn note_streaming_advance_samples(&mut self, advance_samples_16k: usize) {
+        self.advance_noted = true;
         let skipped = advance_samples_16k.min(self.calibration_skip_samples);
         self.calibration_skip_samples -= skipped;
         let fresh_advance = advance_samples_16k - skipped;
@@ -528,6 +533,10 @@ impl DirectMlPipeline {
                 "invalid waveform, speaker, pitch, retrieval or random binding".into(),
             ));
         }
+        if !self.advance_noted {
+            self.note_streaming_advance_samples(waveform.len());
+        }
+        self.advance_noted = false;
         let threshold = 0.03f32.to_le_bytes();
         let reset_pitch =
             self.pending_pitch_reset || self.last_auto_pitch.is_some_and(|old| old != auto_pitch);

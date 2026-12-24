@@ -1,4 +1,4 @@
-//! Exact interpolated-median register matching, entirely inside the GPU graph.
+//! Exact voiced-median register matching, entirely inside the GPU graph.
 use crate::{
     Precision,
     graph::{DType, GraphBuilder, Op, Tensor},
@@ -13,73 +13,34 @@ pub(crate) fn build(g: &GraphBuilder, raw: &Tensor, manual_factor: &Tensor, debu
     let cal_mask = g.input("pitch_calibration_mask", &[1, n], DType::F32);
     let locked = g.input("pitch_match_locked", &[1, 1], DType::F32);
     let offset = g.input("pitch_match_offset", &[1, 1], DType::F32);
-    let masked_raw = g.mul(raw, &cal_mask);
+    let masked_raw = g.select(
+        &g.binary(Op::Greater, &cal_mask, &scalar(0.)),
+        raw,
+        &scalar(0.),
+    );
     // Reject +inf and NaN just like CPU/CUDA finite checks before counting or gathering.
     let finite = g.binary(Op::Less, &masked_raw, &scalar(f32::MAX));
     let clean_raw = g.select(&finite, &masked_raw, &scalar(0.));
     let voiced = g.binary(Op::Greater, &clean_raw, &scalar(0.));
     let mask = g.cast(&voiced, DType::F32);
     let count = g.reduce(Op::Sum, &mask, &[1]);
-    let prefix = g.node(
-        Op::Cumsum,
-        &[&mask],
-        mask.shape.clone(),
-        DType::F32,
-        vec![1, 0],
-        [0.; 4],
-        vec![],
-        String::new(),
-    );
-    let positions = g.constant(
-        &(0..n).map(|i| i as f32).collect::<Vec<_>>(),
-        &[1, n],
-        Precision::Fp32,
-    );
-    // Compact valid positions with a sorted TopK; subsequent indexed gathers
-    // fill gaps in linear space rather than an N x N distance/mask matrix.
-    let valid_positions = g.topk(
-        &g.select(&voiced, &positions, &scalar(n as f32)),
+    let sorted = g.topk(
+        &g.select(&voiced, &clean_raw, &scalar(1e30)),
         n,
         false,
         false,
     );
-    let left_rank = g.binary(Op::Max, &g.sub(&prefix, &scalar(1.)), &scalar(0.));
-    let right_rank = g.binary(
-        Op::Max,
-        &g.binary(Op::Min, &prefix, &g.sub(&count, &scalar(1.))),
-        &scalar(0.),
-    );
-    let left = g.gather_elements(&valid_positions, &g.cast(&left_rank, DType::I32), 1);
-    let right = g.gather_elements(&valid_positions, &g.cast(&right_rank, DType::I32), 1);
-    let sample = |indices: &Tensor| {
-        g.gather_elements(
-            &clean_raw,
-            &g.cast(
-                &g.binary(Op::Min, indices, &scalar((n - 1) as f32)),
-                DType::I32,
-            ),
-            1,
-        )
+    // Clamp the lower rank for an empty contour before gathering.
+    let at_half = |rank: &Tensor| {
+        let index = g.unary(
+            Op::Floor,
+            &g.binary(Op::Max, &g.scale(rank, 0.5), &scalar(0.)),
+        );
+        g.gather_elements(&sorted, &g.cast(&index, DType::I32), 1)
     };
-    let a = sample(&left);
-    let b = sample(&right);
-    let fraction = g.div(
-        &g.sub(&positions, &left),
-        &g.binary(Op::Max, &g.sub(&right, &left), &scalar(1.)),
-    );
-    let interpolated = g.add(&a, &g.mul(&g.sub(&b, &a), &fraction));
-    let mid = n / 2;
-    let sorted = g.topk(&interpolated, mid + 1, false, false);
-    // DirectML can reject a scalar slice of TopK when the median is
-    // consumed only inside a rolling-pitch graph. Gather keeps [1, 1]
-    // and avoids materializing the median as a host-visible output.
-    let at = |i: usize| g.gather(&sorted, &g.integers(&[i as i32], &[1]), 1);
-    let upper = at(mid);
-    let median = if n.is_multiple_of(2) {
-        g.scale(&g.add(&upper, &at(mid - 1)), 0.5)
-    } else {
-        upper
-    };
+    let upper = at_half(&count);
+    let lower = at_half(&g.sub(&count, &scalar(1.)));
+    let median = g.scale(&g.add(&upper, &lower), 0.5);
     let semitones = g.unary(
         Op::Round,
         &g.scale(
@@ -213,7 +174,35 @@ mod tests {
 
     #[test]
     #[ignore = "requires DirectML GPU"]
-    fn gpu_interpolation_calibration_freeze_reset_and_manual_addition() {
+    fn masked_prefix_cannot_outvote_fifty_fresh_frames() {
+        let device = DirectMlDevice::new(0).unwrap();
+        let g = GraphBuilder::default();
+        let raw = g.input("raw", &[1, 281], DType::F32);
+        let manual = g.input("manual", &[1], DType::F32);
+        let factor = build(&g, &raw, &manual, true);
+        g.mark("scaled", &g.mul(&raw, &factor));
+        let mut graph = device.compile(&g).unwrap();
+        let mut values = [220.; 281];
+        values[231] = 110.;
+        let mut mask = [1.; 281];
+        mask[..231].fill(0.);
+        let out = graph
+            .run(&[
+                ("raw", &bytes(&values)),
+                ("manual", &1f32.to_le_bytes()),
+                ("auto_pitch_enabled", &1f32.to_le_bytes()),
+                ("auto_pitch_target", &220f32.to_le_bytes()),
+                ("pitch_match_reset", &1f32.to_le_bytes()),
+                ("pitch_calibration_mask", &bytes(&mask)),
+            ])
+            .unwrap();
+        assert_eq!(out.f32("auto_pitch_locked").unwrap(), vec![1.]);
+        assert_eq!(out.f32("auto_pitch_offset").unwrap(), vec![0.]);
+    }
+
+    #[test]
+    #[ignore = "requires DirectML GPU"]
+    fn gpu_voiced_calibration_freeze_reset_and_manual_addition() {
         let device = DirectMlDevice::new(0).unwrap();
         for n in [6, 7, 281, 282] {
             let g = GraphBuilder::default();

@@ -22,6 +22,7 @@ struct ControlsInner {
     index_ratio: AtomicU32,
     protect: AtomicU32,
     rms_mix_rate: AtomicU32,
+    response_threshold_db: AtomicU32,
     /// Isolated on its own cache line so real-time audio callbacks reading
     /// `is_bypassed()` never false-share with parameter writes.
     bypass: CachePaddedBool,
@@ -67,6 +68,7 @@ impl SessionControls {
                 index_ratio: AtomicU32::new(config.index_ratio.to_bits()),
                 protect: AtomicU32::new(config.protect.to_bits()),
                 rms_mix_rate: AtomicU32::new(config.rms_mix_rate.to_bits()),
+                response_threshold_db: AtomicU32::new(config.response_threshold_db.to_bits()),
                 bypass: CachePaddedBool(AtomicBool::new(false)),
             }),
         })
@@ -95,6 +97,8 @@ impl SessionControls {
             let index_ratio = f32::from_bits(inner.index_ratio.load(Ordering::Relaxed));
             let protect = f32::from_bits(inner.protect.load(Ordering::Relaxed));
             let rms_mix_rate = f32::from_bits(inner.rms_mix_rate.load(Ordering::Relaxed));
+            let response_threshold_db =
+                f32::from_bits(inner.response_threshold_db.load(Ordering::Relaxed));
             fence(Ordering::Acquire);
             let end = inner.seq.load(Ordering::Relaxed);
             if start == end {
@@ -107,6 +111,7 @@ impl SessionControls {
                     index_ratio,
                     protect,
                     rms_mix_rate,
+                    response_threshold_db,
                 };
             }
             spins = spins.saturating_add(1);
@@ -148,6 +153,9 @@ impl SessionControls {
         inner
             .rms_mix_rate
             .store(config.rms_mix_rate.to_bits(), Ordering::Relaxed);
+        inner
+            .response_threshold_db
+            .store(config.response_threshold_db.to_bits(), Ordering::Relaxed);
         inner.seq.store(seq.wrapping_add(2), Ordering::Release);
         Ok(inner
             .revision
@@ -187,6 +195,7 @@ mod tests {
             index_ratio: 0.45,
             protect: 0.25,
             rms_mix_rate: 0.8,
+            response_threshold_db: -42.0,
         };
         assert_eq!(controls.set(updated).unwrap(), 1);
         let read = controls.get();
@@ -196,6 +205,7 @@ mod tests {
         assert_eq!(read.index_ratio, 0.45);
         assert_eq!(read.protect, 0.25);
         assert_eq!(read.rms_mix_rate, 0.8);
+        assert_eq!(read.response_threshold_db, -42.0);
 
         let invalid = ConversionConfig {
             pitch_semitones: f32::NAN,

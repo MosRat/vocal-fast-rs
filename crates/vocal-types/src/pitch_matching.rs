@@ -108,9 +108,9 @@ fn estimate_pitch_offset_inner(
         mask_ok && x.is_finite() && x > 0.0
     };
     scratch.clear();
-    for i in 0..raw.len() {
+    for (i, &value) in raw.iter().enumerate() {
         if valid(i) {
-            scratch.push(raw[i]);
+            scratch.push(value);
         }
     }
     let voiced = scratch.len();

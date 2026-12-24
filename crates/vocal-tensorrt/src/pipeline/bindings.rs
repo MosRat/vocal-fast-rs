@@ -1,6 +1,6 @@
 use super::{
     PipelineShapeKey, RMVPE_REALTIME_SAMPLES, RvcTrtPipeline,
-    profile::{RVC_HOP_SAMPLES, hubert_frames_for_samples, realtime_crop_for_samples},
+    profile::{RVC_HOP_SAMPLES, hubert_frames_for_samples, realtime_crop_for_profile},
 };
 use crate::NativeBuildError;
 
@@ -78,7 +78,7 @@ impl RvcTrtPipeline {
         // complete context for non-realtime calls.
         let (synth_skip_head, synth_return_frames) =
             if realtime_mode || self.synthesis.synth_tail_mode {
-                realtime_crop_for_samples(samples, rvc_frames)
+                realtime_crop_for_profile(&self.profile, samples, rvc_frames)
             } else {
                 (0, rvc_frames)
             };

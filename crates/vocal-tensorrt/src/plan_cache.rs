@@ -269,6 +269,20 @@ mod tests {
             key("synth", &options, None, Some(1)).unwrap(),
             key("synth", &options, None, Some(2)).unwrap()
         );
+        changed = options.clone();
+        changed.synth_skip_head = 120;
+        assert_eq!(
+            key("hubert", &options, None, None).unwrap(),
+            key("hubert", &changed, None, None).unwrap()
+        );
+        assert_eq!(
+            key("rmvpe", &options, None, None).unwrap(),
+            key("rmvpe", &changed, None, None).unwrap()
+        );
+        assert_ne!(
+            key("synth", &options, None, Some(1)).unwrap(),
+            key("synth", &changed, None, Some(1)).unwrap()
+        );
     }
 
     #[test]

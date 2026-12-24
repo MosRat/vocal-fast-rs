@@ -266,6 +266,10 @@ pub struct NativeBuildOptions {
     /// the RTX tactics is numerically unstable for a voice model.
     #[serde(default = "default_tactic_sources")]
     pub tactic_sources: u32,
+    /// Compile-time realtime Synth prefix skip (in 10 ms RVC frames). Kept
+    /// under the `synth_` prefix so `plan_cache` isolates only Synth plans.
+    #[serde(default)]
+    pub synth_skip_head: i32,
 }
 
 fn default_fused_qkv() -> bool {
@@ -354,6 +358,7 @@ impl Default for NativeBuildOptions {
             log_build_options: false,
             dispatch_tune: DispatchTune::Auto,
             tactic_sources: default_tactic_sources(),
+            synth_skip_head: 0,
         }
     }
 }

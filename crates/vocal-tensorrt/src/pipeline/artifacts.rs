@@ -1,4 +1,4 @@
-use super::{RMVPE_REALTIME_SAMPLES, RvcTrtProfile};
+use super::{RMVPE_REALTIME_SAMPLES, RvcTrtProfile, profile::realtime_crop_for_profile};
 use crate::{
     NativeBuildError, NativeTensorRtBuilder, TensorRtConfig,
     options::{
@@ -527,12 +527,35 @@ impl RvcTrtPipelineArtifacts {
         // Synth FP16 plan must not silently lower the RVC front half.
         options.precision = precision;
         options.dispatch_tune = dispatch_tune;
-        let synth_tail_mode = !profile.offline
-            && profile.min_samples == profile.max_samples
-            && matches!(
-                dispatch_tune,
-                DispatchTune::Realtime11200 | DispatchTune::Realtime44960
+        let static_skip_head = if !profile.offline && profile.min_samples == profile.max_samples {
+            let (skip_head, return_frames) = realtime_crop_for_profile(
+                &profile,
+                profile.max_samples as usize,
+                profile.max_rvc_frames as usize,
             );
+            if skip_head > 0
+                && return_frames > 0
+                && (profile.realtime.is_some()
+                    || matches!(
+                        dispatch_tune,
+                        DispatchTune::Realtime11200 | DispatchTune::Realtime44960
+                    ))
+            {
+                skip_head as i32
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        options.synth_skip_head = static_skip_head;
+        let synth_tail_mode = static_skip_head > 0;
+        if !synth_tail_mode {
+            // Never trigger legacy C++ dispatch_tune static crop when Rust
+            // resolved zero skip_head (e.g. a custom 11200/44960 profile with
+            // extra_samples_16k == 0 or an offline window).
+            options.dispatch_tune = DispatchTune::Auto;
+        }
         let synth_plan = compile("synth", options)?;
         Ok(Self {
             hubert_plan,

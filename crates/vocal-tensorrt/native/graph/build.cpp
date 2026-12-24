@@ -157,16 +157,18 @@ extern "C" int vocal_trt_build_rvc(Config const* c,Weight const* weights,size_t 
         // preserves the encoder statistics while avoiding the quadratic flow
         // cost of the discarded 2.5 s prefix.
         // TensorRT-RTX 1.6 has unstable runtime behavior for data-dependent
-        // ISlice shape inputs in a large Synth graph. Exact 11200/44960
-        // realtime profiles therefore use compile-time tail geometry selected
-        // by dispatch_tune; broad profiles retain the complete graph and the
-        // Rust adapter performs the compatibility crop after enqueue.
-        bool static_tail=options->dispatch_tune==1 || options->dispatch_tune==2;
+        // ISlice shape inputs in a large Synth graph. Fixed realtime profiles
+        // therefore use compile-time tail geometry selected by `synth_skip_head`
+        // (with legacy `dispatch_tune` 1/2 fallback); broad profiles retain the
+        // complete graph and the Rust adapter performs the compatibility crop.
+        bool static_tail=options->synth_skip_head>0 || options->dispatch_tune==1 || options->dispatch_tune==2;
         int skip_head=0,return_frames=options->max_frames;
         if(static_tail) {
             require(options->min_frames==options->opt_frames && options->opt_frames==options->max_frames,
                     "static Synth realtime crop requires a fixed frame profile");
-            skip_head=options->dispatch_tune==1?8:250;
+            skip_head=options->synth_skip_head>0
+                ? options->synth_skip_head
+                : (options->dispatch_tune==1?8:250);
             return_frames=options->max_frames-skip_head;
             require(return_frames>0,"static Synth realtime crop exceeds frame profile");
             int flow_head=std::max(skip_head-24,0);
@@ -225,7 +227,8 @@ extern "C" int vocal_trt_build_rvc(Config const* c,Weight const* weights,size_t 
                     ", synth_w8a8_conv2_mask=0x" + [&]{
                         std::ostringstream stream; stream << std::hex << options->synth_w8a8_conv2_mask; return stream.str();
                     }() +
-                    ", dispatch=" + std::to_string(options->dispatch_tune));
+                    ", dispatch=" + std::to_string(options->dispatch_tune) +
+                    ", synth_skip_head=" + std::to_string(skip_head));
         struct BuildDeleter { void operator()(Build* p) const noexcept { if (p) { delete p->mem; delete p; } } };
         std::unique_ptr<Build, BuildDeleter> result(new Build());
         result->mem=b->buildSerializedNetwork(*n,*bc);

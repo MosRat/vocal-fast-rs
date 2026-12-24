@@ -196,7 +196,79 @@ fn full_window_drops_only_the_rmvpe_boundary_frame() {
 #[test]
 fn realtime_crop_matches_reference_skip_head() {
     assert_eq!(realtime_crop_for_samples(11_200, 70), (8, 62));
+    assert_eq!(realtime_crop_for_samples(21_440, 134), (120, 14));
+    assert_eq!(realtime_crop_for_samples(35_520, 222), (200, 22));
     assert_eq!(realtime_crop_for_samples(44_960, 281), (250, 31));
+}
+
+#[test]
+fn obs_balanced_and_low_latency_profiles_resolve_validate_and_preserve_legacy_json() {
+    assert_eq!(RvcTrtProfile::canonical_name("balanced"), Some("balanced"));
+    assert_eq!(
+        RvcTrtProfile::canonical_name("rvc_webui_legacy"),
+        Some("balanced")
+    );
+    assert_eq!(
+        RvcTrtProfile::canonical_name("low_latency"),
+        Some("low_latency")
+    );
+    assert_eq!(
+        RvcTrtProfile::canonical_name("low-latency"),
+        Some("low_latency")
+    );
+    assert_eq!(
+        RvcTrtProfile::canonical_name("applio"),
+        Some("realtime_44960")
+    );
+
+    let balanced = RvcTrtProfile::from_name("balanced").unwrap();
+    balanced.validate().unwrap();
+    assert_eq!(
+        (
+            balanced.min_samples,
+            balanced.opt_samples,
+            balanced.max_samples
+        ),
+        (35_520, 35_520, 35_520)
+    );
+    assert_eq!(
+        balanced.resolved_realtime_config(35_520),
+        RvcRealtimeConfig::balanced()
+    );
+
+    let low = RvcTrtProfile::from_name("low_latency").unwrap();
+    low.validate().unwrap();
+    assert_eq!(
+        (low.min_samples, low.opt_samples, low.max_samples),
+        (21_440, 21_440, 21_440)
+    );
+    assert_eq!(
+        low.resolved_realtime_config(21_440),
+        RvcRealtimeConfig::low_latency()
+    );
+
+    // Explicit custom realtime geometry serialized in `pipeline.json` takes
+    // precedence over sample-count fallback.
+    let custom_rt = RvcRealtimeConfig::new(1_600, 16_000, 640, 160); // 18_400 samples
+    let custom = RvcTrtProfile::for_realtime(custom_rt);
+    custom.validate().unwrap();
+    let json = serde_json::to_string(&custom).unwrap();
+    let restored: RvcTrtProfile = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.resolved_realtime_config(18_400), custom_rt);
+    assert_eq!(
+        super::profile::realtime_crop_for_profile(&restored, 18_400, 115),
+        (100, 15)
+    );
+
+    // Legacy manifests without a `realtime` field still deserialize and resolve cleanly.
+    let mut legacy_json: serde_json::Value = serde_json::to_value(&balanced).unwrap();
+    legacy_json.as_object_mut().unwrap().remove("realtime");
+    let legacy_restored: RvcTrtProfile = serde_json::from_value(legacy_json).unwrap();
+    assert!(legacy_restored.realtime.is_none());
+    assert_eq!(
+        legacy_restored.resolved_realtime_config(35_520),
+        RvcRealtimeConfig::balanced()
+    );
 }
 
 #[test]

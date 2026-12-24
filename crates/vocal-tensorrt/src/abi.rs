@@ -103,6 +103,7 @@ pub(crate) struct NativeOptions {
     pub rmvpe_external_stft: i32,
     pub tactic_sources: i32,
     pub timing_cache_path: *const std::os::raw::c_char,
+    pub synth_skip_head: i32,
 }
 
 pub(crate) fn native_config(c: &RvcSynthConfig) -> Result<NativeConfig, NativeBuildError> {

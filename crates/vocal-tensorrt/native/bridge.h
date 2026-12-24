@@ -180,6 +180,10 @@ struct Options {
     int32_t tactic_sources;
     // Optional UTF-8 timing-cache path owned by the Rust build call.
     char const* timing_cache_path;
+    // Compile-time realtime Synth prefix skip (in 10 ms RVC frames). When > 0
+    // on a fixed frame profile, flow runs only on `return_frames + 24` warmup
+    // frames and the HiFi-GAN decoder synthesizes only `return_frames`.
+    int32_t synth_skip_head;
 };
 
 inline uint16_t float_to_half_bits(float value) noexcept {

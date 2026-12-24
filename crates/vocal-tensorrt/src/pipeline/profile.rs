@@ -30,6 +30,10 @@ pub struct RvcTrtProfile {
     pub opt_synth_frames: i32,
     #[serde(default)]
     pub max_synth_frames: i32,
+    /// Optional explicit realtime window geometry carried in `pipeline.json`
+    /// so custom and low-latency profiles do not rely on matching sample counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<RvcRealtimeConfig>,
 }
 
 /// The host-side realtime window used by the reference applications, expressed
@@ -100,6 +104,18 @@ impl RvcRealtimeConfig {
         Self::new(2_080, 32_000, 1_280, 160)
     }
 
+    /// Balanced realtime profile (130 ms chunk, 2.0 s context, 80 ms crossfade,
+    /// 10 ms SOLA search -> 35,520 samples / 222 frames, skip_head = 200).
+    pub const fn balanced() -> Self {
+        Self::rvc_webui_legacy()
+    }
+
+    /// Low-latency realtime profile (90 ms chunk, 1.2 s context, 40 ms crossfade,
+    /// 10 ms SOLA search -> 21,440 samples / 134 frames, skip_head = 120).
+    pub const fn low_latency() -> Self {
+        Self::new(1_440, 19_200, 640, 160)
+    }
+
     /// voice-changer's default 48 kHz callback (192 * 128 samples), 4096
     /// sample overlap/context and 12 ms SOLA search, after its 16 kHz RVC
     /// resample.  The per-component truncation mirrors `RVCr2.py`.
@@ -154,11 +170,13 @@ impl RvcTrtProfile {
     /// the host actually submits, while still allowing callers to construct a
     /// wider profile explicitly with [`Self::reference`].
     pub fn for_realtime(config: RvcRealtimeConfig) -> Self {
-        Self::from_sample_points([
+        let mut profile = Self::from_sample_points([
             config.inference_samples(),
             config.inference_samples(),
             config.inference_samples(),
-        ])
+        ]);
+        profile.realtime = Some(config);
+        profile
     }
 
     /// Profile covering the three reference applications.  The points are
@@ -182,6 +200,14 @@ impl RvcTrtProfile {
 
     pub fn rvc_webui_legacy() -> Self {
         Self::for_realtime(RvcRealtimeConfig::rvc_webui_legacy())
+    }
+
+    pub fn balanced() -> Self {
+        Self::for_realtime(RvcRealtimeConfig::balanced())
+    }
+
+    pub fn low_latency() -> Self {
+        Self::for_realtime(RvcRealtimeConfig::low_latency())
     }
 
     pub fn rvc_webui() -> Self {
@@ -224,6 +250,7 @@ impl RvcTrtProfile {
             min_synth_frames: a.rvc as i32,
             opt_synth_frames: o.rvc as i32,
             max_synth_frames: z.rvc as i32,
+            realtime: None,
         }
     }
 
@@ -248,12 +275,76 @@ impl RvcTrtProfile {
             min_synth_frames: 8,
             opt_synth_frames: 48,
             max_synth_frames: 128,
+            realtime: None,
+        }
+    }
+
+    /// Canonical profile name for cache keys and session keys so aliases such
+    /// as `balanced` and `rvc_webui_legacy` share one cached TensorRT plan.
+    pub fn canonical_name(value: &str) -> Option<&'static str> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("reference") {
+            Some("reference")
+        } else if trimmed.eq_ignore_ascii_case("legacy") {
+            Some("legacy")
+        } else if trimmed.eq_ignore_ascii_case("voice_changer")
+            || trimmed.eq_ignore_ascii_case("voice-changer")
+            || trimmed.eq_ignore_ascii_case("vc")
+            || trimmed.eq_ignore_ascii_case("11200")
+            || trimmed.eq_ignore_ascii_case("realtime_11200")
+            || trimmed.eq_ignore_ascii_case("fixed_11200")
+        {
+            Some("voice_changer")
+        } else if trimmed.eq_ignore_ascii_case("low_latency")
+            || trimmed.eq_ignore_ascii_case("low-latency")
+            || trimmed.eq_ignore_ascii_case("lowlatency")
+            || trimmed.eq_ignore_ascii_case("21440")
+            || trimmed.eq_ignore_ascii_case("realtime_21440")
+        {
+            Some("low_latency")
+        } else if trimmed.eq_ignore_ascii_case("balanced")
+            || trimmed.eq_ignore_ascii_case("rvc_webui_legacy")
+            || trimmed.eq_ignore_ascii_case("35520")
+            || trimmed.eq_ignore_ascii_case("realtime_35520")
+        {
+            Some("balanced")
+        } else if trimmed.eq_ignore_ascii_case("rvc_webui")
+            || trimmed.eq_ignore_ascii_case("rvc_webui_current")
+            || trimmed.eq_ignore_ascii_case("webui")
+            || trimmed.eq_ignore_ascii_case("rvc")
+            || trimmed.eq_ignore_ascii_case("44960")
+            || trimmed.eq_ignore_ascii_case("realtime_44960")
+            || trimmed.eq_ignore_ascii_case("fixed_44960")
+            || trimmed.eq_ignore_ascii_case("applio")
+        {
+            Some("realtime_44960")
+        } else {
+            None
+        }
+    }
+
+    /// Resolve the active realtime window geometry, preferring explicit
+    /// geometry serialized in `pipeline.json` and falling back to legacy
+    /// sample-count lookup for older manifests and broad profiles.
+    pub fn resolved_realtime_config(&self, window_samples: usize) -> RvcRealtimeConfig {
+        if let Some(config) = self.realtime
+            && config.inference_samples() == window_samples
+        {
+            return config;
+        }
+        match window_samples {
+            11_200 => RvcRealtimeConfig::voice_changer(),
+            21_440 => RvcRealtimeConfig::low_latency(),
+            35_520 => RvcRealtimeConfig::balanced(),
+            44_960 => RvcRealtimeConfig::applio(),
+            _ => RvcRealtimeConfig::applio(),
         }
     }
 
     /// Select a profile with `VOCAL_TRT_PROFILE`.  Supported values are
-    /// `voice_changer`, `rvc_webui_legacy`, `rvc_webui`, `applio`,
-    /// `reference` (the default), and `legacy` (the old synthetic range).
+    /// `voice_changer`, `low_latency`, `balanced` (`rvc_webui_legacy`),
+    /// `realtime_44960` (`rvc_webui`/`applio`), `reference` (the default),
+    /// and `legacy` (the old synthetic range).
     pub fn from_env() -> Self {
         crate::config::TensorRtConfig::from_env()
             .map(|config| config.profile)
@@ -261,33 +352,14 @@ impl RvcTrtProfile {
     }
 
     pub fn from_name(value: &str) -> Result<Self, ConfigError> {
-        if value.eq_ignore_ascii_case("reference") {
-            Ok(Self::reference())
-        } else if value.eq_ignore_ascii_case("legacy") {
-            Ok(Self::legacy())
-        } else if value.eq_ignore_ascii_case("voice_changer")
-            || value.eq_ignore_ascii_case("voice-changer")
-            || value.eq_ignore_ascii_case("vc")
-            || value.eq_ignore_ascii_case("11200")
-            || value.eq_ignore_ascii_case("realtime_11200")
-            || value.eq_ignore_ascii_case("fixed_11200")
-        {
-            Ok(Self::voice_changer())
-        } else if value.eq_ignore_ascii_case("rvc_webui_legacy") {
-            Ok(Self::rvc_webui_legacy())
-        } else if value.eq_ignore_ascii_case("rvc_webui")
-            || value.eq_ignore_ascii_case("rvc_webui_current")
-            || value.eq_ignore_ascii_case("webui")
-            || value.eq_ignore_ascii_case("rvc")
-            || value.eq_ignore_ascii_case("44960")
-            || value.eq_ignore_ascii_case("realtime_44960")
-            || value.eq_ignore_ascii_case("fixed_44960")
-        {
-            Ok(Self::realtime_44960())
-        } else if value.eq_ignore_ascii_case("applio") {
-            Ok(Self::applio())
-        } else {
-            Err(ConfigError::InvalidProfile(value.to_owned()))
+        match Self::canonical_name(value) {
+            Some("reference") => Ok(Self::reference()),
+            Some("legacy") => Ok(Self::legacy()),
+            Some("voice_changer") => Ok(Self::voice_changer()),
+            Some("low_latency") => Ok(Self::low_latency()),
+            Some("balanced") => Ok(Self::balanced()),
+            Some("realtime_44960") => Ok(Self::realtime_44960()),
+            _ => Err(ConfigError::InvalidProfile(value.to_owned())),
         }
     }
 
@@ -344,6 +416,33 @@ impl RvcTrtProfile {
                 )));
             }
         }
+        if let Some(rt) = self.realtime {
+            if self.offline {
+                return Err(NativeBuildError::Argument(
+                    "offline TensorRT profile cannot carry realtime crop geometry".into(),
+                ));
+            }
+            let total = rt.inference_samples();
+            if rt.chunk_samples_16k == 0
+                || total < self.min_samples as usize
+                || total > self.max_samples as usize
+            {
+                return Err(NativeBuildError::Argument(
+                    "invalid realtime window geometry for TensorRT profile".into(),
+                ));
+            }
+            let rvc_frames = frame_shape(total).rvc;
+            let skip_head = rt.extra_samples_16k / RVC_HOP_SAMPLES;
+            let return_frames = rvc_frames.saturating_sub(skip_head);
+            let required_tail =
+                rt.chunk_samples_16k + rt.crossfade_samples_16k + rt.sola_search_samples_16k;
+            if return_frames == 0 || return_frames * RVC_HOP_SAMPLES < required_tail {
+                return Err(NativeBuildError::Argument(
+                    "realtime profile returned tail is shorter than chunk + crossfade + SOLA search"
+                        .into(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -376,13 +475,18 @@ pub(super) fn pitch_frames_for_samples(samples: usize) -> usize {
     samples / RVC_HOP_SAMPLES + 1
 }
 
-pub(super) fn realtime_crop_for_samples(samples: usize, rvc_frames: usize) -> (usize, usize) {
-    let config = match samples {
-        11_200 => RvcRealtimeConfig::voice_changer(),
-        35_520 => RvcRealtimeConfig::rvc_webui_legacy(),
-        _ => RvcRealtimeConfig::applio(),
-    };
+pub(super) fn realtime_crop_for_profile(
+    profile: &RvcTrtProfile,
+    samples: usize,
+    rvc_frames: usize,
+) -> (usize, usize) {
+    let config = profile.resolved_realtime_config(samples);
     let skip_head = config.extra_samples_16k / RVC_HOP_SAMPLES;
     let return_frames = rvc_frames.saturating_sub(skip_head).max(1);
     (skip_head, return_frames)
+}
+
+#[cfg(test)]
+pub(super) fn realtime_crop_for_samples(samples: usize, rvc_frames: usize) -> (usize, usize) {
+    realtime_crop_for_profile(&RvcTrtProfile::reference(), samples, rvc_frames)
 }

@@ -87,6 +87,7 @@ impl NativeTensorRtBuilder {
             rmvpe_external_stft,
             tactic_sources: self.options.tactic_sources as i32,
             timing_cache_path: timing_cache.map_or(ptr::null(), |path| path.as_ptr()),
+            synth_skip_head: self.options.synth_skip_head,
         }
     }
 

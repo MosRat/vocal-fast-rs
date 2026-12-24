@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define VF_CORE_ABI_MAJOR 1u
-#define VF_CORE_ABI_MINOR 1u
+#define VF_CORE_ABI_MINOR 2u
 #define VF_MAX_CHANNELS 8u
 
 typedef enum VfStatus {
@@ -120,6 +120,20 @@ typedef struct VfCoreApi {
 typedef VfStatus (*VfCoreGetApiFn)(uint32_t abi_major, VfCoreApi* out_api);
 
 VfStatus vf_core_get_api(uint32_t abi_major, VfCoreApi* out_api);
+
+/* ABI 1.2 optional symbol: control-thread live conversion & bypass updates via
+ * JSON. Publishes atomically to the worker/audio threads without restarting the
+ * session. Acquires internal control locks, so callers must invoke it from a
+ * control/UI thread rather than a real-time audio callback.
+ * Supports partial or full camelCase fields (`pitchSemitones`, `autoPitch`,
+ * `indexRatio`, `protect`, `rmsMixRate`, `responseThresholdDb`, `bypass`). */
+typedef VfStatus (*VfSessionSetControlsJsonFn)(
+    VfSession* session,
+    const char* controls_json_utf8);
+
+VfStatus vf_core_session_set_controls_json(
+    VfSession* session,
+    const char* controls_json_utf8);
 
 #ifdef __cplusplus
 }

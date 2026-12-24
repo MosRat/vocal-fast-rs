@@ -27,7 +27,7 @@ use crate::abi::{
 };
 use crate::core::CoreInner;
 use crate::logging::HostLogger;
-use crate::session::{SessionConfigJson, SessionInner};
+use crate::session::{LiveControlsJson, SessionConfigJson, SessionInner};
 
 /// Primary versioned entry point resolved via `GetProcAddress`.
 ///
@@ -274,6 +274,37 @@ unsafe extern "C" fn session_set_controls(
         let session = unsafe { &*session.cast::<SessionInner>() };
         let controls = unsafe { *controls };
         match session.set_controls(controls) {
+            Ok(()) => VfStatus::Ok,
+            Err(_) => VfStatus::InvalidArg,
+        }
+    })
+}
+
+/// ABI 1.2 optional entry point for control-thread live conversion and bypass
+/// updates via JSON without breaking ABI 1.1 `VfCoreApi` / `VfConversionControls`.
+/// Publishes atomically without restarting the session; must not be called from
+/// a real-time audio callback.
+///
+/// # Safety
+/// `session` must be a live `VfSession*` and `controls_json_utf8` a valid
+/// NUL-terminated UTF-8 JSON object string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vf_core_session_set_controls_json(
+    session: *mut VfSession,
+    controls_json_utf8: *const c_char,
+) -> VfStatus {
+    catch_ffi(|| {
+        if session.is_null() || controls_json_utf8.is_null() {
+            return VfStatus::InvalidArg;
+        }
+        let session = unsafe { &*session.cast::<SessionInner>() };
+        let Ok(raw_json) = unsafe { CStr::from_ptr(controls_json_utf8) }.to_str() else {
+            return VfStatus::InvalidArg;
+        };
+        let Ok(patch) = serde_json::from_str::<LiveControlsJson>(raw_json) else {
+            return VfStatus::InvalidArg;
+        };
+        match session.set_controls_json(patch) {
             Ok(()) => VfStatus::Ok,
             Err(_) => VfStatus::InvalidArg,
         }

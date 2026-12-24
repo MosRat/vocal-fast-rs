@@ -10,6 +10,7 @@ use vocal_fast_core::abi::{
 };
 
 type GetApiFn = unsafe extern "C" fn(u32, *mut VfCoreApi) -> VfStatus;
+type SetControlsJsonFn = unsafe extern "C" fn(*mut VfSession, *const c_char) -> VfStatus;
 
 fn locate_core_dll() -> PathBuf {
     #[cfg(windows)]
@@ -264,6 +265,21 @@ fn dynamic_dll_abi_round_trip_multi_session_and_error_guards() {
     };
     assert_eq!(
         unsafe { (api.session_set_controls)(session_a, &bad_controls) },
+        VfStatus::InvalidArg
+    );
+
+    // ABI 1.2 JSON live controls update `responseThresholdDb` without restarting.
+    let set_controls_json: libloading::Symbol<'_, SetControlsJsonFn> =
+        unsafe { library.get(b"vf_core_session_set_controls_json\0") }
+            .expect("resolve vf_core_session_set_controls_json");
+    let gate_json = CString::new(r#"{"responseThresholdDb":-42.0,"rmsMixRate":0.3}"#).unwrap();
+    assert_eq!(
+        unsafe { set_controls_json(session_a, gate_json.as_ptr()) },
+        VfStatus::Ok
+    );
+    let bad_gate_json = CString::new(r#"{"responseThresholdDb":-99.0}"#).unwrap();
+    assert_eq!(
+        unsafe { set_controls_json(session_a, bad_gate_json.as_ptr()) },
         VfStatus::InvalidArg
     );
 

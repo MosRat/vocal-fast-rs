@@ -69,6 +69,25 @@ pub(crate) struct SessionConfigJson {
     pub rmvpe_source: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct AutoPitchPatchJson {
+    pub enabled: Option<bool>,
+    pub target_hz: Option<f32>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct LiveControlsJson {
+    pub pitch_semitones: Option<f32>,
+    pub auto_pitch: Option<AutoPitchPatchJson>,
+    pub index_ratio: Option<f32>,
+    pub protect: Option<f32>,
+    pub rms_mix_rate: Option<f32>,
+    pub response_threshold_db: Option<f32>,
+    pub bypass: Option<bool>,
+}
+
 fn default_sample_rate() -> u32 {
     48_000
 }
@@ -158,7 +177,7 @@ struct MailboxState {
     shutdown: bool,
     pending: Option<PendingCommand>,
     active_key: Option<ActiveEngineKey>,
-    controls_revision: u64,
+    index_ratio_revision: u64,
 }
 
 /// Bounded single-slot coalescing mailbox between UI control threads and the
@@ -176,7 +195,7 @@ impl CoordinatorMailbox {
                 shutdown: false,
                 pending: None,
                 active_key: None,
-                controls_revision: 0,
+                index_ratio_revision: 0,
             }),
             wake: Condvar::new(),
         }
@@ -218,7 +237,7 @@ impl CoordinatorMailbox {
                         .set(conversion)
                         .map_err(|e| e.to_string())?;
                 }
-                guard.controls_revision = guard.controls_revision.wrapping_add(1);
+                guard.index_ratio_revision = guard.index_ratio_revision.wrapping_add(1);
             }
             if let Some(bypass) = config.bypass {
                 handoff.controls.set_bypass(bypass);
@@ -445,6 +464,8 @@ impl SessionInner {
     }
 
     pub fn set_controls(&self, raw: VfConversionControls) -> Result<(), String> {
+        let mut writer = self.mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.handoff.controls.get();
         let conversion = ConversionConfig {
             pitch_semitones: raw.pitch_semitones,
             auto_pitch: vocal_types::AutoPitchConfig {
@@ -454,8 +475,8 @@ impl SessionInner {
             index_ratio: raw.index_ratio,
             protect: raw.protect,
             rms_mix_rate: raw.rms_mix_rate,
+            response_threshold_db: current.response_threshold_db,
         };
-        let mut writer = self.mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
         if conversion.index_ratio > 0.0 && !self.handoff.supports_retrieval.load(Ordering::Acquire)
         {
             return Err("loaded model has no retrieval index; index_ratio must remain 0".into());
@@ -465,7 +486,50 @@ impl SessionInner {
             .set(conversion)
             .map_err(|e| e.to_string())?;
         self.handoff.controls.set_bypass(raw.bypass != 0);
-        writer.controls_revision = writer.controls_revision.wrapping_add(1);
+        writer.index_ratio_revision = writer.index_ratio_revision.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn set_controls_json(&self, patch: LiveControlsJson) -> Result<(), String> {
+        let mut writer = self.mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conversion = self.handoff.controls.get();
+        if let Some(v) = patch.pitch_semitones {
+            conversion.pitch_semitones = v;
+        }
+        if let Some(auto_pitch) = patch.auto_pitch {
+            if let Some(enabled) = auto_pitch.enabled {
+                conversion.auto_pitch.enabled = enabled;
+            }
+            if let Some(target_hz) = auto_pitch.target_hz {
+                conversion.auto_pitch.target_hz = target_hz;
+            }
+        }
+        if let Some(v) = patch.index_ratio {
+            conversion.index_ratio = v;
+        }
+        if let Some(v) = patch.protect {
+            conversion.protect = v;
+        }
+        if let Some(v) = patch.rms_mix_rate {
+            conversion.rms_mix_rate = v;
+        }
+        if let Some(v) = patch.response_threshold_db {
+            conversion.response_threshold_db = v;
+        }
+        if conversion.index_ratio > 0.0 && !self.handoff.supports_retrieval.load(Ordering::Acquire)
+        {
+            return Err("loaded model has no retrieval index; index_ratio must remain 0".into());
+        }
+        self.handoff
+            .controls
+            .set(conversion)
+            .map_err(|e| e.to_string())?;
+        if let Some(bypass) = patch.bypass {
+            self.handoff.controls.set_bypass(bypass);
+        }
+        if patch.index_ratio.is_some() {
+            writer.index_ratio_revision = writer.index_ratio_revision.wrapping_add(1);
+        }
         Ok(())
     }
 
@@ -875,11 +939,11 @@ fn handle_configure(
         return;
     }
 
-    let controls_revision_before_build = mailbox
+    let index_ratio_revision_before_build = mailbox
         .state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .controls_revision;
+        .index_ratio_revision;
 
     match build_active_runtime(
         core,
@@ -888,7 +952,7 @@ fn handle_configure(
         generation,
         &config,
         key,
-        controls_revision_before_build,
+        index_ratio_revision_before_build,
         &cancelled,
     ) {
         Ok(Some((new_active, port))) => {
@@ -943,7 +1007,7 @@ fn build_active_runtime(
     generation: u64,
     config: &SessionConfigJson,
     key: ActiveEngineKey,
-    controls_revision_before_build: u64,
+    index_ratio_revision_before_build: u64,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<(ActiveRuntime, HostPort)>, String> {
     let host_format = AudioFormat {
@@ -1089,11 +1153,13 @@ fn build_active_runtime(
                 live.index_ratio = 0.0;
                 let _ = handoff.controls.set(live);
             }
-        } else if guard.controls_revision == controls_revision_before_build
+        } else if guard.index_ratio_revision == index_ratio_revision_before_build
             && let Some(requested) = config.conversion
             && requested.index_ratio > 0.0
         {
-            let _ = handoff.controls.set(requested);
+            let mut live = handoff.controls.get();
+            live.index_ratio = requested.index_ratio;
+            let _ = handoff.controls.set(live);
         }
         guard.active_key = Some(key.clone());
     }
@@ -1387,6 +1453,61 @@ mod tests {
         let current = session.handoff.controls.get();
         assert_eq!(current.pitch_semitones, 2.5);
         assert_eq!(current.index_ratio, 0.0);
+    }
+
+    #[test]
+    fn set_controls_json_updates_response_threshold_and_legacy_set_controls_preserves_it() {
+        let core = CoreInner::new(
+            None,
+            crate::logging::HostLogger::new(None, std::ptr::null_mut()),
+        );
+        let session = SessionInner::new(core).unwrap();
+        let patch: LiveControlsJson =
+            serde_json::from_str(r#"{"responseThresholdDb":-38.0,"rmsMixRate":0.3,"bypass":true}"#)
+                .unwrap();
+        session.set_controls_json(patch).unwrap();
+        let after_json = session.handoff.controls.get();
+        assert_eq!(after_json.response_threshold_db, -38.0);
+        assert_eq!(after_json.rms_mix_rate, 0.3);
+        assert!(session.handoff.controls.is_bypassed());
+
+        // Legacy ABI 1.1 `set_controls` must not clobber `response_threshold_db`.
+        let mut legacy = VfConversionControls::default();
+        legacy.pitch_semitones = 1.5;
+        legacy.rms_mix_rate = 0.4;
+        legacy.bypass = 0;
+        session.set_controls(legacy).unwrap();
+        let after_legacy = session.handoff.controls.get();
+        assert_eq!(after_legacy.pitch_semitones, 1.5);
+        assert_eq!(after_legacy.rms_mix_rate, 0.4);
+        assert_eq!(after_legacy.response_threshold_db, -38.0);
+        assert!(!session.handoff.controls.is_bypassed());
+
+        // Out-of-range threshold is rejected without corrupting state.
+        let bad: LiveControlsJson = serde_json::from_str(r#"{"responseThresholdDb":5.0}"#).unwrap();
+        assert!(session.set_controls_json(bad).is_err());
+        assert_eq!(session.handoff.controls.get().response_threshold_db, -38.0);
+
+        // Partial nested `autoPitch` updates preserve omitted sibling fields.
+        let disable_ap: LiveControlsJson =
+            serde_json::from_str(r#"{"autoPitch":{"enabled":false}}"#).unwrap();
+        session.set_controls_json(disable_ap).unwrap();
+        let set_target: LiveControlsJson =
+            serde_json::from_str(r#"{"autoPitch":{"targetHz":195.0}}"#).unwrap();
+        session.set_controls_json(set_target).unwrap();
+        let after_partial_ap = session.handoff.controls.get();
+        assert!(!after_partial_ap.auto_pitch.enabled);
+        assert_eq!(after_partial_ap.auto_pitch.target_hz, 195.0);
+
+        // Gate-only JSON patch must not bump `index_ratio_revision`.
+        let rev_before = session.mailbox.state.lock().unwrap().index_ratio_revision;
+        let gate_only: LiveControlsJson =
+            serde_json::from_str(r#"{"responseThresholdDb":-45.0}"#).unwrap();
+        session.set_controls_json(gate_only).unwrap();
+        assert_eq!(
+            session.mailbox.state.lock().unwrap().index_ratio_revision,
+            rev_before
+        );
     }
 
     #[test]

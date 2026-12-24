@@ -53,6 +53,7 @@ pub struct DirectMlPipeline {
     noise_workspace: Vec<f32>,
     calibration_mask_workspace: Vec<f32>,
     calibration_fresh_frames: usize,
+    calibration_skip_frames: usize,
     last_auto_pitch: Option<vocal_types::AutoPitchConfig>,
     pending_pitch_reset: bool,
     input_order: Vec<usize>,
@@ -137,6 +138,7 @@ impl PreparedPipeline {
             noise_workspace: vec![0.; self.frames * self.upsample],
             calibration_mask_workspace: vec![1.0; self.frames],
             calibration_fresh_frames: usize::MAX,
+            calibration_skip_frames: 0,
             last_auto_pitch: None,
             pending_pitch_reset: false,
             input_order,
@@ -411,22 +413,33 @@ impl DirectMlPipeline {
         self.seed = 0x1234_5678_9abc_def0;
         self.pending_pitch_reset = false;
         self.calibration_fresh_frames = usize::MAX;
+        self.calibration_skip_frames = 0;
         Ok(())
     }
 
     /// Schedule a pitch-matching unlock on the next inference step without
     /// wiping rolling F0 history or forcing a full DirectML state reset.
     pub fn reset_pitch_matching(&mut self) {
+        self.reset_pitch_matching_with_pending(0);
+    }
+
+    /// Schedule a pitch-matching unlock and skip `pending_frames` already
+    /// buffered by the caller prior to the recalibration request.
+    pub fn reset_pitch_matching_with_pending(&mut self, pending_frames: usize) {
         self.pending_pitch_reset = true;
         self.calibration_fresh_frames = 0;
+        self.calibration_skip_frames = pending_frames;
     }
 
     /// Record how many 10 ms frames entered the rolling waveform window for the
     /// upcoming streaming inference so recalibration ignores pre-request speech.
     pub fn note_streaming_advance(&mut self, advance_frames: usize) {
+        let skipped = advance_frames.min(self.calibration_skip_frames);
+        self.calibration_skip_frames -= skipped;
+        let fresh_advance = advance_frames - skipped;
         if self.calibration_fresh_frames < usize::MAX {
             self.calibration_fresh_frames =
-                self.calibration_fresh_frames.saturating_add(advance_frames);
+                self.calibration_fresh_frames.saturating_add(fresh_advance);
             if self.calibration_fresh_frames >= self.frames {
                 self.calibration_fresh_frames = usize::MAX;
             }

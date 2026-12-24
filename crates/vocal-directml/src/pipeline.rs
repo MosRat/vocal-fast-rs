@@ -51,7 +51,10 @@ pub struct DirectMlPipeline {
     audio_workspace: Vec<f32>,
     random_workspace: Vec<f32>,
     noise_workspace: Vec<f32>,
+    calibration_mask_workspace: Vec<f32>,
+    calibration_fresh_frames: usize,
     last_auto_pitch: Option<vocal_types::AutoPitchConfig>,
+    pending_pitch_reset: bool,
     input_order: Vec<usize>,
 }
 pub struct DirectMlPipelineOutput {
@@ -96,6 +99,8 @@ impl PreparedPipeline {
             "pitch_shift",
             "auto_pitch_enabled",
             "auto_pitch_target",
+            "pitch_match_reset",
+            "pitch_calibration_mask",
             "original",
             "retrieved",
             "protect",
@@ -130,7 +135,10 @@ impl PreparedPipeline {
             seed: 0x1234_5678_9abc_def0,
             random_workspace: vec![0.; self.latent_channels * self.frames],
             noise_workspace: vec![0.; self.frames * self.upsample],
+            calibration_mask_workspace: vec![1.0; self.frames],
+            calibration_fresh_frames: usize::MAX,
             last_auto_pitch: None,
+            pending_pitch_reset: false,
             input_order,
         })
     }
@@ -309,7 +317,12 @@ impl DirectMlPipeline {
         let rmvpe = load_rmvpe()?;
         let pitchf = crate::f0::build(&g, &rmvpe, &wave, &threshold, &config)?;
         drop(rmvpe);
-        let shift = crate::pitch_matching::build(&g, &pitchf, &shift, config.debug_outputs);
+        let pitchf_aligned = if pitchf.shape[1] == frames {
+            pitchf.clone()
+        } else {
+            g.slice(&pitchf, 1, 0, frames, 1)
+        };
+        let shift = crate::pitch_matching::build(&g, &pitchf_aligned, &shift, config.debug_outputs);
         let (mut feats, pitch, pitchf) = frontend(&g, &h, &pitchf, frames, &shift);
         if retrieval.is_some() && sc.uses_f0 {
             let (raw, _, _) = frontend(
@@ -396,7 +409,28 @@ impl DirectMlPipeline {
     pub fn reset(&mut self) -> Result<(), DirectMlError> {
         self.graph.reset_states()?;
         self.seed = 0x1234_5678_9abc_def0;
+        self.pending_pitch_reset = false;
+        self.calibration_fresh_frames = usize::MAX;
         Ok(())
+    }
+
+    /// Schedule a pitch-matching unlock on the next inference step without
+    /// wiping rolling F0 history or forcing a full DirectML state reset.
+    pub fn reset_pitch_matching(&mut self) {
+        self.pending_pitch_reset = true;
+        self.calibration_fresh_frames = 0;
+    }
+
+    /// Record how many 10 ms frames entered the rolling waveform window for the
+    /// upcoming streaming inference so recalibration ignores pre-request speech.
+    pub fn note_streaming_advance(&mut self, advance_frames: usize) {
+        if self.calibration_fresh_frames < usize::MAX {
+            self.calibration_fresh_frames =
+                self.calibration_fresh_frames.saturating_add(advance_frames);
+            if self.calibration_fresh_frames >= self.frames {
+                self.calibration_fresh_frames = usize::MAX;
+            }
+        }
     }
     pub fn process(
         &mut self,
@@ -481,10 +515,16 @@ impl DirectMlPipeline {
             ));
         }
         let threshold = 0.03f32.to_le_bytes();
-        if self.last_auto_pitch.is_some_and(|old| old != auto_pitch) {
-            self.graph.reset_states()?;
-        }
-        self.last_auto_pitch = Some(auto_pitch);
+        let reset_pitch =
+            self.pending_pitch_reset || self.last_auto_pitch.is_some_and(|old| old != auto_pitch);
+        let pitch_match_reset = f32::from(u8::from(reset_pitch)).to_le_bytes();
+        vocal_types::compute_pitch_calibration_mask_into(
+            waveform,
+            self.frames,
+            &mut self.calibration_mask_workspace,
+        );
+        let min_frame = self.frames.saturating_sub(self.calibration_fresh_frames);
+        self.calibration_mask_workspace[..min_frame].fill(0.0);
         let auto_enabled = f32::from(u8::from(auto_pitch.enabled)).to_le_bytes();
         let auto_target = auto_pitch.target_hz.to_le_bytes();
         let shift = 2f32.powf(semitones / 12.).to_le_bytes();
@@ -515,6 +555,11 @@ impl DirectMlPipeline {
             ("pitch_shift", &shift),
             ("auto_pitch_enabled", &auto_enabled),
             ("auto_pitch_target", &auto_target),
+            ("pitch_match_reset", &pitch_match_reset),
+            (
+                "pitch_calibration_mask",
+                bytes(&self.calibration_mask_workspace),
+            ),
             ("original", bytes(original)),
             ("retrieved", bytes(retrieved)),
             ("protect", &protect),
@@ -523,7 +568,7 @@ impl DirectMlPipeline {
             ("rnd", bytes(compact)),
             ("nsf_noise", bytes(&noise[crop * self.upsample..])),
         ];
-        let mut ordered = [("", &[][..]); 12];
+        let mut ordered = [("", &[][..]); 14];
         for (slot, index) in ordered.iter_mut().zip(&self.input_order) {
             *slot = candidates[*index];
         }
@@ -538,6 +583,8 @@ impl DirectMlPipeline {
                 std::mem::take(&mut self.audio_workspace),
             )?
         };
+        self.last_auto_pitch = Some(auto_pitch);
+        self.pending_pitch_reset = false;
         result.gpu_timings += timings;
         result.gpu_ms += timings.dispatch_ms;
         result.total_ms += stage_ms;

@@ -9,9 +9,15 @@ pub(crate) fn build(g: &GraphBuilder, raw: &Tensor, manual_factor: &Tensor, debu
     let scalar = |x| g.scalar(x, Precision::Fp32);
     let enabled = g.input("auto_pitch_enabled", &[1], DType::F32);
     let target = g.input("auto_pitch_target", &[1], DType::F32);
+    let reset_in = g.input("pitch_match_reset", &[1], DType::F32);
+    let cal_mask = g.input("pitch_calibration_mask", &[1, n], DType::F32);
     let locked = g.input("pitch_match_locked", &[1, 1], DType::F32);
     let offset = g.input("pitch_match_offset", &[1, 1], DType::F32);
-    let voiced = g.binary(Op::Greater, raw, &scalar(0.));
+    let masked_raw = g.mul(raw, &cal_mask);
+    // Reject +inf and NaN just like CPU/CUDA finite checks before counting or gathering.
+    let finite = g.binary(Op::Less, &masked_raw, &scalar(f32::MAX));
+    let clean_raw = g.select(&finite, &masked_raw, &scalar(0.));
+    let voiced = g.binary(Op::Greater, &clean_raw, &scalar(0.));
     let mask = g.cast(&voiced, DType::F32);
     let count = g.reduce(Op::Sum, &mask, &[1]);
     let prefix = g.node(
@@ -47,7 +53,7 @@ pub(crate) fn build(g: &GraphBuilder, raw: &Tensor, manual_factor: &Tensor, debu
     let right = g.gather_elements(&valid_positions, &g.cast(&right_rank, DType::I32), 1);
     let sample = |indices: &Tensor| {
         g.gather_elements(
-            raw,
+            &clean_raw,
             &g.cast(
                 &g.binary(Op::Min, indices, &scalar((n - 1) as f32)),
                 DType::I32,
@@ -94,7 +100,9 @@ pub(crate) fn build(g: &GraphBuilder, raw: &Tensor, manual_factor: &Tensor, debu
         &count,
         &scalar((vocal_types::pitch_calibration_frames(n) - 1) as f32),
     );
-    let was_locked = g.binary(Op::Greater, &locked, &scalar(0.));
+    let keep_lock = g.binary(Op::Less, &reset_in, &scalar(0.5));
+    let effective_locked = g.select(&keep_lock, &locked, &scalar(0.));
+    let was_locked = g.binary(Op::Greater, &effective_locked, &scalar(0.));
     let active = g.binary(Op::Greater, &enabled, &scalar(0.));
     let chosen = g.select(
         &was_locked,
@@ -104,7 +112,7 @@ pub(crate) fn build(g: &GraphBuilder, raw: &Tensor, manual_factor: &Tensor, debu
     let next_offset = g.select(&active, &chosen, &scalar(0.));
     let next_locked = g.select(
         &active,
-        &g.binary(Op::Max, &locked, &g.cast(&enough, DType::F32)),
+        &g.binary(Op::Max, &effective_locked, &g.cast(&enough, DType::F32)),
         &scalar(0.),
     );
     g.feedback(&locked, &next_locked);
@@ -166,6 +174,8 @@ mod tests {
                         ("manual", &1f32.to_le_bytes()),
                         ("auto_pitch_enabled", &1f32.to_le_bytes()),
                         ("auto_pitch_target", &target.target_hz.to_le_bytes()),
+                        ("pitch_match_reset", &0f32.to_le_bytes()),
+                        ("pitch_calibration_mask", &bytes(&[1.0; 281])),
                     ],
                 )
                 .unwrap();
@@ -249,6 +259,8 @@ mod tests {
                         ("manual", &manual),
                         ("auto_pitch_enabled", &en),
                         ("auto_pitch_target", &target),
+                        ("pitch_match_reset", &0f32.to_le_bytes()),
+                        ("pitch_calibration_mask", &bytes(&vec![1.0; n])),
                     ])
                     .unwrap();
                 let actual = output.f32("scaled").unwrap();
@@ -271,6 +283,8 @@ mod tests {
                     ("manual", &1f32.to_le_bytes()),
                     ("auto_pitch_enabled", &1f32.to_le_bytes()),
                     ("auto_pitch_target", &255f32.to_le_bytes()),
+                    ("pitch_match_reset", &0f32.to_le_bytes()),
+                    ("pitch_calibration_mask", &bytes(&vec![1.0; n])),
                 ])
                 .unwrap();
             reference.reset();

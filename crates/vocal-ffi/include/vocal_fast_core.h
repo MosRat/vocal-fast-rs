@@ -23,6 +23,7 @@ typedef enum VfStatus {
     VF_STATUS_PANIC = 8,
     VF_STATUS_INTERNAL = 9
 } VfStatus;
+#define VF_STATUS_INVALID_STATE VF_STATUS_BUSY
 
 typedef enum VfLogLevel {
     VF_LOG_ERROR = 0,
@@ -101,6 +102,8 @@ typedef struct VfCoreApi {
     VfStatus (*session_configure_async)(VfSession* session, const char* config_json_utf8);
     VfStatus (*session_set_controls)(VfSession* session, const VfConversionControls* controls);
     VfStatus (*session_stop)(VfSession* session);
+    /* Serialize both process functions on one audio thread per session.
+       Overlapping calls return VF_STATUS_INVALID_STATE. Stop callbacks before destroy. */
     VfStatus (*session_process_planar)(
         VfSession* session,
         float* const* planes,

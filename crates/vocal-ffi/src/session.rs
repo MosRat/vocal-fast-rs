@@ -165,6 +165,7 @@ impl Default for SharedStatus {
 
 enum PendingCommand {
     Configure {
+        index_ratio_revision: u64,
         generation: u64,
         config: Box<SessionConfigJson>,
     },
@@ -248,7 +249,11 @@ impl CoordinatorMailbox {
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
         guard.pending = Some(match config {
-            Some(config) => PendingCommand::Configure { generation, config },
+            Some(config) => PendingCommand::Configure {
+                generation,
+                config,
+                index_ratio_revision: guard.index_ratio_revision,
+            },
             None => PendingCommand::Stop { generation },
         });
         drop(guard);
@@ -318,7 +323,24 @@ impl CoordinatorMailbox {
 }
 
 #[repr(align(64))]
+struct CachePadded<T>(T);
+struct AudioGuard<'a>(&'a AtomicBool);
+impl Drop for AudioGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+impl AudioThreadHandoff {
+    fn enter(&self) -> Result<AudioGuard<'_>, VfStatus> {
+        let flag = &self.audio_in_flight.0;
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| VfStatus::InvalidState)?;
+        Ok(AudioGuard(flag))
+    }
+}
+#[repr(align(64))]
 struct AudioThreadHandoff {
+    audio_in_flight: CachePadded<AtomicBool>,
     pending_port: AtomicPtr<HostPort>,
     clear_port: AtomicBool,
 }
@@ -338,6 +360,7 @@ impl SharedHandoff {
     fn new(controls: SessionControls) -> Self {
         Self {
             audio: AudioThreadHandoff {
+                audio_in_flight: CachePadded(AtomicBool::new(false)),
                 pending_port: AtomicPtr::new(std::ptr::null_mut()),
                 clear_port: AtomicBool::new(false),
             },
@@ -427,9 +450,8 @@ pub(crate) struct SessionInner {
     coordinator: Option<JoinHandle<()>>,
 }
 
-// SAFETY: `audio_port` is only touched by the host audio callback thread
-// (which hosts such as OBS serialize per filter instance) and in `Drop` after
-// audio callbacks have ceased. All other fields are `Send + Sync`.
+// SAFETY: the acquire/release audio guard serializes all access to audio_port.
+// Drop has exclusive access after callbacks cease.
 unsafe impl Send for SessionInner {}
 unsafe impl Sync for SessionInner {}
 
@@ -542,7 +564,7 @@ impl SessionInner {
     }
 
     /// Real-time planar audio callback. Zero locks, zero heap allocations (even
-    /// on error paths), zero drops.
+    /// on error paths), no heap deallocation.
     pub unsafe fn process_planar(
         &self,
         planes: *const *mut f32,
@@ -560,6 +582,7 @@ impl SessionInner {
         if planes.is_null() {
             return Err(VfStatus::InvalidArg);
         }
+        let _guard = self.handoff.audio.enter()?;
         let port_slot = unsafe { &mut *self.audio_port.get() };
         self.poll_port_handoff(port_slot);
         let Some(port) = port_slot.as_deref_mut() else {
@@ -600,7 +623,7 @@ impl SessionInner {
     }
 
     /// Real-time interleaved audio callback. Zero locks, zero heap allocations
-    /// (even on error paths), zero drops.
+    /// (even on error paths), no heap deallocation.
     pub unsafe fn process_interleaved(
         &self,
         samples: *mut f32,
@@ -621,6 +644,7 @@ impl SessionInner {
         let Some(total_samples) = frames.checked_mul(channels) else {
             return Err(VfStatus::InvalidArg);
         };
+        let _guard = self.handoff.audio.enter()?;
         let port_slot = unsafe { &mut *self.audio_port.get() };
         self.poll_port_handoff(port_slot);
         let Some(port) = port_slot.as_deref_mut() else {
@@ -827,11 +851,23 @@ fn coordinator_loop(
                     s.last_error = None;
                 });
             }
-            Some(Some(PendingCommand::Configure { generation, config })) => {
+            Some(Some(PendingCommand::Configure {
+                generation,
+                config,
+                index_ratio_revision,
+            })) => {
                 if generation != handoff.latest_generation.load(Ordering::Acquire) {
                     continue;
                 }
-                handle_configure(&core, &handoff, &mailbox, generation, &mut active, *config);
+                handle_configure(
+                    &core,
+                    &handoff,
+                    &mailbox,
+                    generation,
+                    index_ratio_revision,
+                    &mut active,
+                    *config,
+                );
                 next_telemetry = Instant::now() + TELEMETRY_POLL;
             }
             Some(None) => {}
@@ -842,8 +878,9 @@ fn coordinator_loop(
 fn handle_configure(
     core: &CoreInner,
     handoff: &Arc<SharedHandoff>,
-    mailbox: &CoordinatorMailbox,
+    mailbox: &Arc<CoordinatorMailbox>,
     generation: u64,
+    enqueued_index_ratio_revision: u64,
     active: &mut Option<ActiveRuntime>,
     config: SessionConfigJson,
 ) {
@@ -885,13 +922,7 @@ fn handle_configure(
         return;
     }
 
-    let profile = config
-        .profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("realtime_44960")
-        .to_owned();
+    let profile = canonical_profile(config.profile.as_deref()).to_owned();
     let speaker_id = config.speaker_id.unwrap_or(0);
     let key = ActiveEngineKey {
         model_path: normalized_model.clone(),
@@ -943,12 +974,6 @@ fn handle_configure(
         return;
     }
 
-    let index_ratio_revision_before_build = mailbox
-        .state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .index_ratio_revision;
-
     match build_active_runtime(
         core,
         handoff,
@@ -956,7 +981,7 @@ fn handle_configure(
         generation,
         &config,
         key,
-        index_ratio_revision_before_build,
+        enqueued_index_ratio_revision,
         &cancelled,
     ) {
         Ok(Some((new_active, port))) => {
@@ -1007,11 +1032,11 @@ fn handle_configure(
 fn build_active_runtime(
     core: &CoreInner,
     handoff: &Arc<SharedHandoff>,
-    mailbox: &CoordinatorMailbox,
+    mailbox: &Arc<CoordinatorMailbox>,
     generation: u64,
     config: &SessionConfigJson,
     key: ActiveEngineKey,
-    index_ratio_revision_before_build: u64,
+    enqueued_index_ratio_revision: u64,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<(ActiveRuntime, HostPort)>, String> {
     let host_format = AudioFormat {
@@ -1151,20 +1176,13 @@ fn build_active_runtime(
         handoff
             .supports_retrieval
             .store(supports_retrieval, Ordering::Release);
-        if !supports_retrieval {
-            let mut live = handoff.controls.get();
-            if live.index_ratio > 0.0 {
-                live.index_ratio = 0.0;
-                let _ = handoff.controls.set(live);
-            }
-        } else if guard.index_ratio_revision == index_ratio_revision_before_build
-            && let Some(requested) = config.conversion
-            && requested.index_ratio > 0.0
-        {
-            let mut live = handoff.controls.get();
-            live.index_ratio = requested.index_ratio;
-            let _ = handoff.controls.set(live);
-        }
+        reconcile_ratio(
+            handoff,
+            supports_retrieval,
+            guard.index_ratio_revision,
+            enqueued_index_ratio_revision,
+            config.conversion,
+        );
         guard.active_key = Some(key.clone());
     }
 
@@ -1184,13 +1202,16 @@ fn build_active_runtime(
     spec.worker_name = "vocal-ffi-model-worker".into();
 
     let failure_handoff = Arc::clone(handoff);
+    let failure_mailbox = Arc::clone(mailbox);
     let worker_setup: Option<WorkerThreadSetup> = Some(Box::new(|_| Box::new(mmcss_pro_audio())));
     let (session, port) = match ProcessingSession::start_with_host_port_and_setup(
         runtime.clone(),
         spec,
         handoff.controls.clone(),
         Some(Arc::new(move |message| {
+            failure_mailbox.reset_active_engine(&failure_handoff);
             set_error_status(&failure_handoff, message);
+            failure_mailbox.wake.notify_one();
         })),
         worker_setup,
     ) {
@@ -1211,6 +1232,46 @@ fn build_active_runtime(
     )))
 }
 
+fn reconcile_ratio(
+    handoff: &SharedHandoff,
+    supports_retrieval: bool,
+    live_revision: u64,
+    enqueued_index_ratio_revision: u64,
+    conversion: Option<vocal_types::ConversionConfig>,
+) {
+    if !supports_retrieval {
+        let mut live = handoff.controls.get();
+        if live.index_ratio > 0.0 {
+            live.index_ratio = 0.0;
+            let _ = handoff.controls.set(live);
+        }
+    } else if live_revision == enqueued_index_ratio_revision
+        && let Some(requested) = conversion
+        && requested.index_ratio > 0.0
+    {
+        let mut live = handoff.controls.get();
+        live.index_ratio = requested.index_ratio;
+        let _ = handoff.controls.set(live);
+    }
+}
+fn canonical_profile(value: Option<&str>) -> &str {
+    let name = value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("realtime_44960");
+    match name.to_ascii_lowercase().as_str() {
+        "reference" => "reference",
+        "legacy" => "legacy",
+        "voice_changer" | "voice-changer" | "vc" | "11200" | "realtime_11200" | "fixed_11200" => {
+            "voice_changer"
+        }
+        "low_latency" | "low-latency" | "lowlatency" | "21440" | "realtime_21440" => "low_latency",
+        "balanced" | "rvc_webui_legacy" | "35520" | "realtime_35520" => "balanced",
+        "rvc_webui" | "rvc_webui_current" | "webui" | "rvc" | "44960" | "realtime_44960"
+        | "fixed_44960" | "applio" => "realtime_44960",
+        _ => name,
+    }
+}
 fn same_active_engine(active: &Option<ActiveEngineKey>, config: &SessionConfigJson) -> bool {
     let Some(active) = active else {
         return false;
@@ -1224,12 +1285,7 @@ fn same_active_engine(active: &Option<ActiveEngineKey>, config: &SessionConfigJs
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(ToOwned::to_owned);
-    let profile = config
-        .profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("realtime_44960");
+    let profile = canonical_profile(config.profile.as_deref());
     active.model_path == normalized_model
         && active.backend == backend
         && active.profile == profile
@@ -1392,6 +1448,126 @@ mod tests {
     use super::*;
 
     #[test]
+    fn equivalent_profiles_share_engine_keys() {
+        assert_eq!(
+            canonical_profile(Some("rvc_webui_legacy")),
+            canonical_profile(Some("balanced"))
+        );
+        assert_eq!(
+            canonical_profile(Some("21440")),
+            canonical_profile(Some("low_latency"))
+        );
+    }
+    #[test]
+    fn overlapping_callbacks_reject_both_formats() {
+        let session = SessionInner::new(CoreInner::new(
+            None,
+            crate::logging::HostLogger::new(None, std::ptr::null_mut()),
+        ))
+        .unwrap();
+        // Pause the first callback in its exclusive section. Exercise the
+        // exported C entry points from a second thread with the same handle.
+        let guard = session.handoff.audio.enter().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| unsafe {
+                let mut sample = 0.0;
+                let handle = std::ptr::from_ref(&session)
+                    .cast_mut()
+                    .cast::<crate::abi::VfSession>();
+                assert_eq!(
+                    crate::session_process_interleaved(
+                        handle,
+                        &mut sample,
+                        1,
+                        1,
+                        std::ptr::null_mut()
+                    ),
+                    VfStatus::InvalidState
+                );
+                assert_eq!(
+                    crate::session_process_planar(
+                        handle,
+                        &(&mut sample as *mut f32),
+                        1,
+                        1,
+                        std::ptr::null_mut()
+                    ),
+                    VfStatus::InvalidState
+                );
+            });
+        });
+        drop(guard);
+        assert!(unsafe { session.process_interleaved(&mut 0.0, 1, 1) }.is_ok());
+    }
+    fn indexless_key() -> ActiveEngineKey {
+        ActiveEngineKey {
+            model_path: Some("voice-no-index.vfrm".into()),
+            backend: RuntimeBackend::Passthrough,
+            profile: "realtime_44960".into(),
+            speaker_id: 0,
+            sample_rate: 48_000,
+            channels: 2,
+            compute_margin_ms: 10,
+            directml_device_id: None,
+            tensorrt_cache_dir: None,
+            hubert_source: None,
+            rmvpe_source: None,
+        }
+    }
+
+    #[test]
+    fn indexed_replacement_restores_only_unsuperseded_ratio() {
+        for edited in [false, true] {
+            let session = SessionInner {
+                handoff: Arc::new(SharedHandoff::new(SessionControls::default())),
+                audio_port: UnsafeCell::new(None),
+                mailbox: Arc::new(CoordinatorMailbox::new()),
+                coordinator: None,
+            };
+            session
+                .handoff
+                .supports_retrieval
+                .store(false, Ordering::Release);
+            session.mailbox.state.lock().unwrap().active_key = Some(indexless_key());
+            let ratio = if edited { 0.7f32 } else { 0.5 };
+            let cfg = serde_json::from_value(serde_json::json!({
+                "modelPath": "voice-with-index.vfrm",
+                "backend": "passthrough",
+                "computeMarginMs": 10,
+                "conversion": { "indexRatio": ratio, "pitchSemitones": 4.0 }
+            }))
+            .unwrap();
+            session.configure_async(cfg).unwrap();
+            let Some(Some(PendingCommand::Configure {
+                config,
+                index_ratio_revision,
+                ..
+            })) = session.mailbox.take_or_wait(Some(Duration::ZERO))
+            else {
+                panic!()
+            };
+            assert_eq!(session.handoff.controls.get().index_ratio, 0.0);
+            assert_eq!(session.handoff.controls.get().pitch_semitones, 4.0);
+            if edited {
+                session
+                    .set_controls_json(serde_json::from_str(r#"{"indexRatio":0.0}"#).unwrap())
+                    .unwrap();
+            }
+            reconcile_ratio(
+                &session.handoff,
+                true,
+                session.mailbox.state.lock().unwrap().index_ratio_revision,
+                index_ratio_revision,
+                config.conversion,
+            );
+
+            assert_eq!(
+                session.handoff.controls.get().index_ratio,
+                if edited { 0.0 } else { ratio }
+            );
+        }
+    }
+    #[test]
     fn concurrent_controls_leave_the_newest_command_and_matching_live_edits() {
         let mailbox = CoordinatorMailbox::new();
         let handoff = SharedHandoff::new(SessionControls::default());
@@ -1416,7 +1592,9 @@ mod tests {
         let command = mailbox.take_or_wait(Some(Duration::ZERO)).unwrap().unwrap();
         let generation = match command {
             PendingCommand::Stop { generation } => generation,
-            PendingCommand::Configure { generation, config } => {
+            PendingCommand::Configure {
+                generation, config, ..
+            } => {
                 assert_eq!(config.bypass, Some(handoff.controls.is_bypassed()));
                 generation
             }
@@ -1521,23 +1699,7 @@ mod tests {
             crate::logging::HostLogger::new(None, std::ptr::null_mut()),
         );
         let session = SessionInner::new(core).unwrap();
-        let active_key = ActiveEngineKey {
-            model_path: Some("voice-no-index.vfrm".into()),
-            backend: RuntimeBackend::Passthrough,
-            profile: "realtime_44960".into(),
-            speaker_id: 0,
-            sample_rate: 48_000,
-            channels: 2,
-            compute_margin_ms: 10,
-            directml_device_id: None,
-            tensorrt_cache_dir: None,
-            hubert_source: None,
-            rmvpe_source: None,
-        };
-        {
-            let mut guard = session.mailbox.state.lock().unwrap();
-            guard.active_key = Some(active_key);
-        }
+        session.mailbox.state.lock().unwrap().active_key = Some(indexless_key());
         session
             .handoff
             .supports_retrieval

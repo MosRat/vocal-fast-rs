@@ -26,6 +26,11 @@ pub enum VfStatus {
     Panic = 8,
     Internal = 9,
 }
+impl VfStatus {
+    /// ABI 1.1 uses Busy for overlapping calls on a session.
+    #[allow(non_upper_case_globals)]
+    pub const InvalidState: Self = Self::Busy;
+}
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

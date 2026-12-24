@@ -23,12 +23,15 @@ impl RvcTrtPipeline {
         let trace = self.diagnostics.trace;
         let realtime_mode = realtime_advance_frames.is_some();
         let streaming_f0 = realtime_mode && self.config.uses_f0;
+        let advance_frames = realtime_advance_frames.unwrap_or(0);
+        let rmvpe_realtime_interior = (RMVPE_REALTIME_SAMPLES / RVC_HOP_SAMPLES + 1)
+            .saturating_sub(super::RVC_F0_LEFT_TRIM + super::RVC_F0_RIGHT_TRIM);
         let rmvpe_samples = if streaming_f0 {
-            if !self.rolling_f0.initialized {
-                // Prime the device cache with a full RMVPE window. The
-                // realtime plan emits only the newest 28 interior frames;
-                // starting it from an empty 1024-frame cache would leave the
-                // first several callbacks mostly unvoiced.
+            if !self.rolling_f0.initialized || advance_frames > rmvpe_realtime_interior {
+                // Prime the device cache with a full RMVPE window, and also use
+                // full-window RMVPE when `advance_frames` exceeds the 28-frame
+                // short-window interior (e.g. voice_changer's 52-frame chunk on
+                // 11,200 samples) so no cache positions stay stale.
                 samples
             } else {
                 if samples < RMVPE_REALTIME_SAMPLES {
@@ -46,7 +49,6 @@ impl RvcTrtPipeline {
             .input
             .waveform
             .device_ptr_offset((samples - rmvpe_samples) * std::mem::size_of::<f32>());
-        let advance_frames = realtime_advance_frames.unwrap_or(0);
         let same_waveform = self.shapes.key.is_some_and(|key| key.samples == samples);
         let same_rmvpe = self.shapes.key.is_some_and(|key| {
             key.rmvpe_samples == rmvpe_samples && key.streaming_f0 == streaming_f0
@@ -69,6 +71,7 @@ impl RvcTrtPipeline {
             )));
         }
         self.active.rvc = rvc_frames;
+        self.active.waveform_samples = samples;
         // A fixed realtime Synth plan is compiled with a static tail crop
         // (for 44960 this is 31 frames after skipping 250 context frames).
         // The graph therefore writes only that tail even when a caller uses

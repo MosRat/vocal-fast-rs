@@ -10,6 +10,8 @@ pub(crate) struct DevicePitchMatcher {
     controls_host_ring: PinnedHostRing,
     state: CudaBuffer,
     last: (f32, AutoPitchConfig),
+    fresh_frames: usize,
+    last_min_frame: usize,
 }
 
 impl DevicePitchMatcher {
@@ -18,12 +20,12 @@ impl DevicePitchMatcher {
             .checked_mul(4)
             .filter(|&n| n > 0)
             .ok_or_else(|| NativeBuildError::Argument("pitch buffer capacity overflow".into()))?;
-        let controls = CudaBuffer::new(12)?;
-        let mut controls_host_ring = PinnedHostRing::new(2, 12)?;
+        let controls = CudaBuffer::new(16)?;
+        let mut controls_host_ring = PinnedHostRing::new(3, 16)?;
         // Low-level pipeline diagnostics preserve raw F0 by default. Engine
         // adapters explicitly install the shared, enabled-by-default policy.
         let policy = AutoPitchConfig::disabled();
-        controls_host_ring.upload_f32(&controls, &[0., policy.target_hz, 0.], stream)?;
+        controls_host_ring.upload_f32(&controls, &[0., policy.target_hz, 0., 0.], stream)?;
         let state = CudaBuffer::new(8)?;
         state.zero_async(stream)?;
         Ok(Self {
@@ -33,11 +35,66 @@ impl DevicePitchMatcher {
             controls_host_ring,
             state,
             last: (0., policy),
+            fresh_frames: usize::MAX,
+            last_min_frame: 0,
         })
     }
-    pub fn reset(&self, stream: &CudaStream) -> Result<(), NativeBuildError> {
+
+    fn upload_controls(&mut self, stream: &CudaStream) -> Result<(), NativeBuildError> {
+        let (manual, policy) = self.last;
+        self.controls_host_ring.upload_f32(
+            &self.controls,
+            &[
+                f32::from(policy.enabled),
+                policy.target_hz,
+                manual,
+                self.last_min_frame as f32,
+            ],
+            stream,
+        )
+    }
+
+    pub fn reset(&mut self, stream: &CudaStream) -> Result<(), NativeBuildError> {
+        self.fresh_frames = usize::MAX;
+        if self.last_min_frame != 0 {
+            self.last_min_frame = 0;
+            self.upload_controls(stream)?;
+        }
         self.state.zero_async(stream)
     }
+
+    /// Unlock pitch matching and exclude pre-request speech still in the
+    /// rolling waveform window until post-request frames arrive.
+    pub fn recalibrate(&mut self, stream: &CudaStream) -> Result<(), NativeBuildError> {
+        self.fresh_frames = 0;
+        self.state.zero_async(stream)
+    }
+
+    /// Advance the post-recalibration fresh-frame counter for a streaming step.
+    pub fn advance_calibration_window(
+        &mut self,
+        advance_frames: usize,
+        total_frames: usize,
+        stream: &CudaStream,
+    ) -> Result<(), NativeBuildError> {
+        let min_frame = if self.fresh_frames < usize::MAX {
+            self.fresh_frames = self.fresh_frames.saturating_add(advance_frames);
+            if self.fresh_frames >= total_frames {
+                self.fresh_frames = usize::MAX;
+                0
+            } else {
+                total_frames.saturating_sub(self.fresh_frames)
+            }
+        } else {
+            0
+        };
+        if min_frame != self.last_min_frame {
+            self.last_min_frame = min_frame;
+            self.upload_controls(stream)?;
+        }
+        Ok(())
+    }
+
     pub fn set(
         &mut self,
         manual: f32,
@@ -53,24 +110,36 @@ impl DevicePitchMatcher {
             ));
         }
         if self.last != (manual, policy) {
-            if self.last.1 != policy {
-                self.reset(stream)?;
-            }
-            self.controls_host_ring.upload_f32(
-                &self.controls,
-                &[f32::from(policy.enabled), policy.target_hz, manual],
-                stream,
-            )?;
+            let policy_changed = self.last.1 != policy;
             self.last = (manual, policy);
+            if policy_changed {
+                self.fresh_frames = usize::MAX;
+                self.last_min_frame = 0;
+                self.state.zero_async(stream)?;
+            }
+            self.upload_controls(stream)?;
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn enqueue(
         &self,
         raw: &CudaBuffer,
         offset_frames: usize,
         frames: usize,
         streaming: bool,
+        stream: &CudaStream,
+    ) -> Result<(), NativeBuildError> {
+        self.enqueue_with_waveform(raw, offset_frames, frames, streaming, None, stream)
+    }
+
+    pub fn enqueue_with_waveform(
+        &self,
+        raw: &CudaBuffer,
+        offset_frames: usize,
+        frames: usize,
+        streaming: bool,
+        waveform: Option<(&CudaBuffer, usize)>,
         stream: &CudaStream,
     ) -> Result<(), NativeBuildError> {
         if frames == 0
@@ -84,6 +153,17 @@ impl DevicePitchMatcher {
                 "invalid pitch matching buffer geometry".into(),
             ));
         }
+        let (waveform_ptr, waveform_samples) = match waveform {
+            Some((buf, samples)) => {
+                if samples > i32::MAX as usize || samples > buf.bytes / 4 {
+                    return Err(NativeBuildError::Argument(
+                        "invalid pitch calibration waveform geometry".into(),
+                    ));
+                }
+                (buf.device_ptr().cast::<f32>().cast_const(), samples as i32)
+            }
+            None => (ptr::null(), 0),
+        };
         let mut error = ptr::null_mut();
         let code = unsafe {
             ffi::vocal_pitch_match(
@@ -99,6 +179,8 @@ impl DevicePitchMatcher {
                     2
                 },
                 i32::from(streaming),
+                waveform_ptr,
+                waveform_samples,
                 stream.native_handle(),
                 &mut error,
             )
@@ -214,5 +296,167 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA GPU"]
+    fn cuda_calibration_mask_matches_cpu_and_ignores_hiss_until_speech_arrives() {
+        let stream = CudaStream::new().unwrap();
+        let frames = 281_usize;
+        let samples = frames * 160;
+        let mut matcher = DevicePitchMatcher::new(frames, &stream).unwrap();
+        matcher
+            .set(0., AutoPitchConfig::default(), &stream)
+            .unwrap();
+        let raw_buf = CudaBuffer::new(frames * 4).unwrap();
+        let wave_buf = CudaBuffer::new(samples * 4).unwrap();
+
+        let sine = |freq: f32, amp: f32| -> Vec<f32> {
+            (0..160)
+                .map(|i| (std::f32::consts::TAU * freq * i as f32 / 16_000.0).sin() * amp)
+                .collect()
+        };
+        let mut wave = vec![0.0_f32; samples];
+        let mut raw = vec![0.0_f32; frames];
+        for f in 0..120 {
+            wave[f * 160..(f + 1) * 160].copy_from_slice(&sine(4_500.0, 0.05));
+            raw[f] = 400.0;
+        }
+        wave_buf.upload_f32(&wave).unwrap();
+        raw_buf.upload_f32(&raw).unwrap();
+        matcher
+            .enqueue_with_waveform(
+                &raw_buf,
+                0,
+                frames,
+                true,
+                Some((&wave_buf, samples)),
+                &stream,
+            )
+            .unwrap();
+        stream.synchronize().unwrap();
+        let mut actual = vec![0.0_f32; frames];
+        matcher.scaled.download_f32(&mut actual).unwrap();
+        // Still unlocked: hiss frames did not lock, so output matches unshifted raw F0.
+        assert!((actual[10] - 400.0).abs() < 1e-3);
+
+        // Now add 80 frames of clean 140 Hz speech: CUDA must lock to +10 st (same as CPU).
+        for f in 120..200 {
+            wave[f * 160..(f + 1) * 160].copy_from_slice(&sine(140.0, 0.08));
+            raw[f] = 140.0;
+        }
+        wave_buf.upload_f32(&wave).unwrap();
+        raw_buf.upload_f32(&raw).unwrap();
+        matcher
+            .enqueue_with_waveform(
+                &raw_buf,
+                0,
+                frames,
+                true,
+                Some((&wave_buf, samples)),
+                &stream,
+            )
+            .unwrap();
+        stream.synchronize().unwrap();
+        matcher.scaled.download_f32(&mut actual).unwrap();
+        let mut mask = Vec::new();
+        vocal_types::compute_pitch_calibration_mask_into(&wave, frames, &mut mask);
+        let mut cpu = PitchMatcher::default();
+        let expected_st = cpu.resolve_masked(&raw, &mask, AutoPitchConfig::default(), 0.0, true);
+        assert_eq!(expected_st, 10.0);
+        let expected_factor = 2.0_f32.powf(expected_st / 12.0);
+        for (&a, &b) in actual.iter().zip(&raw) {
+            assert!((a - b * expected_factor).abs() < 1e-3);
+        }
+
+        // Recalibrate (excluding pre-request 140 Hz speech still in the rolling
+        // window): a silent batch must NOT relock to the old 140 Hz speech!
+        matcher.recalibrate(&stream).unwrap();
+        for f in 0..256 {
+            wave[f * 160..(f + 1) * 160].copy_from_slice(&sine(140.0, 0.08));
+            raw[f] = 140.0;
+        }
+        for f in 256..frames {
+            wave[f * 160..(f + 1) * 160].fill(0.0);
+            raw[f] = 0.0;
+        }
+        wave_buf.upload_f32(&wave).unwrap();
+        raw_buf.upload_f32(&raw).unwrap();
+        matcher
+            .advance_calibration_window(25, frames, &stream)
+            .unwrap();
+        matcher
+            .enqueue_with_waveform(
+                &raw_buf,
+                0,
+                frames,
+                true,
+                Some((&wave_buf, samples)),
+                &stream,
+            )
+            .unwrap();
+        stream.synchronize().unwrap();
+        matcher.scaled.download_f32(&mut actual).unwrap();
+        assert!(
+            (actual[100] - 140.0).abs() < 1e-3,
+            "recalibrate must not relock on pre-request speech (got {})",
+            actual[100]
+        );
+
+        // Now deliver 50 fresh frames of 280 Hz speech across two 25-frame advances.
+        for f in 206..frames {
+            wave[f * 160..(f + 1) * 160].copy_from_slice(&sine(280.0, 0.08));
+            raw[f] = 280.0;
+        }
+        wave_buf.upload_f32(&wave).unwrap();
+        raw_buf.upload_f32(&raw).unwrap();
+        matcher
+            .advance_calibration_window(50, frames, &stream)
+            .unwrap();
+        matcher
+            .enqueue_with_waveform(
+                &raw_buf,
+                0,
+                frames,
+                true,
+                Some((&wave_buf, samples)),
+                &stream,
+            )
+            .unwrap();
+        stream.synchronize().unwrap();
+        matcher.scaled.download_f32(&mut actual).unwrap();
+        let recal_factor = 2.0_f32.powf(-2.0 / 12.0);
+        assert!((actual[220] - 280.0 * recal_factor).abs() < 1e-3);
+
+        // Bit-for-bit IEEE-754 non-FMA boundary parity with Rust CPU check.
+        let mut boundary_frame = vec![0.0_f32; 160];
+        boundary_frame[..80].fill(0.0002_f32);
+        boundary_frame[80..].fill(-0.0070682378_f32);
+        assert!(!vocal_types::pitch_calibration_frame_eligible(
+            &boundary_frame
+        ));
+        matcher.reset(&stream).unwrap();
+        for f in 0..frames {
+            wave[f * 160..(f + 1) * 160].copy_from_slice(&boundary_frame);
+            raw[f] = 140.0;
+        }
+        wave_buf.upload_f32(&wave).unwrap();
+        raw_buf.upload_f32(&raw).unwrap();
+        matcher
+            .enqueue_with_waveform(
+                &raw_buf,
+                0,
+                frames,
+                true,
+                Some((&wave_buf, samples)),
+                &stream,
+            )
+            .unwrap();
+        stream.synchronize().unwrap();
+        matcher.scaled.download_f32(&mut actual).unwrap();
+        assert!(
+            (actual[10] - 140.0).abs() < 1e-3,
+            "CUDA energy accumulation must match Rust IEEE-754 non-FMA rejection"
+        );
     }
 }

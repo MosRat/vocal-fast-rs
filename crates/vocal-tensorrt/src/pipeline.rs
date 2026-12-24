@@ -201,6 +201,7 @@ struct ActiveFrames {
     hubert: usize,
     rvc: usize,
     pitch: usize,
+    waveform_samples: usize,
     streaming_pitch: bool,
 }
 
@@ -320,6 +321,12 @@ impl RvcTrtPipeline {
         policy: vocal_types::AutoPitchConfig,
     ) -> Result<(), NativeBuildError> {
         self.pitch_matcher.set(manual, policy, &self.streams.main)
+    }
+
+    /// Unlock only the automatic pitch-matching state so the next voiced speech
+    /// frames recalibrate without disturbing rolling F0 history or CUDA graphs.
+    pub fn reset_pitch_matching(&mut self) -> Result<(), NativeBuildError> {
+        self.pitch_matcher.recalibrate(&self.streams.main)
     }
 
     /// Return the downloaded buffer to the pipeline for the next block.

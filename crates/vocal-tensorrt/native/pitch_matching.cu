@@ -2,11 +2,47 @@
 #include <cmath>
 
 namespace {
+constexpr int kCalibrationFrameSamples = 160;
+constexpr float kCalibrationMinMeanSq = 0.005f * 0.005f;
+constexpr float kCalibrationMaxZcr = 0.30f;
+
+// Matches `vocal_types::pitch_calibration_frame_eligible` bit-for-bit.
+// Invoked only by thread 0 during uncalibrated streaming frames so locked
+// steady-state callbacks never touch `waveform`.
+__device__ inline bool frame_eligible_for_calibration(
+    float const* waveform, int waveform_samples, int frame) {
+    if (!waveform || waveform_samples <= 0) return true;
+    int const start = frame * kCalibrationFrameSamples;
+    if (start >= waveform_samples) return false;
+    int end = start + kCalibrationFrameSamples;
+    if (end > waveform_samples) end = waveform_samples;
+    int const len = end - start;
+    if (len < 2) return false;
+    float const first = waveform[start];
+    if (!isfinite(first)) return false;
+    // Use explicit IEEE-754 non-FMA rounding to match Rust f32 bit-for-bit.
+    float energy = __fmul_rn(first, first);
+    unsigned int crossings = 0;
+    bool prev_nonneg = first >= 0.0f;
+    for (int s = start + 1; s < end; ++s) {
+        float const cur = waveform[s];
+        if (!isfinite(cur)) return false;
+        energy = __fadd_rn(energy, __fmul_rn(cur, cur));
+        bool const cur_nonneg = cur >= 0.0f;
+        if (cur_nonneg != prev_nonneg) ++crossings;
+        prev_nonneg = cur_nonneg;
+    }
+    float const mean_sq = __fdiv_rn(energy, static_cast<float>(len));
+    float const zcr = __fdiv_rn(static_cast<float>(crossings), static_cast<float>(len - 1));
+    return mean_sq >= kCalibrationMinMeanSq && zcr <= kCalibrationMaxZcr;
+}
+
 // Calibration is rare. One block fills the contour, sorts in shared memory,
 // and scales a separate output. Locked callbacks skip interpolation and sort.
 __global__ void match_pitch(float const* raw, float* scaled, float const* controls,
                             float* state, float* scratch, int frames, int minimum,
-                            bool streaming, int sort_size) {
+                            bool streaming, float const* waveform, int waveform_samples,
+                            int sort_size) {
     extern __shared__ float sorted[];
     __shared__ int estimate;
     __shared__ float factor;
@@ -14,9 +50,14 @@ __global__ void match_pitch(float const* raw, float* scaled, float const* contro
         estimate = controls[0] > 0.0f && (!streaming || state[0] == 0.0f);
         if (estimate) {
             int first = -1, left = -1, voiced = 0;
+            int const min_frame = streaming ? static_cast<int>(controls[3]) : 0;
             float* contour = sort_size ? sorted : scratch;
             for (int i = 0; i < frames; ++i) {
+                if (i < min_frame) continue;
                 if (!(raw[i] > 0.0f) || !isfinite(raw[i])) continue;
+                if (streaming && !frame_eligible_for_calibration(waveform, waveform_samples, i)) {
+                    continue;
+                }
                 ++voiced;
                 if (first < 0) {
                     first = i;
@@ -89,16 +130,19 @@ __global__ void match_pitch(float const* raw, float* scaled, float const* contro
 
 extern "C" int vocal_pitch_match(float const* raw, float* scaled, float const* controls,
     float* state, float* scratch, int frames, int minimum, int streaming,
+    float const* waveform, int waveform_samples,
     vocal::Stream* stream, char** error) noexcept {
     return vocal::guarded(error, [&] {
         vocal::require(raw && scaled && controls && state && scratch && stream,
                        "null pitch matching binding");
         vocal::require(frames > 0 && minimum >= 2, "invalid pitch matching geometry");
+        vocal::require(waveform_samples >= 0, "negative pitch calibration waveform length");
         int size = 1;
         while (size < frames && size < 8192) size <<= 1;
         if (size < frames) size = 0;
         match_pitch<<<1, 256, size * sizeof(float), stream->stream>>>(
-            raw, scaled, controls, state, scratch, frames, minimum, streaming != 0, size);
+            raw, scaled, controls, state, scratch, frames, minimum, streaming != 0,
+            waveform, waveform_samples, size);
         vocal::cuda_check(cudaGetLastError());
     });
 }

@@ -42,6 +42,13 @@ impl RvcTrtPipeline {
         }
         let upload_ms = start.elapsed().as_secs_f64() * 1000.0;
         let window = self.prepare_window(waveform.len(), sid, realtime_advance_frames)?;
+        if let Some(advance) = realtime_advance_frames {
+            self.pitch_matcher.advance_calibration_window(
+                advance,
+                self.active.pitch,
+                &self.streams.main,
+            )?;
+        }
         self.enqueue_graph(window.key, window.rmvpe_waveform)?;
         self.download_output(window, start, upload_ms)
     }

@@ -309,6 +309,7 @@ impl RvcTrtPipeline {
                 hubert: 0,
                 rvc: 0,
                 pitch: 0,
+                waveform_samples: 0,
                 streaming_pitch: false,
             },
             pitch_matcher,

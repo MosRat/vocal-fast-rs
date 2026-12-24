@@ -21,6 +21,8 @@ unsafe extern "C" {
         frames: i32,
         minimum: i32,
         streaming: i32,
+        waveform: *const f32,
+        waveform_samples: i32,
         stream: *mut Stream,
         error: *mut *mut c_char,
     ) -> i32;

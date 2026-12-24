@@ -127,19 +127,21 @@ impl RvcTrtPipeline {
             .frontend_start
             .record(&self.streams.main)?;
         if self.active.streaming_pitch {
-            self.pitch_matcher.enqueue(
+            self.pitch_matcher.enqueue_with_waveform(
                 &self.rolling_f0.cache,
                 RVC_F0_CACHE_FRAMES - self.active.pitch,
                 self.active.pitch,
                 true,
+                Some((&self.input.waveform, self.active.waveform_samples)),
                 &self.streams.main,
             )?;
         } else {
-            self.pitch_matcher.enqueue(
+            self.pitch_matcher.enqueue_with_waveform(
                 &self.bindings.pitchf_raw,
                 0,
                 self.active.pitch,
                 false,
+                None,
                 &self.streams.main,
             )?;
         }

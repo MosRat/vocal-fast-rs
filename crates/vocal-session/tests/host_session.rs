@@ -22,33 +22,43 @@ struct MockEngine {
     batch_frames: usize,
     resets: Arc<AtomicUsize>,
     recalibrations: Arc<AtomicUsize>,
+    call_at_recalibration: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
     fault: FaultMode,
 }
 
 impl MockEngine {
     fn new(batch_frames: usize, fault: FaultMode) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-        let (engine, resets, _recal, calls) = Self::new_with_recal(batch_frames, fault);
+        let (engine, resets, _recal, _call_at, calls) = Self::new_with_recal(batch_frames, fault);
         (engine, resets, calls)
     }
 
     fn new_with_recal(
         batch_frames: usize,
         fault: FaultMode,
-    ) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    ) -> (
+        Self,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
         let resets = Arc::new(AtomicUsize::new(0));
         let recalibrations = Arc::new(AtomicUsize::new(0));
+        let call_at_recalibration = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
         (
             Self {
                 batch_frames,
                 resets: Arc::clone(&resets),
                 recalibrations: Arc::clone(&recalibrations),
+                call_at_recalibration: Arc::clone(&call_at_recalibration),
                 calls: Arc::clone(&calls),
                 fault,
             },
             resets,
             recalibrations,
+            call_at_recalibration,
             calls,
         )
     }
@@ -65,6 +75,9 @@ impl InferenceEngine for MockEngine {
     }
 
     fn recalibrate_pitch(&mut self) -> Result<(), EngineError> {
+        let completed_calls = self.calls.load(Ordering::Acquire);
+        self.call_at_recalibration
+            .store(completed_calls, Ordering::Release);
         self.recalibrations.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -290,7 +303,8 @@ fn live_controls_update_and_bypass_resume_without_restarting_session() {
 #[test]
 fn live_pitch_recalibration_runs_at_batch_boundary_without_resetting_stream() {
     let host_format = AudioFormat::MONO_48K;
-    let (engine, resets, recalibrations, _) = MockEngine::new_with_recal(960, FaultMode::None);
+    let (engine, resets, recalibrations, call_at_recalibration, calls) =
+        MockEngine::new_with_recal(960, FaultMode::None);
     let controls = SessionControls::default();
     let spec = SessionSpec::host_callback(host_format, host_format, host_format);
     let (mut session, mut port) = ProcessingSession::start_with_host_port_for_engine(
@@ -309,6 +323,7 @@ fn live_pitch_recalibration_runs_at_batch_boundary_without_resetting_stream() {
         thread::sleep(Duration::from_millis(2));
     }
     let resets_before = resets.load(Ordering::Acquire);
+    let calls_before = calls.load(Ordering::Acquire);
     assert_eq!(recalibrations.load(Ordering::Acquire), 0);
 
     controls.request_pitch_recalibration();
@@ -325,6 +340,10 @@ fn live_pitch_recalibration_runs_at_batch_boundary_without_resetting_stream() {
     assert!(
         saw_recalibration,
         "expected worker to invoke recalibrate_pitch"
+    );
+    assert!(
+        call_at_recalibration.load(Ordering::Acquire) > calls_before,
+        "recalibration must run AFTER finishing the partially-assembled pre-request batch"
     );
     assert_eq!(
         resets.load(Ordering::Acquire),

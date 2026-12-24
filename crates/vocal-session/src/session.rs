@@ -492,18 +492,25 @@ impl ProcessingSession {
                             |format, input, discontinuity, output| {
                                 let step_started = Instant::now();
                                 let engine = lease.engine_mut();
-                                let recal_gen = worker_controls.pitch_recalibration_generation();
                                 if let Err(error) = (|| {
                                     if discontinuity {
                                         engine.reset_stream()?;
-                                        seen_recalibration = recal_gen;
-                                    } else if recal_gen != seen_recalibration {
-                                        engine.recalibrate_pitch()?;
-                                        seen_recalibration = recal_gen;
+                                        seen_recalibration =
+                                            worker_controls.pitch_recalibration_generation();
                                     }
                                     engine.process_samples_into(
                                         format, input, sequence, conversion, output,
-                                    )
+                                    )?;
+                                    // Apply recalibration AFTER processing the current batch so any
+                                    // pre-request audio already buffered in `input_batch` cannot
+                                    // immediately relock pitch matching before new speech arrives.
+                                    let recal_gen =
+                                        worker_controls.pitch_recalibration_generation();
+                                    if recal_gen != seen_recalibration {
+                                        engine.recalibrate_pitch()?;
+                                        seen_recalibration = recal_gen;
+                                    }
+                                    Ok::<(), vocal_engine::EngineError>(())
                                 })() {
                                     failure = Some((error.code().into(), error.to_string()));
                                     return Err(AudioError::Processing(error.to_string()));

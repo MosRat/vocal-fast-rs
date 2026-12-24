@@ -593,6 +593,10 @@ impl InferenceEngine for TensorRtEngine {
         validate_native_conversion(config, self.pipeline.has_retrieval_index())
     }
 
+    fn supports_retrieval_ratio(&self) -> bool {
+        self.pipeline.has_retrieval_index()
+    }
+
     fn prepare_reload_config(
         &mut self,
         config: EngineReloadConfig,

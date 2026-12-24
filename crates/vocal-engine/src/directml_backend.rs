@@ -293,6 +293,10 @@ impl InferenceEngine for DirectMlEngine {
         Ok(())
     }
 
+    fn supports_retrieval_ratio(&self) -> bool {
+        self.pipeline.has_retrieval_index()
+    }
+
     fn prepare_reload_config(
         &mut self,
         config: EngineReloadConfig,

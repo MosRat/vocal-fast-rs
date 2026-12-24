@@ -313,6 +313,9 @@ impl InferenceEngine for CpuEngine {
         }
         Ok(())
     }
+    fn supports_retrieval_ratio(&self) -> bool {
+        self.pipeline.has_retrieval_index()
+    }
     fn process(
         &mut self,
         input: &AudioChunk,

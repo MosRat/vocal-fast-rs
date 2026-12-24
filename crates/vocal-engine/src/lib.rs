@@ -75,6 +75,12 @@ pub trait InferenceEngine: Send {
         validate_conversion(config)
     }
 
+    /// Whether this engine instance can honor a nonzero `index_ratio`.
+    /// Native RVC backends return true only when a retrieval index is loaded.
+    fn supports_retrieval_ratio(&self) -> bool {
+        true
+    }
+
     /// Prepare all fallible execution changes while idle. The old engine
     /// remains usable if preparation or the controller's persistence fails.
     fn prepare_reload_config(

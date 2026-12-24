@@ -361,9 +361,11 @@ mod tests {
     fn startup_bundle_gate_matches_custom_backend_manifests() {
         let mut backends = vocal_runtime::detect_processing_backends();
         backends.recommended = vocal_runtime::RuntimeBackend::RvcCpu;
-        let mut config = vocal_runtime::RuntimeConfig::default();
-        config.backend_auto = false;
-        config.backend = vocal_runtime::RuntimeBackend::RvcCpu;
+        let mut config = vocal_runtime::RuntimeConfig {
+            backend_auto: false,
+            backend: vocal_runtime::RuntimeBackend::RvcCpu,
+            ..vocal_runtime::RuntimeConfig::default()
+        };
         assert!(startup_requires_complete_bundle(&config, &backends));
 
         config.backend = vocal_runtime::RuntimeBackend::Passthrough;
